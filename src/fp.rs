@@ -10,8 +10,7 @@
 //!
 //! Concrete implementations live in the algorithm modules
 //! ([`classical::Wang`](crate::classical::Wang), [`classical::Panako`](crate::classical::Panako),
-//! [`classical::Haitsma`](crate::classical::Haitsma), and — behind the
-//! `neural` feature — [`neural::NeuralEmbedder`](crate::neural::NeuralEmbedder)).
+//! [`classical::Haitsma`](crate::classical::Haitsma)).
 
 use alloc::vec::Vec;
 
@@ -158,7 +157,7 @@ pub trait StreamingFingerprinter {
     ///
     /// Must not block and must not allocate beyond the per-instance
     /// budget set at construction. Returns `Err` if the stream cannot
-    /// process the samples (e.g. neural inference failure).
+    /// process the samples.
     ///
     /// # Edge cases
     ///
@@ -168,8 +167,7 @@ pub trait StreamingFingerprinter {
     ///
     /// # Errors
     ///
-    /// Classical implementations never fail on valid input; the neural
-    /// embedder returns [`AfpError::Inference`] when the ONNX model fails.
+    /// The in-crate implementations never fail on valid input.
     /// A configured `max_push_samples` cap truncates the chunk rather than
     /// failing. Non-finite samples are sanitized to `0.0`; use
     /// [`push_strict`](Self::push_strict) to reject them.
@@ -188,8 +186,7 @@ pub trait StreamingFingerprinter {
     ///
     /// # Errors
     ///
-    /// Same as [`push`](Self::push): classical implementations never fail;
-    /// the neural embedder may return [`AfpError::Inference`].
+    /// Same as [`push`](Self::push): the in-crate implementations never fail.
     fn flush(&mut self) -> Result<Vec<(TimestampMs, Self::Frame)>>;
 
     /// Conservative upper bound on emission latency: from the time a
@@ -321,13 +318,8 @@ pub trait StreamingFingerprinter {
 /// In-crate impls: [`StreamingWang`](crate::StreamingWang),
 /// [`StreamingPanako`](crate::StreamingPanako), and
 /// [`StreamingHaitsma`](crate::StreamingHaitsma) (all drain a pre-allocated
-/// `emitted` buffer; pinned by allocation-counting tests).
-/// [`neural::StreamingNeuralEmbedder`](https://docs.rs/audiofp/latest/audiofp/neural/struct.StreamingNeuralEmbedder.html)
-/// (feature `neural`) deliberately does **not** implement this trait: even
-/// [`try_push_with`](https://docs.rs/audiofp/latest/audiofp/neural/struct.StreamingNeuralEmbedder.html#method.try_push_with)
-/// reuses only the embedding scratch buffer — tract still allocates an input
-/// tensor and runtime workspace on every inference. Use classical streaming
-/// extractors when you need a whole-path zero-allocation contract.
+/// `emitted` buffer; pinned by allocation-counting tests). Use these
+/// streaming extractors when you need a whole-path zero-allocation contract.
 pub trait ZeroAllocStreaming: StreamingFingerprinter {}
 
 /// Fingerprint a batch of audio buffers in parallel using rayon.

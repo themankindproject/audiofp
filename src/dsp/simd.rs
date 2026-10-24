@@ -6,7 +6,7 @@
 //!
 //! All functions are `#[inline]` and `no_std + alloc` compatible; the
 //! callers ([`super::stft`], [`super::mel`], [`super::resample`],
-//! [`crate::neural::embedder`], [`crate::matching`]) call them directly.
+//! [`crate::matching`]) call them directly.
 //!
 //! # Cross-platform determinism
 //!
@@ -130,38 +130,6 @@ pub(crate) fn dot_core_x4(a: [&[f32]; 4], b: [&[f32]; 4]) -> [f32; 4] {
         }
         sum
     })
-}
-
-/// Core sum-of-squares: `sum(v[i] * v[i])`, 8-wide with a scalar tail.
-///
-/// Kept separate from [`dot_core`] (rather than `dot_core(v, v)`) so the
-/// hot loop loads each chunk once instead of twice.
-///
-/// Used only by the `neural`-gated embedder/matcher and this module's
-/// tests; the expectation keeps non-neural library builds warning-free
-/// while keeping the canonical sumsq here.
-#[cfg_attr(
-    not(any(feature = "neural", test)),
-    expect(dead_code, reason = "used only by the neural-gated embedder/matcher")
-)]
-#[inline]
-pub(crate) fn sumsq_core(v: &[f32]) -> f32 {
-    let n = v.len();
-    let chunks = n / 8;
-    let tail_start = chunks * 8;
-
-    let mut acc = f32x8::ZERO;
-    for i in 0..chunks {
-        let off = i * 8;
-        let x = load8(v, off);
-        acc = x * x + acc;
-    }
-
-    let mut sumsq = hsum8(acc);
-    for &x in &v[tail_start..] {
-        sumsq += x * x;
-    }
-    sumsq
 }
 
 /// Core squared dot product: `sum(a[i] * b[i]^2)`, 8-wide with a scalar
@@ -495,7 +463,7 @@ mod tests {
     }
 
     /// Reference for the 8-lane accumulate + [`hsum8`] + scalar-tail shape
-    /// shared by `dot_core`, `sumsq_core`, and `dot_sq_core`: `term(i)`
+    /// shared by `dot_core` and `dot_sq_core`: `term(i)`
     /// is the product for element `i`, `fused` selects a single-rounding
     /// accumulate (what `wide`'s `mul_add` does on NEON / FMA builds).
     fn lane_sum_ref(n: usize, term: impl Fn(usize) -> (f32, f32), fused: bool) -> f32 {
@@ -531,18 +499,12 @@ mod tests {
             let a = random_vec(seed, n);
             let b = random_vec(seed.wrapping_mul(0x9E37_79B9), n);
             let dot = |i: usize| (a[i], b[i]);
-            let sq = |i: usize| (a[i], a[i]);
             let dsq = |i: usize| (a[i], b[i] * b[i]);
             let bits = f32::to_bits;
             assert_eq!(
                 bits(dot_core(&a, &b)),
                 bits(lane_sum_ref(n, dot, false)),
                 "dot n={n}"
-            );
-            assert_eq!(
-                bits(sumsq_core(&a)),
-                bits(lane_sum_ref(n, sq, false)),
-                "sumsq n={n}"
             );
             assert_eq!(
                 bits(dot_sq_core(&a, &b)),
