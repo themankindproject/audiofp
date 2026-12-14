@@ -54,6 +54,7 @@ use alloc::vec::Vec;
 
 use libm::powf;
 
+use crate::dsp::lane_fft::LANES;
 use crate::dsp::stft::{ShortTimeFFT, StftConfig};
 use crate::dsp::windows::WindowKind;
 use crate::{Fingerprinter, Result, SampleRate, StreamingFingerprinter, TimestampMs};
@@ -159,8 +160,8 @@ pub struct Haitsma {
     /// (start_bin, end_bin)` (exclusive end). Eliminates per-bin branching
     /// in the energy accumulation loop and enables SIMD auto-vectorization.
     band_ranges: Vec<(usize, usize)>,
-    /// Reused per-frame power spectrum (`n_bins` elements) across `extract`
-    /// calls — one STFT frame at a time via [`ShortTimeFFT::process_frame_power`].
+    /// Reused power spectra of up to eight frames (`LANES · n_bins`
+    /// elements) across `extract` calls, one row per frame.
     power_buf: Vec<f32>,
 }
 
@@ -302,8 +303,8 @@ impl Haitsma {
         }
 
         let n_bins = self.stft.n_bins();
-        if self.power_buf.len() != n_bins {
-            self.power_buf.resize(n_bins, 0.0);
+        if self.power_buf.len() != LANES * n_bins {
+            self.power_buf.resize(LANES * n_bins, 0.0);
         }
 
         let total_frames = n_frames;
@@ -316,20 +317,31 @@ impl Haitsma {
         let hop = HAITSMA_HOP;
         let n_fft = HAITSMA_N_FFT;
         let mut prev_energy: Option<[f32; HAITSMA_N_BANDS]> = None;
-        for f in 0..n_frames {
-            let start = f * hop;
+        // Up to eight frames share one eight-lane transform; each row is
+        // bit-identical to one frame at a time and is consumed in order.
+        let mut first = 0;
+        while first < n_frames {
+            let batch = (n_frames - first).min(LANES);
+            let windows: [&[f32]; LANES] = core::array::from_fn(|j| {
+                let start = (first + j.min(batch - 1)) * hop;
+                &samples[start..start + n_fft]
+            });
+            let rows = &mut self.power_buf[..batch * n_bins];
             self.stft
-                .process_frame_power(&samples[start..start + n_fft], &mut self.power_buf)
-                .expect("power_buf is sized n_bins and frames are exactly n_fft");
-            let e = band_energies(&self.power_buf, &self.band_ranges);
-            if let Some(prev) = prev_energy {
-                frames.push(pack_frame_bits(&e, &prev));
-            }
-            prev_energy = Some(e);
+                .process_frames_power(&windows[..batch], rows)
+                .expect("power_buf holds batch * n_bins values and frames are exactly n_fft");
+            for (f, row) in (first..).zip(rows.chunks_exact(n_bins)) {
+                let e = band_energies(row, &self.band_ranges);
+                if let Some(prev) = prev_energy {
+                    frames.push(pack_frame_bits(&e, &prev));
+                }
+                prev_energy = Some(e);
 
-            if (f + 1) % interval == 0 {
-                progress((f + 1) as f32 / total_frames as f32);
+                if (f + 1) % interval == 0 {
+                    progress((f + 1) as f32 / total_frames as f32);
+                }
             }
+            first += batch;
         }
         progress(1.0);
 
@@ -533,7 +545,7 @@ pub struct StreamingHaitsma {
     /// Precomputed contiguous bin ranges for each band.
     band_ranges: Vec<(usize, usize)>,
 
-    /// Per-bin scratch for one frame's power spectrum.
+    /// Power spectra of up to eight frames, one `n_bins` row each.
     frame_power: Vec<f32>,
 
     /// Whether we've seen any frame at all (frame 0 has no hash but we
@@ -596,7 +608,7 @@ impl StreamingHaitsma {
             stft,
             sample_carry: Vec::with_capacity(HAITSMA_N_FFT + crate::pcm::PUSH_BLOCK),
             band_ranges,
-            frame_power: alloc::vec![0.0_f32; n_bins],
+            frame_power: alloc::vec![0.0_f32; LANES * n_bins],
             has_prev: false,
             prev_energy: [0.0_f32; HAITSMA_N_BANDS],
             next_frame_idx: 1,
@@ -629,27 +641,36 @@ impl StreamingHaitsma {
         for block in samples.chunks(crate::pcm::PUSH_BLOCK) {
             crate::pcm::extend_sanitized(&mut self.sample_carry, block);
 
+            let n_bins = self.stft.n_bins();
             let mut off = 0usize;
             while self.sample_carry.len() - off >= HAITSMA_N_FFT {
+                // Every complete frame in the carry, up to eight at a time.
+                let ready = (self.sample_carry.len() - off - HAITSMA_N_FFT) / HAITSMA_HOP + 1;
+                let batch = ready.min(LANES);
+                let carry = &self.sample_carry;
+                let windows: [&[f32]; LANES] = core::array::from_fn(|j| {
+                    let start = off + j.min(batch - 1) * HAITSMA_HOP;
+                    &carry[start..start + HAITSMA_N_FFT]
+                });
+                let rows = &mut self.frame_power[..batch * n_bins];
                 self.stft
-                    .process_frame_power(
-                        &self.sample_carry[off..off + HAITSMA_N_FFT],
-                        &mut self.frame_power,
-                    )
-                    .expect("frame_power is sized n_bins and frames are exactly n_fft");
-                let e = band_energies(&self.frame_power, &self.band_ranges);
-
-                if self.has_prev {
-                    let hash = pack_frame_bits(&e, &self.prev_energy);
-                    let abs_frame = self.next_frame_idx;
-                    let t_ms = (abs_frame as u64 * HAITSMA_HOP as u64 * 1000) / HAITSMA_SR as u64;
-                    self.pending.push((TimestampMs(t_ms), hash));
-                    self.next_frame_idx += 1;
-                } else {
-                    self.has_prev = true;
+                    .process_frames_power(&windows[..batch], rows)
+                    .expect("frame_power holds batch * n_bins values and frames are exactly n_fft");
+                for row in rows.chunks_exact(n_bins) {
+                    let e = band_energies(row, &self.band_ranges);
+                    if self.has_prev {
+                        let hash = pack_frame_bits(&e, &self.prev_energy);
+                        let abs_frame = self.next_frame_idx;
+                        let t_ms =
+                            (abs_frame as u64 * HAITSMA_HOP as u64 * 1000) / HAITSMA_SR as u64;
+                        self.pending.push((TimestampMs(t_ms), hash));
+                        self.next_frame_idx += 1;
+                    } else {
+                        self.has_prev = true;
+                    }
+                    self.prev_energy = e;
                 }
-                self.prev_energy = e;
-                off += HAITSMA_HOP;
+                off += batch * HAITSMA_HOP;
             }
             self.sample_carry.drain(0..off);
         }

@@ -143,7 +143,7 @@ impl RealFft {
             let (bin, mirror) = untangle(
                 simd::load_complex8(out),
                 simd::load_complex8_reversed(rev),
-                (f32x8::new(*twiddle.0), f32x8::new(*twiddle.1)),
+                (f32x8::from(*twiddle.0), f32x8::from(*twiddle.1)),
                 f32x8::splat(0.5),
             );
             simd::store_complex8(out, bin.0, bin.1);

@@ -2,7 +2,8 @@
 //!
 //! [`ShortTimeFFT::process_frame_power`](super::stft::ShortTimeFFT::process_frame_power)
 //! transforms one frame at a time with rustfft's scalar plan, and that FFT
-//! is about half of what Wang and Panako extraction spend. This module runs
+//! is about half of what Wang and Panako extraction spend and nearly all of
+//! what Haitsma spends. This module runs
 //! the same plan on eight frames side by side: every `f32` operation of the
 //! scalar code becomes the same operation on an `f32x8` whose lane `j`
 //! holds frame `j`. Lanes never mix, and every lane gets the scalar code's
@@ -11,11 +12,13 @@
 //! path on every target.
 //!
 //! The plan reproduced is the one rustfft 6.4's `FftPlannerScalar` builds
-//! for a complex length `2^e` with odd `e ≥ 7` (128, 512, 2048, …), that
-//! is `n_fft` = 256, 1024, 4096, …: `Radix4` over an 8-point base. That is
-//! a base-4 digit-reversed transpose, `Butterfly8` on every 8-point chunk,
-//! then radix-4 layers with twiddles. The real-FFT post-processing is
-//! [`untangle`] from [`stft`](super::stft) and the power step is the one in
+//! for a complex length `2^e` with `e ≥ 7` (128, 256, 512, …), that is
+//! `n_fft` = 256, 512, 1024, …: `Radix4` over an 8-point base when `e` is
+//! odd and over a 16-point base when it is even. That is a base-4
+//! digit-reversed transpose, `Butterfly8` or `Butterfly16` on every
+//! base-length chunk, then radix-4 layers with twiddles. The real-FFT
+//! post-processing is [`untangle`] from [`stft`](super::stft) and the power
+//! step is the one in
 //! [`simd::complex_power_into`](super::simd::complex_power_into), both
 //! applied lane-wise. [`supports`] says which sizes this covers; callers
 //! use the one-frame path for the rest.
@@ -30,15 +33,23 @@ use super::stft::{RealFft, untangle};
 /// Frames transformed per call: one per `f32x8` lane.
 pub(crate) const LANES: usize = 8;
 
-/// Length of the base butterfly of the reproduced plan.
-const BASE: usize = 8;
-
 /// Whether [`LaneFft`] reproduces rustfft's scalar plan for `n_fft`: a
-/// complex length `n_fft / 2 = 2^e` with odd `e ≥ 7`, which rustfft's scalar
-/// planner turns into `Radix4` over `Butterfly8`. (`e = 5` gets a dedicated
-/// 32-point butterfly and even `e` a 16-point base, neither reproduced here.)
+/// complex length `n_fft / 2 = 2^e` with `e ≥ 7`, which rustfft's scalar
+/// planner turns into `Radix4` over a [`base_len`]-point butterfly. Shorter
+/// lengths get dedicated butterflies, not reproduced here.
 pub(crate) fn supports(n_fft: usize) -> bool {
-    n_fft >= 256 && n_fft.is_power_of_two() && (n_fft / 2).trailing_zeros() % 2 == 1
+    n_fft >= 256 && n_fft.is_power_of_two()
+}
+
+/// The base butterfly rustfft's planner puts under `Radix4` for the complex
+/// length `half` (a power of two): 8 points when `log2(half)` is odd, 16
+/// when it is even, so that `half / base` is a power of four.
+fn base_len(half: usize) -> usize {
+    if half.trailing_zeros() % 2 == 1 {
+        8
+    } else {
+        16
+    }
 }
 
 /// Eight complex values, one per lane. The methods are the `num_complex`
@@ -128,6 +139,77 @@ fn butterfly8(x: [C8; 8], root2: f32x8) -> [C8; 8] {
     [a0, a1, a2, a3, b0, b1, b2, b3]
 }
 
+/// Lane `k` of an in-place chunk as one complex value.
+#[inline(always)]
+fn at<const N: usize>(re: &[f32x8; N], im: &[f32x8; N], k: usize) -> C8 {
+    C8 {
+        re: re[k],
+        im: im[k],
+    }
+}
+
+/// [`butterfly8`] on one 8-point chunk, in place.
+#[inline(always)]
+fn butterfly8_in_place(re: &mut [f32x8; 8], im: &mut [f32x8; 8], root2: f32x8) {
+    let y = butterfly8(core::array::from_fn(|k| at(re, im, k)), root2);
+    for (k, y) in y.into_iter().enumerate() {
+        (re[k], im[k]) = (y.re, y.im);
+    }
+}
+
+/// rustfft's forward `Butterfly16::perform_fft_contiguous` on one 16-point
+/// chunk, in place: one split-radix step, `Butterfly8` on the even inputs
+/// and `Butterfly4` on the two odd quarters, joined by twiddles.
+/// `twiddles` are `compute_twiddle(k, 16)` for `k` = 1, 2, 3; the second
+/// quarter takes their conjugates.
+///
+/// Every intermediate is a fixed-index local, so the 16 values never go
+/// through a whole-array copy.
+#[inline(always)]
+fn butterfly16_in_place(
+    re: &mut [f32x8; 16],
+    im: &mut [f32x8; 16],
+    root2: f32x8,
+    twiddles: [(f32, f32); 3],
+) {
+    let x = |k| at(re, im, k);
+    let evens = butterfly8([x(0), x(2), x(4), x(6), x(8), x(10), x(12), x(14)], root2);
+    let mut n1 = butterfly4([x(1), x(5), x(9), x(13)]);
+    let mut n3 = butterfly4([x(15), x(3), x(7), x(11)]);
+    for (k, &(t_re, t_im)) in (1..4).zip(&twiddles) {
+        n1[k] = n1[k].mul_twiddle((t_re, t_im));
+        n3[k] = n3[k].mul_twiddle((t_re, -t_im));
+    }
+    for k in 0..4 {
+        let (sum, diff) = butterfly2(n1[k], n3[k]);
+        (n1[k], n3[k]) = (sum, diff.rotate_90());
+    }
+    for k in 0..4 {
+        let low = evens[k].add(n1[k]);
+        let high = evens[k + 4].add(n3[k]);
+        let low_back = evens[k].sub(n1[k]);
+        let high_back = evens[k + 4].sub(n3[k]);
+        (re[k], im[k]) = (low.re, low.im);
+        (re[k + 4], im[k + 4]) = (high.re, high.im);
+        (re[k + 8], im[k + 8]) = (low_back.re, low_back.im);
+        (re[k + 12], im[k + 12]) = (high_back.re, high_back.im);
+    }
+}
+
+/// The base butterfly on every `N`-point chunk of the lane buffers.
+#[inline(always)]
+fn base_pass<const N: usize>(
+    re: &mut [f32x8],
+    im: &mut [f32x8],
+    butterfly: impl Fn(&mut [f32x8; N], &mut [f32x8; N]),
+) {
+    let (re, _) = re.as_chunks_mut::<N>();
+    let (im, _) = im.as_chunks_mut::<N>();
+    for (re, im) in re.iter_mut().zip(im) {
+        butterfly(re, im);
+    }
+}
+
 /// One radix-4 layer on one `4 · columns` chunk: rustfft's `butterfly_4`
 /// (`algorithm::radixn`) with that layer's twiddles, three per column.
 #[inline(always)]
@@ -201,16 +283,19 @@ fn twiddle(index: usize, fft_len: usize) -> (f32, f32) {
 /// Eight-lane power spectra for one `n_fft` (see the module docs).
 ///
 /// Holds about `n_fft · 44` bytes of tables and lane buffers (45 KB at
-/// `n_fft = 1024`, most of it the two lane buffers).
+/// `n_fft = 1024`, 90 KB at 2048, most of it the two lane buffers).
 pub(crate) struct LaneFft {
     n_fft: usize,
     /// Complex FFT length, `n_fft / 2`.
     half: usize,
-    /// Where packed complex sample `i` (real `2i`, imaginary `2i + 1`)
-    /// lands after rustfft's digit-reversed transpose.
-    perm: Vec<u32>,
+    /// Length of the base butterfly, 8 or 16 ([`base_len`]).
+    base: usize,
+    /// For each slot of the transposed buffer, the packed complex sample
+    /// (real `2i`, imaginary `2i + 1`) that rustfft's digit-reversed
+    /// transpose puts there.
+    source: Vec<u32>,
     /// The window values for the real and imaginary half of each slot, in
-    /// transposed order: `window[2i]` and `window[2i + 1]` at `perm[i]`.
+    /// slot order: `window[2i]` and `window[2i + 1]` for `i = source[slot]`.
     window_re: Vec<f32>,
     window_im: Vec<f32>,
     /// Radix-4 twiddles, bottom layer first, three per column, packed as
@@ -222,6 +307,8 @@ pub(crate) struct LaneFft {
     post_im: Vec<f32>,
     /// rustfft's `Butterfly8` constant, `sqrt(0.5)`.
     root2: f32x8,
+    /// `Butterfly16`'s twiddles (unused under an 8-point base).
+    base_twiddles: [(f32, f32); 3],
     /// Lane buffers: `half + 1` complex values per lane (the extra one is
     /// the Nyquist bin of the real spectrum).
     re: Vec<f32x8>,
@@ -238,28 +325,26 @@ impl LaneFft {
             "LaneFft does not reproduce the plan for n_fft = {n_fft}"
         );
         let half = n_fft / 2;
-
-        // `bitreversed_transpose::<4>(BASE, input, output)`: input
-        // `x + y · width` goes to `y + rev(x) · BASE`.
-        let width = half / BASE;
+        let base = base_len(half);
+        // `bitreversed_transpose::<4>(base, input, output)`: input
+        // `x + y · width` goes to `y + rev(x) · base`.
+        let width = half / base;
         let digits = width.trailing_zeros() / 2;
-        let mut perm = vec![0_u32; half];
+        let mut source = vec![0_u32; half];
         for x in 0..width {
             let rev = reverse_base4(x, digits);
-            for y in 0..BASE {
-                perm[x + y * width] = u32::try_from(y + rev * BASE).expect("n_fft fits u32");
+            for y in 0..base {
+                source[y + rev * base] = u32::try_from(x + y * width).expect("n_fft fits u32");
             }
         }
-        let mut window_re = vec![0.0; half];
-        let mut window_im = vec![0.0; half];
-        for (pair, &slot) in window.chunks_exact(2).zip(&perm) {
-            window_re[slot as usize] = pair[0];
-            window_im[slot as usize] = pair[1];
-        }
+        let (window_re, window_im) = source
+            .iter()
+            .map(|&i| (window[2 * i as usize], window[2 * i as usize + 1]))
+            .unzip();
 
         // `Radix4::new_with_base`: for each layer, columns `i`, `k` = 1..4.
         let mut twiddles = Vec::with_capacity(half);
-        let mut cross = BASE;
+        let mut cross = base;
         while cross < half {
             let columns = cross;
             cross *= 4;
@@ -274,13 +359,15 @@ impl LaneFft {
         Self {
             n_fft,
             half,
-            perm,
+            base,
+            source,
             window_re,
             window_im,
             twiddles,
             post_re: post_re.to_vec(),
             post_im: post_im.to_vec(),
             root2: f32x8::splat(libm::sqrt(0.5) as f32),
+            base_twiddles: [twiddle(1, 16), twiddle(2, 16), twiddle(3, 16)],
             re: vec![f32x8::ZERO; half + 1],
             im: vec![f32x8::ZERO; half + 1],
         }
@@ -294,8 +381,7 @@ impl LaneFft {
         debug_assert!((1..=LANES).contains(&frames.len()));
         debug_assert!(frames.iter().all(|f| f.len() == self.n_fft));
         debug_assert_eq!(out.len(), frames.len() * n_bins);
-        self.load(frames);
-        self.fft();
+        self.transform(frames);
         self.power();
         let power: &[f32] = bytemuck::cast_slice(&self.re[..n_bins]);
         for (lane, row) in out.chunks_exact_mut(n_bins).enumerate() {
@@ -305,49 +391,46 @@ impl LaneFft {
         }
     }
 
-    /// Window `frames` into the lanes as packed complex values, already in
-    /// transposed order. Lanes without a frame are zeroed: whatever the last
-    /// call left there stays out of the arithmetic.
-    fn load(&mut self, frames: &[&[f32]]) {
+    /// rustfft's `Radix4::perform_fft_out_of_place` on the windowed
+    /// `frames`, one per lane: the digit-reversed transpose, the base
+    /// butterfly on every chunk, then the radix-4 layers.
+    ///
+    /// The transpose is a gather: each slot reads its sample from all the
+    /// frames at once and is written once. (Filling one frame's lane at a
+    /// time touched every slot once per frame, which at `n_fft = 2048` no
+    /// longer fits in L1 and cost more than the FFT.) A slot holds
+    /// `sample * window` for each lane with a frame, as `simd::mul_into`
+    /// computes it. Lanes without a frame read the last frame and are then
+    /// zeroed, so whatever the last call left there stays out of the
+    /// arithmetic.
+    fn transform(&mut self, frames: &[&[f32]]) {
         let half = self.half;
-        {
-            let re: &mut [f32] = bytemuck::cast_slice_mut(&mut self.re[..half]);
-            let im: &mut [f32] = bytemuck::cast_slice_mut(&mut self.im[..half]);
-            for (lane, frame) in frames.iter().enumerate() {
-                let (pairs, _) = frame[..self.n_fft].as_chunks::<2>();
-                for (&slot, pair) in self.perm.iter().zip(pairs) {
-                    let at = slot as usize * LANES + lane;
-                    re[at] = pair[0];
-                    im[at] = pair[1];
-                }
-            }
-        }
-        let lane_index = f32x8::new([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        let last = frames.len() - 1;
+        let pairs: [&[[f32; 2]]; LANES] =
+            core::array::from_fn(|lane| frames[lane.min(last)].as_chunks::<2>().0);
+        let lane_index = f32x8::from([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
         let used = lane_index.simd_lt(f32x8::splat(frames.len() as f32));
-        let slots = self.re[..half].iter_mut().zip(&mut self.im[..half]);
-        for ((re, im), (&w_re, &w_im)) in slots.zip(self.window_re.iter().zip(&self.window_im)) {
-            // `sample * window`, as `simd::mul_into` computes it; the mask
-            // keeps a used lane's bits and zeroes the others.
-            *re = (*re * f32x8::splat(w_re)) & used;
-            *im = (*im * f32x8::splat(w_im)) & used;
-        }
-    }
-
-    /// rustfft's `Radix4::perform_fft_out_of_place` after the transpose:
-    /// `Butterfly8` on every chunk, then the radix-4 layers.
-    fn fft(&mut self) {
-        let half = self.half;
         let (re, im) = (&mut self.re[..half], &mut self.im[..half]);
-        for (re, im) in re.chunks_exact_mut(BASE).zip(im.chunks_exact_mut(BASE)) {
-            let x: [C8; 8] = core::array::from_fn(|k| C8 {
-                re: re[k],
-                im: im[k],
-            });
-            for (k, y) in butterfly8(x, self.root2).into_iter().enumerate() {
-                (re[k], im[k]) = (y.re, y.im);
-            }
+        let slots = re.iter_mut().zip(im.iter_mut()).zip(&self.source);
+        let windows = self.window_re.iter().zip(&self.window_im);
+        for (((re, im), &i), (&w_re, &w_im)) in slots.zip(windows) {
+            let i = i as usize;
+            let sample_re = f32x8::from(core::array::from_fn(|lane| pairs[lane][i][0]));
+            let sample_im = f32x8::from(core::array::from_fn(|lane| pairs[lane][i][1]));
+            *re = (sample_re * f32x8::splat(w_re)) & used;
+            *im = (sample_im * f32x8::splat(w_im)) & used;
         }
-        let mut columns = BASE;
+
+        let root2 = self.root2;
+        if self.base == 8 {
+            base_pass(re, im, |re, im| butterfly8_in_place(re, im, root2));
+        } else {
+            let base_twiddles = self.base_twiddles;
+            base_pass(re, im, |re, im| {
+                butterfly16_in_place(re, im, root2, base_twiddles);
+            });
+        }
+        let mut columns = self.base;
         let mut twiddles: &[(f32, f32)] = &self.twiddles;
         while columns < half {
             let cross = columns * 4;
@@ -425,19 +508,23 @@ mod tests {
     }
 
     #[test]
-    fn supports_exactly_the_radix4_over_butterfly8_sizes() {
-        for n_fft in [256, 1024, 4096, 16_384] {
+    fn supports_exactly_the_radix4_sizes() {
+        for n_fft in [256, 512, 1024, 2048, 4096, 8192, 16_384] {
             assert!(supports(n_fft), "{n_fft}");
         }
-        for n_fft in [0, 1, 2, 16, 32, 64, 128, 512, 2048, 8192, 1000] {
+        for n_fft in [0, 1, 2, 16, 32, 64, 128, 1000, 1536, 3000] {
             assert!(!supports(n_fft), "{n_fft}");
         }
+        assert_eq!(base_len(128), 8);
+        assert_eq!(base_len(256), 16);
+        assert_eq!(base_len(1024), 16);
+        assert_eq!(base_len(2048), 8);
     }
 
     #[cfg(feature = "std")]
     #[test]
     fn libm_twiddles_equal_the_std_ones_rustfft_uses() {
-        for half in [128, 512, 2048, 8192] {
+        for half in [16, 128, 256, 512, 1024, 2048, 4096, 8192] {
             for index in 0..half {
                 let constant = -2f64 * core::f64::consts::PI / half as f64;
                 let angle = constant * index as f64;
@@ -460,15 +547,14 @@ mod tests {
     /// plan on each, bit for bit.
     #[test]
     fn fft_matches_rustfft_bit_for_bit() {
-        for half in [128, 512, 2048, 8192] {
+        for half in [128, 256, 512, 1024, 2048, 4096, 8192] {
             let n_fft = 2 * half;
             let window = vec![1.0_f32; n_fft];
             let mut lanes = LaneFft::new(&RealFft::new(n_fft), &window);
             let frames: Vec<Vec<f32>> =
                 (0..LANES as u32).map(|s| signal(0xF0 + s, n_fft)).collect();
             let refs: Vec<&[f32]> = frames.iter().map(Vec::as_slice).collect();
-            lanes.load(&refs);
-            lanes.fft();
+            lanes.transform(&refs);
             let fft = FftPlannerScalar::new().plan_fft_forward(half);
             let mut scratch = vec![Complex::new(0.0_f32, 0.0); fft.get_outofplace_scratch_len()];
             for (lane, frame) in frames.iter().enumerate() {
@@ -495,7 +581,7 @@ mod tests {
     /// one, so stale lanes would show up.
     #[test]
     fn power_rows_match_process_frame_power_bit_for_bit() {
-        for n_fft in [256, 1024, 4096] {
+        for n_fft in [256, 512, 1024, 2048, 4096] {
             for window in [WindowKind::Hann, WindowKind::Hamming] {
                 let hop = n_fft / 8;
                 let mut stft = ShortTimeFFT::new(StftConfig {

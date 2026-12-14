@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+No hash layout, wire format, frame rate, default threshold, error message or
+public signature changed, and every fingerprint is bit-identical to 0.4.8.
+Measured against 0.4.8 on the four 44.1 kHz test tracks (64 s of audio),
+resampled once before timing, one binary per version, best of 25 runs
+interleaved between the two and pinned to one core, with callgrind
+instruction counts; every offline and streaming output was checksummed and
+matched.
+
+### Performance
+
+- **Haitsma computes eight spectrogram frames at once, like Wang and
+  Panako.** The eight-lane FFT now also reproduces rustfft's plan for
+  complex lengths whose base is a 16-point butterfly (`n_fft` = 512, 2048,
+  8192, …), which includes Haitsma's 2048-point transform, and `Haitsma` and
+  `StreamingHaitsma` hand it up to eight frames per call. `Butterfly16` is
+  reproduced the same way as `Butterfly8`: the scalar code's operations in
+  its order, one frame per lane, nothing fused. The lane FFT is checked
+  against rustfft bit for bit at every power of two from 128 to 8192 complex
+  points, and against the one-frame path at `n_fft` 256 to 4096. Offline
+  Haitsma is **2.53× faster** (32.5 → 12.9 ms; 2.56× fewer instructions),
+  streaming 2.44× (34.4 → 14.1 ms).
+- **The eight-lane FFT fills its lanes in one pass.** Each slot of the
+  transposed buffer now gathers its sample from all eight frames at once,
+  instead of each frame being written into its own lane in turn, and the
+  base butterflies work in place. Writing one lane at a time touched every
+  slot eight times; at `n_fft = 2048` the buffers no longer fit in L1 and
+  that load cost more than the transform. Wang is 1.11× faster (−5.4 %
+  instructions), Panako 1.09× (−5.1 %), and streaming Wang and Panako 1.06×.
+
+### Memory
+
+- **A Haitsma extractor, offline or streaming, holds about 120 KB more**:
+  the eight-lane FFT's tables and buffers (about 90 KB at `n_fft = 2048`)
+  and room for eight power spectra instead of one.
+
+### Internal
+
+- Vectors are built with `f32x8::from` instead of `f32x8::new`, which
+  `wide` 1.8 deprecates; `From` works with every `wide` from the required
+  1.6, so a lockfile update to `wide` 1.8 no longer fails `-D warnings`
+  builds.
+
 ## [0.4.8] - 2026-12-14
 
 No hash layout, wire format, frame rate, default threshold, error message or

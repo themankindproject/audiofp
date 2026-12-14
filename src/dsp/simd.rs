@@ -38,11 +38,10 @@ use wide::{f32x8, i32x8, u32x8};
 /// `off + 8 <= s.len()` (all call sites iterate `n/8` complete chunks).
 #[inline]
 pub(crate) fn load8(s: &[f32], off: usize) -> f32x8 {
-    f32x8::new(
-        s[off..off + 8]
-            .try_into()
-            .expect("simd chunk is exactly 8 elements: loop iterates n/8 complete chunks"),
-    )
+    let chunk: [f32; 8] = s[off..off + 8]
+        .try_into()
+        .expect("simd chunk is exactly 8 elements: loop iterates n/8 complete chunks");
+    f32x8::from(chunk)
 }
 
 /// Store 8 floats starting at `off`.
@@ -120,7 +119,7 @@ pub(crate) fn dot_core_x4(a: [&[f32]; 4], b: [&[f32]; 4]) -> [f32; 4] {
     let mut acc = [f32x8::ZERO; 4];
     for i in 0..chunks {
         for j in 0..4 {
-            acc[j] = f32x8::new(a[j].0[i]) * f32x8::new(b[j].0[i]) + acc[j];
+            acc[j] = f32x8::from(a[j].0[i]) * f32x8::from(b[j].0[i]) + acc[j];
         }
     }
 
@@ -371,8 +370,8 @@ pub(crate) fn log2_lanes(x1: f32x8) -> f32x8 {
 #[inline(always)]
 pub(crate) fn load_complex8(bins: &[Complex<f32>; 8]) -> (f32x8, f32x8) {
     (
-        f32x8::new(bins.map(|bin| bin.re)),
-        f32x8::new(bins.map(|bin| bin.im)),
+        f32x8::from(bins.map(|bin| bin.re)),
+        f32x8::from(bins.map(|bin| bin.im)),
     )
 }
 
@@ -381,8 +380,8 @@ pub(crate) fn load_complex8(bins: &[Complex<f32>; 8]) -> (f32x8, f32x8) {
 #[inline(always)]
 pub(crate) fn load_complex8_reversed(bins: &[Complex<f32>; 8]) -> (f32x8, f32x8) {
     (
-        f32x8::new(core::array::from_fn(|l| bins[7 - l].re)),
-        f32x8::new(core::array::from_fn(|l| bins[7 - l].im)),
+        f32x8::from(core::array::from_fn(|l| bins[7 - l].re)),
+        f32x8::from(core::array::from_fn(|l| bins[7 - l].im)),
     )
 }
 
@@ -533,7 +532,7 @@ mod tests {
             .zip(b.chunks_exact(8))
             .filter(|(x, y)| {
                 let lanes: [f32; 8] = core::array::from_fn(|l| x[l] * 1e4 + y[l]);
-                hsum8(f32x8::new(lanes)).to_bits() != avx_order(lanes).to_bits()
+                hsum8(f32x8::from(lanes)).to_bits() != avx_order(lanes).to_bits()
             })
             .count();
         assert!(order_differs > 0, "inputs do not distinguish lane order");
@@ -673,7 +672,7 @@ mod tests {
         for chunk in inputs.chunks(8) {
             let mut lanes = [1.0_f32; 8];
             lanes[..chunk.len()].copy_from_slice(chunk);
-            let got = log2_lanes(f32x8::new(lanes)).to_array();
+            let got = log2_lanes(f32x8::from(lanes)).to_array();
             for (l, &x) in chunk.iter().enumerate() {
                 let want = log2_ref(x, false);
                 assert!(
@@ -707,7 +706,7 @@ mod tests {
             for (l, lane) in lanes.iter_mut().enumerate() {
                 *lane = f32::from_bits((hi << 3) | l as u32);
             }
-            let v = f32x8::new(lanes);
+            let v = f32x8::from(lanes);
             let (ours, theirs) = (log2_lanes(v).to_array(), v.log2().to_array());
             for (l, (o, t)) in ours.iter().zip(&theirs).enumerate() {
                 assert!(same(*o, *t), "input {:#x}", (hi << 3) | l as u32);

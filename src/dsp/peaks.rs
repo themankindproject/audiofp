@@ -481,7 +481,7 @@ fn has_nan(row: &[f32]) -> bool {
     let (chunks, tail) = row.as_chunks::<8>();
     let mut unordered = wide::f32x8::ZERO;
     for &chunk in chunks {
-        let v = wide::f32x8::new(chunk);
+        let v = wide::f32x8::from(chunk);
         unordered |= v.simd_ne(v);
     }
     unordered.any() || tail.iter().any(|v| v.is_nan())
@@ -521,7 +521,7 @@ fn max_pair_into<const NAN_FREE: bool>(a: &[f32], b: &[f32], out: &mut [f32]) {
     let (a_chunks, a_tail) = a.as_chunks::<8>();
     let (b_chunks, b_tail) = b.as_chunks::<8>();
     for ((o, &x), &y) in out_chunks.iter_mut().zip(a_chunks).zip(b_chunks) {
-        *o = lane_max::<NAN_FREE>(wide::f32x8::new(x), wide::f32x8::new(y)).to_array();
+        *o = lane_max::<NAN_FREE>(wide::f32x8::from(x), wide::f32x8::from(y)).to_array();
     }
     for ((o, &x), &y) in out_tail.iter_mut().zip(a_tail).zip(b_tail) {
         *o = x.max(y);
@@ -536,7 +536,7 @@ fn max_assign<const NAN_FREE: bool>(acc: &mut [f32], x: &[f32]) {
     let (acc_chunks, acc_tail) = acc.as_chunks_mut::<8>();
     let (x_chunks, x_tail) = x.as_chunks::<8>();
     for (a, &b) in acc_chunks.iter_mut().zip(x_chunks) {
-        *a = lane_max::<NAN_FREE>(wide::f32x8::new(*a), wide::f32x8::new(b)).to_array();
+        *a = lane_max::<NAN_FREE>(wide::f32x8::from(*a), wide::f32x8::from(b)).to_array();
     }
     for (a, &b) in acc_tail.iter_mut().zip(x_tail) {
         *a = a.max(b);
