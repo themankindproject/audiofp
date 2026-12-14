@@ -31,6 +31,18 @@ counts.
 
 ### Performance
 
+- **Wang and Panako compute eight spectrogram frames at once, one per SIMD
+  lane.** Each lane runs rustfft's own scalar plan for the 512-point
+  transform (digit-reversed transpose, `Butterfly8`, radix-4 layers), then
+  the real-FFT post-processing and the power step, with every operation in
+  the scalar code's order and nothing fused. So every power value is
+  bit-identical to the one-frame path on every target; tests compare the
+  lanes against rustfft and against `process_frame_power` directly. The
+  spectrogram stage drops from 1.23 G to 0.56 G instructions on the
+  394 s test set. Offline extraction runs 1.53–1.55× fewer instructions
+  (timed 1.5× faster) and streaming 1.49–1.51× fewer (timed 1.2–1.3×).
+  It covers `n_fft` 256, 1024, 4096, …; other sizes, Haitsma's 2048
+  included, keep the one-frame path.
 - **`SincResampler` builds one kernel row for an integer decimation ratio**
   (48 kHz → 8 kHz, 16 kHz → 8 kHz, …) instead of all `polyphase_steps` rows:
   such a ratio only ever reads row 0. Construction drops from 0.4–0.8 ms to
@@ -51,6 +63,9 @@ counts.
 
 ### Memory
 
+- **A Wang or Panako extractor, offline or streaming, holds about 60 KB
+  more** for the eight-lane tables and rows above (45 KB of tables and lane
+  buffers, built on the first batch, plus seven more spectrogram rows).
 - **`PanakoIndex` postings are 12 bytes, down from 16.** A posting carried the
   hash's `t_b`, which no query reads. The test catalog's index went from
   53.5 MB to 48.8 MB (−8.8 %), measured with a counting allocator, which

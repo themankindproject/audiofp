@@ -17,6 +17,7 @@
 //! roadmap (currently blocked by `rustfft` transitively requiring
 //! `num-traits/std`).
 
+pub(crate) mod lane_fft;
 pub mod mel;
 pub mod peaks;
 pub mod resample;

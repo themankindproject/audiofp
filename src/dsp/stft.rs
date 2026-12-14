@@ -18,6 +18,7 @@ use num_complex::Complex;
 use rustfft::{Fft, FftPlannerScalar};
 use wide::f32x8;
 
+use crate::dsp::lane_fft::{self, LaneFft};
 use crate::dsp::simd;
 use crate::dsp::windows::{WindowKind, make_window};
 
@@ -86,6 +87,12 @@ impl RealFft {
             twiddle_im,
             scratch,
         }
+    }
+
+    /// The post-processing twiddles: real and imaginary parts of
+    /// `0.5 * e^{-2πik/len}` for `k in 1..ceil(len/4)`.
+    pub(crate) fn post_twiddles(&self) -> (&[f32], &[f32]) {
+        (&self.twiddle_re, &self.twiddle_im)
     }
 
     /// Transform `input` (`len` samples; used as scratch) into `output`
@@ -171,7 +178,7 @@ impl RealFft {
 /// Generic so the scalar tail and the 8-lane loop share one definition of
 /// the arithmetic, and with it one rounding sequence.
 #[inline(always)]
-fn untangle<T>(bin: (T, T), mirror: (T, T), twiddle: (T, T), half: T) -> ((T, T), (T, T))
+pub(crate) fn untangle<T>(bin: (T, T), mirror: (T, T), twiddle: (T, T), half: T) -> ((T, T), (T, T))
 where
     T: Copy + Add<Output = T> + Sub<Output = T> + Mul<Output = T>,
 {
@@ -255,6 +262,9 @@ pub struct ShortTimeFFT {
     window: Vec<f32>,
     scratch_in: Vec<f32>,
     scratch_out: Vec<Complex<f32>>,
+    /// Eight-frame transform for [`process_frames_power`](Self::process_frames_power),
+    /// built on its first batch when `n_fft` is a size it reproduces.
+    lanes: Option<LaneFft>,
 }
 
 impl core::fmt::Debug for ShortTimeFFT {
@@ -311,6 +321,7 @@ impl ShortTimeFFT {
             window,
             scratch_in,
             scratch_out,
+            lanes: None,
         })
     }
 
@@ -529,6 +540,52 @@ impl ShortTimeFFT {
     /// `frame.len() != n_fft` or `out.len() != n_bins`.
     pub fn process_frame(&mut self, frame: &[f32], out: &mut [f32]) -> crate::Result<()> {
         self.run_frame(frame, out, crate::dsp::simd::complex_magnitude_into)
+    }
+
+    /// Power spectra of up to eight frames at once: frame `j` into row `j`
+    /// of `out` (`n_bins` values each), bit-identical to calling
+    /// [`process_frame_power`](Self::process_frame_power) on every frame.
+    ///
+    /// For an `n_fft` that [`lane_fft::supports`] and two or more frames the
+    /// frames share one eight-lane transform; otherwise they go one at a
+    /// time. The eight-lane tables are built on the first such batch.
+    ///
+    /// # Errors
+    ///
+    /// [`AfpError::Config`](crate::AfpError::Config) if `frames` is empty or
+    /// holds more than eight frames, a frame is not `n_fft` samples, or
+    /// `out.len() != frames.len() * n_bins`.
+    pub(crate) fn process_frames_power(
+        &mut self,
+        frames: &[&[f32]],
+        out: &mut [f32],
+    ) -> crate::Result<()> {
+        let n_bins = self.n_bins();
+        if frames.is_empty()
+            || frames.len() > lane_fft::LANES
+            || out.len() != frames.len() * n_bins
+            || frames.iter().any(|f| f.len() != self.cfg.n_fft)
+        {
+            return Err(crate::AfpError::Config(alloc::format!(
+                "process_frames_power needs 1..={} frames of n_fft = {} samples and \
+                 frames.len() * {n_bins} output values (got {} frames, {} values)",
+                lane_fft::LANES,
+                self.cfg.n_fft,
+                frames.len(),
+                out.len()
+            )));
+        }
+        if frames.len() >= 2 && lane_fft::supports(self.cfg.n_fft) {
+            let (fft, window) = (&self.fft, &self.window);
+            self.lanes
+                .get_or_insert_with(|| LaneFft::new(fft, window))
+                .power_rows(frames, out);
+            return Ok(());
+        }
+        for (frame, row) in frames.iter().zip(out.chunks_exact_mut(n_bins)) {
+            self.process_frame_power(frame, row)?;
+        }
+        Ok(())
     }
 
     /// Shared single-frame pipeline: validate lengths, apply the window,

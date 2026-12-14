@@ -7,6 +7,7 @@
 
 use alloc::vec::Vec;
 
+use crate::dsp::lane_fft::LANES;
 use crate::dsp::peaks::{Peak, PeakPicker, PeakPickerConfig};
 use crate::dsp::stft::{ShortTimeFFT, StftConfig};
 use crate::dsp::windows::WindowKind;
@@ -108,8 +109,8 @@ pub(crate) fn check_extract_preamble(
 pub(crate) struct FrontEnd {
     stft: ShortTimeFFT,
     picker: PeakPicker,
-    /// Pooled single-frame power / dB row.
-    frame: Vec<f32>,
+    /// Pooled power / dB rows, one per frame of an eight-frame batch.
+    rows: Vec<f32>,
 }
 
 impl FrontEnd {
@@ -135,12 +136,8 @@ impl FrontEnd {
             min_magnitude_linear: None,
             target_per_sec: peaks_per_sec,
         });
-        let frame = alloc::vec![0.0_f32; stft.n_bins()];
-        Self {
-            stft,
-            picker,
-            frame,
-        }
+        let rows = alloc::vec![0.0_f32; LANES * stft.n_bins()];
+        Self { stft, picker, rows }
     }
 
     /// Offline-extract sequence shared by `Wang` and `Panako`: validate the
@@ -228,23 +225,35 @@ impl FrontEnd {
         let total = n_frames * n_bins;
         let simd_end = total - total % 8;
         self.picker.begin(n_frames, n_bins, frames_per_sec);
-        for f in 0..n_frames {
-            let start = f * hop;
+        // Up to eight frames share one eight-lane transform; the rows come
+        // back bit-identical to one frame at a time, and are then converted
+        // and pushed in frame order as before.
+        let mut first = 0;
+        while first < n_frames {
+            let batch = (n_frames - first).min(LANES);
+            let frames: [&[f32]; LANES] = core::array::from_fn(|j| {
+                let start = (first + j.min(batch - 1)) * hop;
+                &samples[start..start + n_fft]
+            });
+            let rows = &mut self.rows[..batch * n_bins];
             self.stft
-                .process_frame_power(&samples[start..start + n_fft], &mut self.frame)
-                .expect("frame is sized n_bins and every frame is exactly n_fft");
-            let scalar_from = simd_end.saturating_sub(f * n_bins);
-            crate::dsp::simd::db_into_split(
-                &mut self.frame,
-                log_floor_power,
-                crate::dsp::DB_LOG2_FACTOR,
-                scalar_from,
-            );
-            self.picker.push_row(&self.frame);
-            let done = f + 1;
-            if done % interval == 0 && done < n_frames {
-                progress(weight * (done as f32 / n_frames as f32));
+                .process_frames_power(&frames[..batch], rows)
+                .expect("rows hold batch * n_bins values and every frame is exactly n_fft");
+            for (f, row) in (first..).zip(rows.chunks_exact_mut(n_bins)) {
+                let scalar_from = simd_end.saturating_sub(f * n_bins);
+                crate::dsp::simd::db_into_split(
+                    row,
+                    log_floor_power,
+                    crate::dsp::DB_LOG2_FACTOR,
+                    scalar_from,
+                );
+                self.picker.push_row(row);
+                let done = f + 1;
+                if done % interval == 0 && done < n_frames {
+                    progress(weight * (done as f32 / n_frames as f32));
+                }
             }
+            first += batch;
         }
         let peaks = self.picker.finish();
         progress(weight);

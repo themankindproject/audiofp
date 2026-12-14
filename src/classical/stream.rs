@@ -48,6 +48,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::TimestampMs;
+use crate::dsp::lane_fft::LANES;
 use crate::dsp::peaks::{IncrementalPeakDetector, Peak};
 use crate::dsp::stft::{ShortTimeFFT, StftConfig};
 use crate::dsp::windows::WindowKind;
@@ -118,6 +119,9 @@ pub(crate) struct StreamCore<F> {
     pub(crate) peak_det: IncrementalPeakDetector,
     pub(crate) peak_row_max: Vec<f32>,
     pub(crate) frame_scratch: Vec<f32>,
+    /// Power rows of one eight-frame STFT batch (`LANES · n_bins`), copied
+    /// into `frame_scratch` one frame at a time.
+    pub(crate) batch_rows: Vec<f32>,
 
     // Per-second adaptive thresholding. Sorted Vec — bounded (≤ 3 entries
     // in steady state), so linear/binary search is faster than a tree.
@@ -296,6 +300,7 @@ impl<F> StreamCore<F> {
             peak_det: IncrementalPeakDetector::new(neighborhood, neighborhood, n_bins),
             peak_row_max: vec![0.0_f32; n_bins],
             frame_scratch: vec![0.0_f32; n_bins],
+            batch_rows: vec![0.0_f32; LANES * n_bins],
             bucket_pending: Vec::new(),
             last_finalized_bucket: -1,
             pending_anchors: alloc::collections::VecDeque::new(),
@@ -731,34 +736,50 @@ impl<F> StreamCore<F> {
 
             let mut off = 0usize;
             while self.sample_carry.len() - off >= n_fft {
-                self.stft
-                    .process_frame_power(
-                        &self.sample_carry[off..off + n_fft],
-                        &mut self.frame_scratch,
-                    )
-                    .expect("frame_scratch is sized n_bins and frames are exactly n_fft");
-                // Every bin on the vector `log2` path, as the offline
-                // `FrontEnd` converts every row but the last: converting
-                // the row as a standalone buffer sent bin 512 down the
-                // scalar tail, whose result can differ by 1 ULP and flip a
-                // peak tie.
-                crate::dsp::simd::db_into_split(
-                    &mut self.frame_scratch,
-                    self.log_floor_power,
-                    crate::dsp::DB_LOG2_FACTOR,
-                    usize::MAX,
-                );
-                self.append_frame_scratch_row();
-
-                off += hop;
-
-                if let Some(ripe_abs) = self
-                    .peak_det
-                    .push_row(&self.frame_scratch, &mut self.peak_row_max)
+                // Every frame ready in the carry, up to eight at a time, goes
+                // through one eight-lane transform; each row is bit-identical
+                // to transforming its frame alone.
+                let n_bins = self.frame_scratch.len();
+                let batch = ((self.sample_carry.len() - off - n_fft) / hop + 1).min(LANES);
                 {
-                    let row_idx = (ripe_abs - self.spec_first_frame) as usize;
-                    self.detect_row(cfg, row_idx);
-                    self.last_pd_frame = i64::from(ripe_abs);
+                    let carry = &self.sample_carry;
+                    let frames: [&[f32]; LANES] = core::array::from_fn(|j| {
+                        let start = off + j.min(batch - 1) * hop;
+                        &carry[start..start + n_fft]
+                    });
+                    self.stft
+                        .process_frames_power(
+                            &frames[..batch],
+                            &mut self.batch_rows[..batch * n_bins],
+                        )
+                        .expect("batch_rows hold LANES rows and frames are exactly n_fft");
+                }
+                for j in 0..batch {
+                    self.frame_scratch
+                        .copy_from_slice(&self.batch_rows[j * n_bins..(j + 1) * n_bins]);
+                    // Every bin on the vector `log2` path, as the offline
+                    // `FrontEnd` converts every row but the last: converting
+                    // the row as a standalone buffer sent bin 512 down the
+                    // scalar tail, whose result can differ by 1 ULP and flip a
+                    // peak tie.
+                    crate::dsp::simd::db_into_split(
+                        &mut self.frame_scratch,
+                        self.log_floor_power,
+                        crate::dsp::DB_LOG2_FACTOR,
+                        usize::MAX,
+                    );
+                    self.append_frame_scratch_row();
+
+                    off += hop;
+
+                    if let Some(ripe_abs) = self
+                        .peak_det
+                        .push_row(&self.frame_scratch, &mut self.peak_row_max)
+                    {
+                        let row_idx = (ripe_abs - self.spec_first_frame) as usize;
+                        self.detect_row(cfg, row_idx);
+                        self.last_pd_frame = i64::from(ripe_abs);
+                    }
                 }
             }
             self.sample_carry.drain(0..off);
