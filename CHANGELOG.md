@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-14
+
 No hash layout, wire format, frame rate, default threshold, error message or
 public signature changed. Measured in one binary that links this tree and
 0.4.7 and feeds both the same input: 15 real tracks (394 s of music) plus 300
@@ -102,6 +104,11 @@ counts.
   The kernel column averages Wang, Panako and Haitsma (unchanged) and
   includes resampling (unchanged from 44.1 kHz), so it shows less than the
   1.5× of Wang and Panako alone.
+- The repository lockfile takes `serde` 1.0.230 (1.0.229 was yanked) and
+  `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659); both are reached only through `criterion` (dev) and
+  `tract` (`neural`, `watermark`). The lockfile is not part of the
+  published crate; dependents resolve their own.
 
 ## [0.4.7] - 2026-11-19
 
@@ -3268,7 +3275,8 @@ Initial release of `audiofp`, an audio fingerprinting SDK for Rust.
   committed v1 outputs aren't included; codec robustness benchmarks against a
   held-out corpus are also pending.
 
-[Unreleased]: https://github.com/themankindproject/audiofp/compare/v0.4.7...HEAD
+[Unreleased]: https://github.com/themankindproject/audiofp/compare/v0.4.8...HEAD
+[0.4.8]: https://github.com/themankindproject/audiofp/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/themankindproject/audiofp/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/themankindproject/audiofp/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/themankindproject/audiofp/compare/v0.4.4...v0.4.5
