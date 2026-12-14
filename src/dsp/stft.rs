@@ -623,8 +623,8 @@ fn reflect(i: isize, len: usize) -> usize {
 #[allow(deprecated)]
 mod tests {
     use super::*;
+    use crate::dsp::assert_relative_eq;
     use alloc::string::ToString;
-    use approx::assert_relative_eq;
     use core::f32::consts::PI;
 
     /// The real FFT as it was before the post-processing ran eight pairs
@@ -859,7 +859,7 @@ mod tests {
 
         assert_eq!(buf_out.len(), 1);
         for (a, b) in frame_out.iter().zip(buf_out[0].iter()) {
-            assert_relative_eq!(a, b, max_relative = 1e-5);
+            assert_relative_eq!(*a, *b, max_relative = 1e-5);
         }
     }
 

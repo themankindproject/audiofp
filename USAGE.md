@@ -504,8 +504,10 @@ fn main() {
 }
 ```
 
-**Output sizes:** at the default config expect ~300 hashes/second of rich
-music (~2.4 KB/s at 8 bytes per `WangHash`). Silence produces zero hashes.
+**Output sizes:** the default config emits at most 300 hashes/second
+(`peaks_per_sec × fan_out`, 2.4 KB/s at 8 bytes per `WangHash`). Rich music
+measures 175–230 hashes/s and sparse recordings far fewer. Silence produces
+zero hashes.
 
 ### Panako (triplet hashes)
 
@@ -1275,7 +1277,7 @@ fn main() {
     let _ = HaitsmaIndex::build(&h_refs, 1_000);
     let _ = HaitsmaMatchConfig::default();
 
-    // --- Panako: hash → [(ref_id, t_a, t_b, t_c)] -----------------------
+    // --- Panako: hash → [(ref_id, t_a, t_c)] ----------------------------
     let p_refs = vec![PanakoFingerprint {
         hashes: vec![audiofp::classical::PanakoHash {
             hash: 9, t_anchor: 10, t_b: 15, t_c: 20,
@@ -1302,9 +1304,11 @@ Guarantees worth knowing:
 - **Index vs matcher parity:** scores/prominence can differ marginally from
   a direct `match_one` (sparse vs dense histograms); the *acceptance*
   thresholds are the same. For exact 1:1 scores use the matcher.
-- **Memory:** postings are `u32`-packed (8–16 bytes per posting); a
-  10 000-track catalog at ~300 hashes/s is on the order of a few hundred MB.
-  Raise `max_postings_per_hash` or shard for larger catalogs.
+- **Memory:** postings are `u32`-packed: 8 bytes each for Wang and
+  Haitsma, 12 for Panako, plus roughly 40–75 bytes of table for each
+  distinct hash key. That can reach gigabytes at 10 000 full-length tracks,
+  so size a catalog from `estimated_bytes()` on a sample of it and shard
+  before it outgrows memory.
 - Indexes are transient accelerators: never serialised, no file handles,
   dropped with their owning scope.
 

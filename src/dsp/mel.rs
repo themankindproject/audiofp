@@ -409,7 +409,7 @@ impl MelFilterBank {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use approx::assert_relative_eq;
+    use crate::dsp::assert_relative_eq;
 
     /// The public fields are informational; changing one after construction
     /// used to end in an index-out-of-bounds panic deep in the band loop.

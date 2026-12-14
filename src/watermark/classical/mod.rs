@@ -425,9 +425,7 @@ fn check_audio(config: &ClassicalConfig, samples: &[f32], rate: SampleRate) -> R
     if rate.hz() != SAMPLE_RATE_HZ {
         return Err(AfpError::UnsupportedSampleRate(rate.hz()));
     }
-    if let Some(index) = samples.iter().position(|s| !s.is_finite()) {
-        return Err(AfpError::NonFiniteSample { index });
-    }
+    crate::pcm::reject_non_finite(samples)?;
     let n_bits = framed_bits(config.payload_len)?;
     let needed = structural_min_samples(config.algorithm, n_bits)?;
     if samples.len() < needed {

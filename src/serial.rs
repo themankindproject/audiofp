@@ -210,7 +210,12 @@ fn read_pod_vec<T: bytemuck::Pod>(src: &[u8]) -> Vec<T> {
         0,
         "payload length must be a multiple of the element size"
     );
-    let mut values: Vec<T> = bytemuck::allocation::pod_collect_to_vec(src);
+    // One pass: each element is read (unaligned) straight into its slot, with
+    // no zero-fill of the vector first.
+    let mut values: Vec<T> = src
+        .chunks_exact(elem_size)
+        .map(bytemuck::pod_read_unaligned::<T>)
+        .collect();
     // A no-op on little-endian hosts (`from_le` is the identity).
     for word in bytemuck::cast_slice_mut::<T, u32>(&mut values) {
         *word = u32::from_le(*word);
@@ -227,15 +232,19 @@ fn read_pod_vec<T: bytemuck::Pod>(src: &[u8]) -> Vec<T> {
 /// truncating the count would produce a corrupt blob. This is unreachable
 /// in practice (billions of hashes) but must fail loudly if it ever occurs.
 fn pod_blob<T: bytemuck::Pod>(values: &[T], alg_id: u8, fps: f32) -> Vec<u8> {
-    // `T` is plain `u32` fields, so its words are the payload (written
-    // little-endian; on little-endian hosts this is a straight copy).
-    let words: &[u32] = cast_slice(values);
     let count = u32::try_from(values.len())
         .expect("fingerprint hash count exceeds u32::MAX and cannot be serialized");
-    let mut buf = Vec::with_capacity(HEADER_SIZE + 4 * words.len());
+    let mut buf = Vec::with_capacity(HEADER_SIZE + core::mem::size_of_val(values));
     write_header(&mut buf, alg_id, count, fps);
-    for word in words {
-        buf.extend_from_slice(&word.to_le_bytes());
+    // `T` is plain `u32` fields, so its words are the payload, written
+    // little-endian. On a little-endian host that is the memory image, so
+    // the whole payload is one copy.
+    if cfg!(target_endian = "little") {
+        buf.extend_from_slice(cast_slice::<T, u8>(values));
+    } else {
+        for word in cast_slice::<T, u32>(values) {
+            buf.extend_from_slice(&word.to_le_bytes());
+        }
     }
     buf
 }
@@ -275,100 +284,48 @@ fn envelope(alg_id: u8, fps: f32, hash_count: usize) -> FingerprintEnvelope {
     }
 }
 
-impl WangFingerprint {
-    /// Serialize this fingerprint to a compact binary blob.
-    ///
-    /// The format is documented in the [`serial`](crate::serial) module.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        pod_blob(&self.hashes, ALG_WANG, self.frames_per_sec)
-    }
+/// Implements `to_bytes` / `from_bytes` / `envelope` for a fingerprint whose
+/// payload is its `$field` vector of `$elem` values.
+macro_rules! impl_serial {
+    ($fingerprint:ident, $name:literal, $field:ident: $elem:ty, $alg:expr, $kind:literal) => {
+        impl $fingerprint {
+            /// Serialize this fingerprint to a compact binary blob.
+            ///
+            /// The format is documented in the [`serial`](crate::serial) module.
+            #[must_use]
+            pub fn to_bytes(&self) -> Vec<u8> {
+                pod_blob(&self.$field, $alg, self.frames_per_sec)
+            }
 
-    /// Deserialize a Wang fingerprint from a binary blob produced by
-    /// [`to_bytes`](Self::to_bytes).
-    ///
-    /// # Errors
-    ///
-    /// [`AfpError::Deserialize`] when the blob is shorter than the 18-byte
-    /// header, has bad magic, an unsupported version, the wrong algorithm
-    /// id, a non-finite or non-positive frame rate, or a payload shorter
-    /// than `hash_count` requires.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (hashes, frames_per_sec) = read_payload::<WangHash>(bytes, ALG_WANG, "hashes")?;
-        Ok(Self {
-            hashes,
-            frames_per_sec,
-        })
-    }
+            #[doc = concat!("Deserialize a ", $name, " fingerprint from a binary blob produced by")]
+            /// [`to_bytes`](Self::to_bytes).
+            ///
+            /// # Errors
+            ///
+            /// [`AfpError::Deserialize`] when the blob is shorter than the 18-byte
+            /// header, has bad magic, an unsupported version, the wrong algorithm
+            /// id, a non-finite or non-positive frame rate, or a payload shorter
+            /// than `hash_count` requires.
+            pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+                let ($field, frames_per_sec) = read_payload::<$elem>(bytes, $alg, $kind)?;
+                Ok(Self {
+                    $field,
+                    frames_per_sec,
+                })
+            }
 
-    /// Return a metadata envelope describing this fingerprint.
-    #[must_use]
-    pub fn envelope(&self) -> FingerprintEnvelope {
-        envelope(ALG_WANG, self.frames_per_sec, self.hashes.len())
-    }
+            /// Return a metadata envelope describing this fingerprint.
+            #[must_use]
+            pub fn envelope(&self) -> FingerprintEnvelope {
+                envelope($alg, self.frames_per_sec, self.$field.len())
+            }
+        }
+    };
 }
 
-impl PanakoFingerprint {
-    /// Serialize this fingerprint to a compact binary blob.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        pod_blob(&self.hashes, ALG_PANAKO, self.frames_per_sec)
-    }
-
-    /// Deserialize a Panako fingerprint from a binary blob produced by
-    /// [`to_bytes`](Self::to_bytes).
-    ///
-    /// # Errors
-    ///
-    /// [`AfpError::Deserialize`] when the blob is shorter than the 18-byte
-    /// header, has bad magic, an unsupported version, the wrong algorithm
-    /// id, a non-finite or non-positive frame rate, or a payload shorter
-    /// than `hash_count` requires.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (hashes, frames_per_sec) = read_payload::<PanakoHash>(bytes, ALG_PANAKO, "hashes")?;
-        Ok(Self {
-            hashes,
-            frames_per_sec,
-        })
-    }
-
-    /// Return a metadata envelope describing this fingerprint.
-    #[must_use]
-    pub fn envelope(&self) -> FingerprintEnvelope {
-        envelope(ALG_PANAKO, self.frames_per_sec, self.hashes.len())
-    }
-}
-
-impl HaitsmaFingerprint {
-    /// Serialize this fingerprint to a compact binary blob.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        pod_blob(&self.frames, ALG_HAITSMA, self.frames_per_sec)
-    }
-
-    /// Deserialize a Haitsma fingerprint from a binary blob produced by
-    /// [`to_bytes`](Self::to_bytes).
-    ///
-    /// # Errors
-    ///
-    /// [`AfpError::Deserialize`] when the blob is shorter than the 18-byte
-    /// header, has bad magic, an unsupported version, the wrong algorithm
-    /// id, a non-finite or non-positive frame rate, or a payload shorter
-    /// than `hash_count` requires.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (frames, frames_per_sec) = read_payload::<u32>(bytes, ALG_HAITSMA, "frames")?;
-        Ok(Self {
-            frames,
-            frames_per_sec,
-        })
-    }
-
-    /// Return a metadata envelope describing this fingerprint.
-    #[must_use]
-    pub fn envelope(&self) -> FingerprintEnvelope {
-        envelope(ALG_HAITSMA, self.frames_per_sec, self.frames.len())
-    }
-}
+impl_serial!(WangFingerprint, "Wang", hashes: WangHash, ALG_WANG, "hashes");
+impl_serial!(PanakoFingerprint, "Panako", hashes: PanakoHash, ALG_PANAKO, "hashes");
+impl_serial!(HaitsmaFingerprint, "Haitsma", frames: u32, ALG_HAITSMA, "frames");
 
 #[cfg(test)]
 mod tests {

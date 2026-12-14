@@ -248,13 +248,16 @@ impl BestAlignment {
 /// build was most of its cost (≈ 5 ms of 5.6 ms on a 4-minute reference).
 /// Each frame's positions come back ascending, as the map's insertion
 /// order gave them, so candidates are considered in the same order.
+/// Positions are stored as `u32` (half the bytes to sort and scan on 64-bit
+/// targets), so the caller only builds a table for a reference of at most
+/// `u32::MAX` frames.
 ///
 /// Bit-flip probing does up to 529 lookups per query frame, nearly all
 /// misses, so a one-bit-per-slot membership filter (≥ 16 slots per
 /// reference frame, ~3–6 % false positives) answers most of them before
 /// the binary search.
 struct Lut {
-    pairs: Vec<(u32, usize)>,
+    pairs: Vec<(u32, u32)>,
     filter: KeyFilter,
 }
 
@@ -263,11 +266,11 @@ impl Lut {
     /// are indexed: every position of such a frame is kept, so looking one
     /// up returns what the full table would.
     fn build(reference: &[u32], wanted: Option<&KeyFilter>) -> Self {
-        let mut pairs: Vec<(u32, usize)> = reference
+        let mut pairs: Vec<(u32, u32)> = reference
             .iter()
             .enumerate()
             .filter(|&(_, &frame)| wanted.is_none_or(|wanted| wanted.may_contain(frame)))
-            .map(|(pos, &frame)| (frame, pos))
+            .map(|(pos, &frame)| (frame, pos as u32))
             .collect();
         pairs.sort_unstable();
         let filter = KeyFilter::new(pairs.iter().map(|&(frame, _)| frame), 16);
@@ -276,7 +279,7 @@ impl Lut {
 
     /// Every `(frame, position)` entry for `frame`, positions ascending.
     #[inline]
-    fn get(&self, frame: u32) -> &[(u32, usize)] {
+    fn get(&self, frame: u32) -> &[(u32, u32)] {
         if !self.filter.may_contain(frame) {
             return &[];
         }
@@ -288,7 +291,7 @@ impl Lut {
 
 /// Probe all 1-bit-flip variants of `frame` (32 variants).
 #[inline]
-fn probe_1flip(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, usize)])) {
+fn probe_1flip(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, u32)])) {
     probe_exact(frame, lut, f);
     for bit in 0..32 {
         probe_exact(frame ^ (1u32 << bit), lut, f);
@@ -297,7 +300,7 @@ fn probe_1flip(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, usize)])) {
 
 /// Probe exact + 1-bit + 2-bit-flip variants (1 + 32 + 496 = 529 probes).
 #[inline]
-fn probe_2flip(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, usize)])) {
+fn probe_2flip(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, u32)])) {
     probe_1flip(frame, lut, f);
     for b1 in 0..32 {
         for b2 in (b1 + 1)..32 {
@@ -308,7 +311,7 @@ fn probe_2flip(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, usize)])) {
 
 /// Probe exact only (no bit flips).
 #[inline]
-fn probe_exact(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, usize)])) {
+fn probe_exact(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, u32)])) {
     let hits = lut.get(frame);
     if !hits.is_empty() {
         f(hits);
@@ -421,7 +424,9 @@ impl Matcher for HaitsmaMatcher {
             return MatchResult::NONE;
         }
 
-        let best = if self.cfg.use_lut && r_len > 512 {
+        // The table stores positions as `u32`. A longer reference (16 GiB of
+        // frames) takes the exhaustive path.
+        let best = if self.cfg.use_lut && r_len > 512 && u32::try_from(r_len).is_ok() {
             // With exact probing a reference frame can only be hit if it
             // equals a query frame, so only those are indexed: sorting a
             // whole track to match a short clip against it was most of the
@@ -479,9 +484,9 @@ fn best_lut_alignment(
     let mut seen_deltas = alloc::vec![0_u64; (q_len + r_len).div_ceil(64)];
 
     for (q_pos, &q_frame) in q_frames.iter().enumerate() {
-        let mut consider = |hits: &[(u32, usize)]| {
+        let mut consider = |hits: &[(u32, u32)]| {
             for &(_, r_pos) in hits {
-                let delta = r_pos as i64 - q_pos as i64;
+                let delta = i64::from(r_pos) - q_pos as i64;
                 let bit = (delta - d_min) as usize;
                 let (word, mask) = (bit / 64, 1_u64 << (bit % 64));
                 if seen_deltas[word] & mask != 0 {

@@ -1429,7 +1429,7 @@ impl HaitsmaIndex {
 /// - **Build:** `O(Σ hashes)` — one map insertion per triplet hash.
 /// - **Query:** `O(Q × avg_postings + C)` where `C` = candidate refs
 ///   that received votes, each scored via Hough peak extraction.
-/// - **Memory:** `16 bytes × total_hashes` (4 u32s per posting).
+/// - **Memory:** `12 bytes × total_hashes` (3 u32s per posting).
 ///
 /// # Scoring note
 ///
@@ -1437,11 +1437,12 @@ impl HaitsmaIndex {
 /// `ransac_refine: true`). The coarse Hough peak determines the final
 /// `time_scale` — less precise but much faster for large catalogs.
 pub struct PanakoIndex {
-    /// Inverted index: hash → list of (ref_id, t_a, t_b, t_c).
+    /// Inverted index: hash → list of (ref_id, t_a, t_c).
     ///
-    /// `ref_id` is stored as `u32` (16 bytes per posting instead of 24
-    /// for `(usize, u32, u32, u32)` on 64-bit).
-    map: HashMap<u32, Postings<(u32, u32, u32, u32)>>,
+    /// A hash's `t_b` is not stored: the vote is computed from the anchor
+    /// and the far target alone, so it would be 4 unread bytes per posting.
+    /// `ref_id` is stored as `u32`, which makes a posting 12 bytes.
+    map: HashMap<u32, Postings<(u32, u32, u32)>>,
     /// Per-reference frame rates for offset conversion.
     fps: Vec<f32>,
     /// Liveness bit parallel to `fps` (bookkeeping for
@@ -1479,17 +1480,16 @@ impl PanakoIndex {
             refs.len() <= u32::MAX as usize,
             "reference count exceeds u32::MAX"
         );
-        let mut map: HashMap<u32, Postings<(u32, u32, u32, u32)>> =
-            super::maps::hashmap_with_capacity(
-                refs.iter().map(|r| r.hashes.len()).sum::<usize>() / 2,
-            );
+        let mut map: HashMap<u32, Postings<(u32, u32, u32)>> = super::maps::hashmap_with_capacity(
+            refs.iter().map(|r| r.hashes.len()).sum::<usize>() / 2,
+        );
         let fps: Vec<f32> = refs.iter().map(|r| r.frames_per_sec).collect();
 
         for (ref_id, fp) in refs.iter().enumerate() {
             for h in &fp.hashes {
                 map.entry(h.hash)
                     .or_default()
-                    .push((ref_id as u32, h.t_anchor, h.t_b, h.t_c));
+                    .push((ref_id as u32, h.t_anchor, h.t_c));
             }
         }
 
@@ -1538,9 +1538,7 @@ impl PanakoIndex {
         insert_postings(
             &mut self.map,
             &mut self.stopped,
-            fp.hashes
-                .iter()
-                .map(|h| (h.hash, (rid, h.t_anchor, h.t_b, h.t_c))),
+            fp.hashes.iter().map(|h| (h.hash, (rid, h.t_anchor, h.t_c))),
             max_postings_per_hash,
         );
         if ref_id < self.fps.len() {
@@ -1570,7 +1568,7 @@ impl PanakoIndex {
     /// # Performance
     ///
     /// `O(P)` where `P` = total postings: one in-place `retain` scan per
-    /// list over 16-byte tuples (memmove-compressed, no allocation), with
+    /// list over 12-byte tuples (memmove-compressed, no allocation), with
     /// keys the removal empties dropped (see [`PanakoIndex::len`]). Lists
     /// are pre-scanned read-only for the id first (see
     /// [`WangIndex::remove`]): most lists skip the write pass.
@@ -1579,7 +1577,7 @@ impl PanakoIndex {
             return false;
         }
         let rid = ref_id as u32;
-        erase_postings(&mut self.map, |&(r, _, _, _)| r == rid);
+        erase_postings(&mut self.map, |&(r, _, _)| r == rid);
         shrink_sparse_map(&mut self.map);
         self.live[ref_id] = false;
         self.fps[ref_id] = f32::NAN;
@@ -1604,7 +1602,7 @@ impl PanakoIndex {
         }
         // Only postings of `dead` belong to a reference that is not live
         // (see `WangIndex::remove_many`).
-        erase_postings(&mut self.map, |&(r, _, _, _)| !self.live[r as usize]);
+        erase_postings(&mut self.map, |&(r, _, _)| !self.live[r as usize]);
         shrink_sparse_map(&mut self.map);
         self.vacant.extend(dead.iter().rev());
         self.live_count -= n;
@@ -1644,8 +1642,8 @@ impl PanakoIndex {
         super::calibration::calibrated_panako(r)
     }
 
-    /// Measured heap footprint in bytes: posting lists (capacity × 16 bytes
-    /// per `(u32, u32, u32, u32)` posting) + map slots + `fps` / `live` /
+    /// Measured heap footprint in bytes: posting lists (capacity × 12 bytes
+    /// per `(u32, u32, u32)` posting) + map slots + `fps` / `live` /
     /// `vacant` storage and the stop-hash tombstones. O(map size) — call
     /// rarely, not per query. Tracks the heap to within
     /// allocator rounding on `std` (see [`WangIndex::estimated_bytes`]); for
@@ -1711,7 +1709,7 @@ impl PanakoIndex {
             let hash = h.hash; // copy out of packed struct (unaligned refs are UB)
             let q_times = (h.t_anchor, h.t_c);
             if let Some(list) = self.map.get(&hash) {
-                for &(ref_id, tr_a, _tr_b, tr_c) in list {
+                for &(ref_id, tr_a, tr_c) in list {
                     let Some((s_bin, off_key)) = grid.vote(q_times, (tr_a, tr_c)) else {
                         continue;
                     };

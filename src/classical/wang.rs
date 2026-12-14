@@ -81,9 +81,10 @@ pub struct WangHash {
 ///
 /// # Typical output size
 ///
-/// At default config (`fan_out = 10`, `peaks_per_sec = 30`), expect
-/// roughly **300 hashes per second** of rich audio (music), or
-/// ~2.4 KB/s (`300 × 8 bytes`). Silence produces zero hashes.
+/// At default config (`fan_out = 10`, `peaks_per_sec = 30`) the ceiling is
+/// **300 hashes per second**, or 2.4 KB/s (`300 × 8 bytes`). Rich music
+/// measures 175–230 hashes/s and sparse recordings far fewer. Silence
+/// produces zero hashes.
 #[derive(Clone, Debug)]
 pub struct WangFingerprint {
     /// Hashes sorted by `(t_anchor, hash)`.

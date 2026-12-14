@@ -346,6 +346,31 @@ impl Ord for MinByScoreOwned {
     }
 }
 
+/// Offer the pair `(b, c)` to a heap that holds the best `fan_out` pairs
+/// seen so far.
+///
+/// Leaves the heap holding the same pairs as pushing the new one and then
+/// popping the worst once the heap is over `fan_out`, but a pair that would
+/// be popped straight away — most of them — costs one comparison instead of
+/// a push and a pop. Two pairs never compare equal (they differ in a peak
+/// position), so "would be popped" is exactly "does not beat the worst".
+#[inline]
+fn offer_pair(
+    heap: &mut alloc::collections::BinaryHeap<MinByScoreOwned>,
+    fan_out: usize,
+    b: &Peak,
+    c: &Peak,
+) {
+    let candidate = MinByScoreOwned::new(b, c, b.mag + c.mag);
+    if heap.len() < fan_out {
+        heap.push(candidate);
+    } else if let Some(mut worst) = heap.peek_mut()
+        && candidate < *worst
+    {
+        *worst = candidate;
+    }
+}
+
 /// Walk `peaks` (sorted by `(t_frame, f_bin)`) and emit triplet hashes.
 fn build_triplet_hashes(peaks: &[Peak], cfg: &PanakoConfig) -> Result<Vec<PanakoHash>> {
     let target_zone_t = cfg.target_zone_t as i32;
@@ -413,11 +438,7 @@ fn build_triplet_hashes(peaks: &[Peak], cfg: &PanakoConfig) -> Result<Vec<Panako
                 continue;
             }
             for c in &targets[j + 1..] {
-                let score = b.mag + c.mag;
-                heap.push(MinByScoreOwned::new(b, c, score));
-                if heap.len() > fan_out {
-                    heap.pop();
-                }
+                offer_pair(&mut heap, fan_out, b, c);
             }
         }
 
@@ -651,11 +672,7 @@ impl StreamingPanako {
         heap.clear();
         for (j, b) in anchor.targets.iter().enumerate() {
             for c in &anchor.targets[j + 1..] {
-                let score = b.mag + c.mag;
-                heap.push(MinByScoreOwned::new(b, c, score));
-                if heap.len() > fan_out {
-                    heap.pop();
-                }
+                offer_pair(heap, fan_out, b, c);
             }
         }
         scratch.clear();

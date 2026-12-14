@@ -30,3 +30,33 @@ pub mod windows;
 /// power spectra without a `log10` call (`log2` is cheaper to evaluate
 /// than `log10` on the supported targets).
 pub(crate) const DB_LOG2_FACTOR: f32 = 10.0 / core::f32::consts::LOG2_10;
+
+/// Test-only `assert_relative_eq!` for `f32`: the values must be equal,
+/// within `epsilon` of each other, or within `max_relative` of the larger
+/// magnitude. The tolerance that is not named defaults to `f32::EPSILON`.
+#[cfg(test)]
+macro_rules! assert_relative_eq {
+    ($left:expr, $right:expr, max_relative = $max_relative:expr) => {
+        $crate::dsp::assert_relative_eq_f32($left, $right, f32::EPSILON, $max_relative)
+    };
+    ($left:expr, $right:expr, epsilon = $epsilon:expr) => {
+        $crate::dsp::assert_relative_eq_f32($left, $right, $epsilon, f32::EPSILON)
+    };
+}
+#[cfg(test)]
+pub(crate) use assert_relative_eq;
+
+/// The check behind `assert_relative_eq!`.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_relative_eq_f32(left: f32, right: f32, epsilon: f32, max_relative: f32) {
+    let diff = (left - right).abs();
+    let close = left == right
+        || (left.is_finite()
+            && right.is_finite()
+            && (diff <= epsilon || diff <= left.abs().max(right.abs()) * max_relative));
+    assert!(
+        close,
+        "assert_relative_eq failed: left = {left}, right = {right}"
+    );
+}

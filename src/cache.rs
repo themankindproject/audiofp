@@ -133,32 +133,21 @@ pub trait CacheableFingerprint: Sized {
     fn from_cache_bytes(bytes: &[u8]) -> Result<Self>;
 }
 
-impl CacheableFingerprint for WangFingerprint {
-    fn to_cache_bytes(&self) -> Vec<u8> {
-        self.to_bytes()
-    }
-    fn from_cache_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::from_bytes(bytes)
-    }
+/// The three classical fingerprints cache as their `serial` v1 blob.
+macro_rules! impl_cacheable {
+    ($($fingerprint:ty),+ $(,)?) => {$(
+        impl CacheableFingerprint for $fingerprint {
+            fn to_cache_bytes(&self) -> Vec<u8> {
+                self.to_bytes()
+            }
+            fn from_cache_bytes(bytes: &[u8]) -> Result<Self> {
+                Self::from_bytes(bytes)
+            }
+        }
+    )+};
 }
 
-impl CacheableFingerprint for PanakoFingerprint {
-    fn to_cache_bytes(&self) -> Vec<u8> {
-        self.to_bytes()
-    }
-    fn from_cache_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::from_bytes(bytes)
-    }
-}
-
-impl CacheableFingerprint for HaitsmaFingerprint {
-    fn to_cache_bytes(&self) -> Vec<u8> {
-        self.to_bytes()
-    }
-    fn from_cache_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::from_bytes(bytes)
-    }
-}
+impl_cacheable!(WangFingerprint, PanakoFingerprint, HaitsmaFingerprint);
 
 /// Optional aggregate limits for directory cache ingestion.
 ///
@@ -172,6 +161,14 @@ pub struct CacheLoadLimits {
     /// Stop after this many bytes of successfully loaded payload. `None`
     /// means no aggregate byte cap.
     pub max_total_bytes: Option<u64>,
+}
+
+/// The `InvalidInput` error for a cache path that is not a regular file.
+fn not_regular_file(path: &Path, reason: &'static str) -> AfpError {
+    AfpError::io_with_path(
+        path,
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, reason),
+    )
 }
 
 /// Open a cache file for reading without following symlinks.
@@ -189,12 +186,10 @@ fn open_cache_file_for_read(path: &Path) -> Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
 
-        use rustix::fs::OFlags;
-
-        let flags = (OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK).bits();
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         OpenOptions::new()
             .read(true)
-            .custom_flags(flags as i32)
+            .custom_flags(flags)
             .open(path)
             .map_err(|e| AfpError::io_with_path(path, e))
     }
@@ -216,13 +211,7 @@ fn open_cache_file_for_read(path: &Path) -> Result<File> {
             .map_err(|e| AfpError::io_with_path(path, e))?
             .file_attributes();
         if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(AfpError::io_with_path(
-                path,
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "not a regular file (reparse point)",
-                ),
-            ));
+            return Err(not_regular_file(path, "not a regular file (reparse point)"));
         }
         Ok(file)
     }
@@ -230,21 +219,12 @@ fn open_cache_file_for_read(path: &Path) -> Result<File> {
     {
         let meta = fs::symlink_metadata(path).map_err(|e| AfpError::io_with_path(path, e))?;
         if meta.file_type().is_symlink() {
-            return Err(AfpError::io_with_path(
-                path,
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "not a regular file (symlink)",
-                ),
-            ));
+            return Err(not_regular_file(path, "not a regular file (symlink)"));
         }
         if !meta.is_file() {
-            return Err(AfpError::io_with_path(
+            return Err(not_regular_file(
                 path,
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "not a regular file (FIFO or device)",
-                ),
+                "not a regular file (FIFO or device)",
             ));
         }
         OpenOptions::new()
@@ -269,21 +249,12 @@ fn read_handle_with_limit(path: &Path, file: &mut File, cap: u64) -> Result<Vec<
         .map_err(|e| AfpError::io_with_path(path, e))?;
     let file_type = meta.file_type();
     if file_type.is_symlink() {
-        return Err(AfpError::io_with_path(
-            path,
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "not a regular file (symlink)",
-            ),
-        ));
+        return Err(not_regular_file(path, "not a regular file (symlink)"));
     }
     if !file_type.is_file() {
-        return Err(AfpError::io_with_path(
+        return Err(not_regular_file(
             path,
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "not a regular file (FIFO or device)",
-            ),
+            "not a regular file (FIFO or device)",
         ));
     }
     if meta.len() > cap {
@@ -1439,14 +1410,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn handle_reader_rejects_a_symlink_handle_without_following() {
-        use rustix::fs::OFlags;
         use std::os::unix::fs::OpenOptionsExt;
         let dir = TempDir::new("symlink_handle");
         let path = dir.0.join("link.afp");
         std::os::unix::fs::symlink("missing.afp", &path).unwrap();
         let mut file = OpenOptions::new()
             .read(true)
-            .custom_flags((OFlags::PATH | OFlags::NOFOLLOW).bits() as i32)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
             .open(&path)
             .unwrap();
         let result = read_handle_with_limit(&path, &mut file, 32);

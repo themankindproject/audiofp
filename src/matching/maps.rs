@@ -1,8 +1,10 @@
 //! Fast map aliases and sorted-posting helpers for matching hot paths.
 //!
-//! With the `std` feature, use [`ahash::HashMap`] (AHash-backed) for
-//! O(1) expected lookups with ~2-5× faster hashing than SipHash on
-//! integer keys. Without `std`, fall back to [`alloc::collections::BTreeMap`]
+//! With the `std` feature, use the standard `HashMap` with
+//! `foldhash::fast::RandomState` for O(1) expected lookups with much
+//! faster hashing than SipHash on integer keys. The hasher is seeded at run
+//! time, so builds are reproducible and results never depend on iteration
+//! order. Without `std`, fall back to [`alloc::collections::BTreeMap`]
 //! so the matching module stays `no_std + alloc` capable.
 //!
 //! [`SortedPostings`] provides an alternative to `HashMap<u32, Vec<u32>>`
@@ -13,15 +15,15 @@
 extern crate alloc;
 
 #[cfg(feature = "std")]
-pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, ahash::RandomState>;
+pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 
 #[cfg(not(feature = "std"))]
 pub(crate) use alloc::collections::BTreeMap as HashMap;
 
-/// Set alias matching [`HashMap`]: AHash-backed under `std`, `BTreeSet`
+/// Set alias matching [`HashMap`]: foldhash-backed under `std`, `BTreeSet`
 /// otherwise.
 #[cfg(feature = "std")]
-pub(crate) type HashSet<K> = std::collections::HashSet<K, ahash::RandomState>;
+pub(crate) type HashSet<K> = std::collections::HashSet<K, foldhash::fast::RandomState>;
 
 #[cfg(not(feature = "std"))]
 pub(crate) use alloc::collections::BTreeSet as HashSet;
@@ -30,7 +32,7 @@ pub(crate) use alloc::collections::BTreeSet as HashSet;
 #[cfg(feature = "std")]
 #[inline]
 pub(crate) fn hashset_new<K: core::hash::Hash + Eq>() -> HashSet<K> {
-    HashSet::with_hasher(ahash::RandomState::default())
+    HashSet::with_hasher(foldhash::fast::RandomState::default())
 }
 
 #[cfg(not(feature = "std"))]
@@ -43,14 +45,14 @@ pub(crate) fn hashset_new<K: Ord>() -> HashSet<K> {
 #[cfg(feature = "std")]
 #[inline]
 pub(crate) fn hashmap_with_capacity<K: core::hash::Hash + Eq, V>(cap: usize) -> HashMap<K, V> {
-    HashMap::with_capacity_and_hasher(cap, ahash::RandomState::default())
+    HashMap::with_capacity_and_hasher(cap, foldhash::fast::RandomState::default())
 }
 
 /// Create an empty map.
 #[cfg(feature = "std")]
 #[inline]
 pub(crate) fn hashmap_new<K: core::hash::Hash + Eq, V>() -> HashMap<K, V> {
-    HashMap::with_hasher(ahash::RandomState::default())
+    HashMap::with_hasher(foldhash::fast::RandomState::default())
 }
 
 #[cfg(not(feature = "std"))]
@@ -71,7 +73,7 @@ use alloc::vec::Vec;
 /// A posting list that stores a single posting inline.
 ///
 /// `P` is the posting tuple: `(ref_id, position)` for the Wang and Haitsma
-/// indexes, `(ref_id, t_anchor, t_b, t_c)` for Panako.
+/// indexes, `(ref_id, t_anchor, t_c)` for Panako.
 ///
 /// Measured on 300-reference catalogs, 82 % (Wang) and 85 % (Panako) of
 /// hash keys have exactly one posting. As a `Vec<P>` each of those costs a
@@ -80,7 +82,7 @@ use alloc::vec::Vec;
 /// itself, so the common case allocates nothing and reading it needs no
 /// pointer chase. The enum is exactly the size of a `Vec` for both posting
 /// sizes on 64-bit targets (24 bytes); on 32-bit targets it is for
-/// `(ref_id, position)` and 8 bytes larger for Panako's 16-byte posting.
+/// `(ref_id, position)` and 4 bytes larger for Panako's 12-byte posting.
 ///
 /// Behaviour is exactly that of the `Vec` it replaces: postings are kept in
 /// insertion order, `retain` preserves the order of survivors, and iteration
@@ -196,14 +198,14 @@ const _: () = assert!(
     core::mem::size_of::<Postings<(u32, u32)>>() == core::mem::size_of::<Vec<(u32, u32)>>(),
     "Postings singleton must not grow the map slot beyond a Vec header"
 );
-// A 16-byte Panako posting fits in a 64-bit `Vec` header's niche (24 bytes)
-// but not in a 32-bit one (12 bytes); there the enum is 20 bytes and each
+// A 12-byte Panako posting fits in a 64-bit `Vec` header's niche (24 bytes)
+// but not in a 32-bit one (12 bytes); there the enum is 16 bytes and each
 // singleton still saves a heap allocation, so only 64-bit targets can hold
 // it to the `Vec` size.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(
-    core::mem::size_of::<Postings<(u32, u32, u32, u32)>>()
-        == core::mem::size_of::<Vec<(u32, u32, u32, u32)>>(),
+    core::mem::size_of::<Postings<(u32, u32, u32)>>()
+        == core::mem::size_of::<Vec<(u32, u32, u32)>>(),
     "Panako Postings must fit in a Vec header on 64-bit targets"
 );
 

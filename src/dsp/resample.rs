@@ -138,7 +138,8 @@ pub struct SincResampler {
     from_sr: u32,
     to_sr: u32,
     quality: SincQuality,
-    /// Precomputed polyphase kernel table: `[steps][2*half_taps+1]`.
+    /// Precomputed polyphase kernel table: `[steps][2*half_taps+1]`, or
+    /// row 0 alone for an integer decimation ratio, which reads no other.
     /// Each row holds the sinc·Kaiser coefficients for one fractional
     /// offset, pre-multiplied by `1/dc_gain` so the hot loop is a
     /// single dot product with no extra multiply.
@@ -261,7 +262,18 @@ impl SincResampler {
         let cutoff = from_sr.min(to_sr) as f32 / from_sr as f32 / 2.0;
         let inv_i0_beta = 1.0 / modified_bessel_i0(quality.kaiser_beta);
         // Precompute the polyphase kernel table.
-        let mut kernel_table = vec![0.0_f32; table_len];
+        //
+        // An integer decimation ratio (48 kHz → 8 kHz, 16 kHz → 8 kHz, …)
+        // puts every output sample exactly on an input sample: `phase`
+        // multiplies two integers, so the fractional part is always zero
+        // and only row 0 is ever read. Build just that row; its cells do
+        // not depend on any other row.
+        let rows = if from_sr.is_multiple_of(to_sr) {
+            1
+        } else {
+            steps
+        };
+        let mut kernel_table = vec![0.0_f32; rows * taps];
         let two_cutoff = 2.0 * cutoff;
         let half_f = half as f32;
         // Tap position relative to the kernel centre, shifted by the
@@ -270,7 +282,7 @@ impl SincResampler {
             let frac = s as f32 / steps as f32;
             (k as isize - half as isize) as f32 - frac
         };
-        for s in 0..steps {
+        for s in 0..rows {
             for k in 0..taps {
                 let x = tap_x(s, k);
                 // The kernel is even in `x`, and phase `s` read forwards is
@@ -531,8 +543,8 @@ fn modified_bessel_i0(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsp::assert_relative_eq;
     use alloc::vec;
-    use approx::assert_relative_eq;
     use core::f32::consts::PI;
 
     #[test]
@@ -995,8 +1007,22 @@ mod tests {
             for &(from, to) in &rates {
                 let r = SincResampler::with_quality(from, to, q);
                 let table = reference_table(from, to, q);
+                // An integer decimation ratio builds only row 0, the one row
+                // it reads; `reference_process` below still runs on the full
+                // reference table.
+                let taps = 2 * q.half_taps + 1;
+                let rows = if from.is_multiple_of(to) {
+                    1
+                } else {
+                    q.polyphase_steps as usize
+                };
+                assert_eq!(
+                    r.kernel_table.len(),
+                    rows * taps,
+                    "kernel table size: quality #{qi}, {from} -> {to}"
+                );
                 assert!(
-                    bits(&r.kernel_table) == bits(&table),
+                    bits(&r.kernel_table) == bits(&table[..rows * taps]),
                     "kernel table: quality #{qi}, {from} -> {to}"
                 );
                 for n_in in [1, 2, 13, 64, 65, 66, 127, 200, 1_000, 4_099] {

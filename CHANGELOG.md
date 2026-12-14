@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+No hash layout, wire format, frame rate, default threshold, error message or
+public signature changed. Measured in one binary that links this tree and
+0.4.7 and feeds both the same input: 15 real tracks (394 s of music) plus 300
+synthetic 30 s references, best of 9 interleaved rounds, three runs. Every
+fingerprint (offline and streaming), resampled sample, serialised blob, index
+query and 1:1 match came out identical. Timings on this machine vary by about
+±10 % between runs, so smaller changes are given as callgrind instruction
+counts.
+
+### Changed
+
+- **`ahash`, `rustix` and `thiserror` are no longer dependencies.** The
+  matching maps hash with `foldhash` (no dependencies of its own). `ahash`
+  was built with `compile-time-rng`, which draws its seeds in a proc-macro at
+  build time, so `std` builds were not reproducible; `foldhash` seeds at run
+  time. Index build and query times are unchanged within noise. The cache's
+  symlink-safe open takes its `O_*` flags from `libc`. `AfpError`
+  implements `Display` and `Error` by hand, with every message and
+  `source()` as before. `bytemuck` no longer needs `extern_crate_alloc`, and
+  the dev-dependency `approx` is replaced by a test-only macro. `Cargo.lock`
+  loses ten packages.
+
+### Performance
+
+- **`SincResampler` builds one kernel row for an integer decimation ratio**
+  (48 kHz → 8 kHz, 16 kHz → 8 kHz, …) instead of all `polyphase_steps` rows:
+  such a ratio only ever reads row 0. Construction drops from 0.4–0.8 ms to
+  2–3 µs, and resampling a 2 s 48 kHz clip to 8 kHz, construction included,
+  is 2.4–2.6× faster. Other ratios, 44.1 kHz included, are unchanged.
+- **Serialising a fingerprint copies the payload once** on a little-endian
+  host instead of one word at a time: `to_bytes` is 8–14× faster for all
+  three algorithms (a 49 k-hash Wang fingerprint: 112 µs → 10 µs). Parsing
+  no longer zero-fills the vector before filling it: `from_bytes` is 1.4×
+  faster for Panako and 1.1–1.5× for Wang; Haitsma is unchanged.
+- **Panako pair selection skips the pairs that cannot be kept.** A pair that
+  would be pushed onto the top-`fan_out` heap and popped straight away now
+  costs one comparison. Offline and streaming share the step and keep the
+  same set. Both run 3.1 % fewer instructions; the wall-clock change is
+  inside the noise.
+- **`PanakoIndex::build` is 7–8 % faster** (all three runs), from the smaller
+  postings below.
+
+### Memory
+
+- **`PanakoIndex` postings are 12 bytes, down from 16.** A posting carried the
+  hash's `t_b`, which no query reads. The test catalog's index went from
+  53.5 MB to 48.8 MB (−8.8 %), measured with a counting allocator, which
+  agrees with `estimated_bytes()`.
+- **`SincResampler` holds 260 bytes of kernel instead of 66 560** for an
+  integer decimation ratio.
+- **`HaitsmaMatcher`'s lookup table stores positions as `u32`,** halving it on
+  64-bit targets; a 1:1 match runs 3.0 % fewer instructions. A reference of
+  more than `u32::MAX` frames takes the exhaustive path.
+
+### Documentation
+
+- The index memory note in `USAGE.md` gives per-posting and per-key costs in
+  place of "a few hundred MB" for 10 000 tracks, which was low by an order of
+  magnitude. Wang's "~300 hashes/s" is described as the ceiling it is.
+
+### Internal
+
+- One macro each for the three identical `to_bytes` / `from_bytes` /
+  `envelope` blocks and the three `CacheableFingerprint` impls; one helper
+  for the cache's "not a regular file" error; the classical watermark's
+  finite-sample check reuses `pcm::reject_non_finite`.
+- Unused test generators removed from `tests/common/audio_gen.rs`.
+
 ## [0.4.7] - 2026-11-19
 
 No hash layout, wire format, frame rate, default threshold or public signature

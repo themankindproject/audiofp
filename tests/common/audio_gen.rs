@@ -10,18 +10,16 @@
 //! | Function | Style | Duration | Sample Rate |
 //! |---|---|---|---|
 //! | [`multi_instrument`] | Bass + chords + melody with ADSR, reverb | param | 48 kHz |
-//! | [`speech_like`] | Glottal pulse + formant synthesis | param | 16 kHz |
 //! | [`ambient_pad`] | Filtered noise + evolving sine clusters | param | 48 kHz |
 //! | [`percussion`] | Kick, snare, hi-hat pattern | param | 48 kHz |
 //!
-//! Resamplers: [`resample_48k_to_8k`], [`resample_48k_to_5k`], [`resample_48k_to_16k`].
+//! Resamplers: [`resample_48k_to_8k`], [`resample_48k_to_5k`].
 
 use std::f32::consts::PI;
 
 const SR48K: u32 = 48_000;
 const SR8K: u32 = 8_000;
 const SR5K: u32 = 5_000;
-const SR16K: u32 = 16_000;
 
 struct Rng(u64);
 
@@ -41,34 +39,6 @@ impl Rng {
     /// Uniform sample in `[-1, 1)`.
     fn f32_bipolar(&mut self) -> f32 {
         self.f32() * 2.0 - 1.0
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ADSR envelope
-// ---------------------------------------------------------------------------
-
-struct Envelope {
-    attack: usize,
-    decay: usize,
-    sustain: f32,
-    release: usize,
-    total: usize,
-}
-
-impl Envelope {
-    fn value(&self, t: usize) -> f32 {
-        if t < self.attack {
-            t as f32 / self.attack as f32
-        } else if t < self.attack + self.decay {
-            let dt = (t - self.attack) as f32 / self.decay as f32;
-            1.0 - (1.0 - self.sustain) * dt
-        } else if t < self.total - self.release {
-            self.sustain
-        } else {
-            let dt = (t - (self.total - self.release)) as f32 / self.release as f32;
-            self.sustain * (1.0 - dt)
-        }
     }
 }
 
@@ -180,72 +150,6 @@ pub fn multi_instrument(seed: u64, secs: f32) -> Vec<f32> {
     out
 }
 
-/// Speech-like formant synthesis: vowel-like resonances modulated
-/// by a glottal pulse train with formant shifting.
-pub fn speech_like(seed: u64, secs: f32) -> Vec<f32> {
-    let sr = SR16K as f32;
-    let n = (sr * secs) as usize;
-    let mut rng = Rng(seed.max(1));
-    let mut out = vec![0.0f32; n];
-
-    let f0 = 120.0; // typical male fundamental
-    let pulse_period = (sr / f0) as usize;
-
-    // Formant frequencies (F1, F2, F3 for /a/ like "father")
-    let f1 = 730.0;
-    let f2 = 1090.0;
-    let f3 = 2440.0;
-    let bw1 = 50.0;
-    let bw2 = 70.0;
-    let bw3 = 110.0;
-
-    // Formant filter state (2nd-order resonators)
-    let mut s1 = [0.0f32; 2];
-    let mut s2 = [0.0f32; 2];
-    let mut s3 = [0.0f32; 2];
-
-    let glottal_shape = |t: f32| -> f32 {
-        if !(0.0..=1.0).contains(&t) {
-            return 0.0;
-        }
-        // LF model glottal pulse approximation
-        let open = (t * PI).sin().powf(2.0);
-        let close = if t > 0.7 {
-            (-(t - 0.7) * 20.0).exp()
-        } else {
-            0.0
-        };
-        open * 0.8 + close
-    };
-
-    for (i, sample) in out.iter_mut().enumerate() {
-        let t_in_period = (i % pulse_period) as f32 / pulse_period as f32;
-        let pulse = glottal_shape(t_in_period);
-
-        let progress = i as f32 / n as f32;
-        let modulated_f1 = f1 * (1.0 - progress * 0.5);
-        let modulated_f2 = f2 * (1.0 + progress * 0.8);
-        let modulated_f3 = f3 * (1.0 + progress * 0.1);
-
-        let r1 = (-PI * bw1 / sr).exp();
-        let r2 = (-PI * bw2 / sr).exp();
-        let r3 = (-PI * bw3 / sr).exp();
-
-        let theta1 = 2.0 * PI * modulated_f1 / sr;
-        let theta2 = 2.0 * PI * modulated_f2 / sr;
-        let theta3 = 2.0 * PI * modulated_f3 / sr;
-
-        let res1 = resonator(pulse, &mut s1, r1, theta1);
-        let res2 = resonator(pulse, &mut s2, r2, theta2);
-        let res3 = resonator(pulse, &mut s3, r3, theta3);
-
-        *sample =
-            (res1 * 0.5 + res2 * 0.3 + res3 * 0.15 + rng.f32_bipolar() * 0.002).clamp(-1.0, 1.0);
-    }
-
-    out
-}
-
 /// Ambient / pad: slow-attack filtered noise + evolving sine clusters.
 pub fn ambient_pad(seed: u64, secs: f32) -> Vec<f32> {
     let sr = SR48K as f32;
@@ -341,37 +245,16 @@ pub fn percussion(seed: u64, secs: f32) -> Vec<f32> {
 
 /// Resample a 48 kHz signal to 8 kHz for Wang/Panako.
 pub fn resample_48k_to_8k(samples: &[f32]) -> Vec<f32> {
-    let ratio = SR48K as f32 / SR8K as f32;
-    let out_len = (samples.len() as f32 / ratio) as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src = (i as f32 * ratio) as usize;
-        let frac = i as f32 * ratio - src as f32;
-        let a = samples[src.min(samples.len() - 1)];
-        let b = samples[(src + 1).min(samples.len() - 1)];
-        out.push(a + (b - a) * frac);
-    }
-    out
+    resample_linear(samples, SR48K as f32 / SR8K as f32)
 }
 
 /// Resample 48 kHz to 5 kHz for Haitsma.
 pub fn resample_48k_to_5k(samples: &[f32]) -> Vec<f32> {
-    let ratio = SR48K as f32 / SR5K as f32;
-    let out_len = (samples.len() as f32 / ratio) as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src = (i as f32 * ratio) as usize;
-        let frac = i as f32 * ratio - src as f32;
-        let a = samples[src.min(samples.len() - 1)];
-        let b = samples[(src + 1).min(samples.len() - 1)];
-        out.push(a + (b - a) * frac);
-    }
-    out
+    resample_linear(samples, SR48K as f32 / SR5K as f32)
 }
 
-/// Resample 48 kHz to 16 kHz for Neural.
-pub fn resample_48k_to_16k(samples: &[f32]) -> Vec<f32> {
-    let ratio = SR48K as f32 / SR16K as f32;
+/// Linear-interpolation resampler: one output per `ratio` input samples.
+fn resample_linear(samples: &[f32], ratio: f32) -> Vec<f32> {
     let out_len = (samples.len() as f32 / ratio) as usize;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
@@ -413,13 +296,6 @@ fn envelope_value(
     } else {
         sustain
     }
-}
-
-fn resonator(x: f32, state: &mut [f32; 2], r: f32, theta: f32) -> f32 {
-    let y = x + 2.0 * r * theta.cos() * state[0] - r * r * state[1];
-    state[1] = state[0];
-    state[0] = y;
-    y * (1.0 - r * r) // normalize gain
 }
 
 /// Deterministic two-tone test signal: 880 Hz at 0.5 plus 1320 Hz at 0.3,

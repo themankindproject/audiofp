@@ -36,7 +36,7 @@ default = []
 # pull in Symphonia: each `std-*` codec feature's `symphonia/<codec>` entry
 # enables the dependency, so `std`-only builds (and `rayon`, `neural`,
 # `watermark`, `mimalloc`) skip compiling a decoder they never use.
-std = ["dep:ahash", "dep:rustix"]
+std = ["dep:foldhash", "dep:libc"]
 std-mp3 = ["std", "symphonia/mp3"]
 std-aac = ["std", "symphonia/aac"]
 std-flac = ["std", "symphonia/flac"]
@@ -107,7 +107,6 @@ rayon = ["std", "dep:rayon"]
 mimalloc = ["std", "dep:mimalloc"]
 
 [dependencies]
-thiserror   = { version = "2.0.18", default-features = false }
 mimalloc    = { version = "0.1.50", default-features = false, optional = true }
 libm        = "0.2.16"
 # `bytemuck`: lets the real FFT view its sample buffer as packed complex
@@ -123,21 +122,23 @@ rustfft     = { version = "6.4.1", default-features = false }
 # pinned here — an exact pin on a yanked version fails every fresh
 # downstream resolve.
 wide        = { version = "1.6.0", default-features = false }
-bytemuck    = { version = "1.25.0", features = ["derive", "extern_crate_alloc"] }
-ahash       = { version = "0.8.11", default-features = false, features = ["compile-time-rng"], optional = true }
+bytemuck    = { version = "1.25.0", features = ["derive"] }
+# Hasher for the `u32`-keyed matching maps (`std` builds only). Seeded at
+# run time, no dependencies of its own, no build-time randomness.
+foldhash    = { version = "0.2.0", optional = true }
 symphonia   = { version = "0.6.1", default-features = false, optional = true }
 rayon       = { version = "1.10", optional = true }
 tract-onnx  = { version = "0.23", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.0.8", default-features = false, features = ["fs"], optional = true }
+# Only the `O_*` open-flag constants for the symlink-safe cache open.
+libc = { version = "0.2.150", default-features = false, optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dev-dependencies]
-approx    = "0.5.1"
 hound     = "3.5.1"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 proptest  = { version = "1.11", default-features = false, features = ["std"] }

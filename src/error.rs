@@ -4,7 +4,6 @@
 //! `core::result::Result<T, AfpError>`.
 
 use alloc::string::String;
-use thiserror::Error;
 
 /// All errors surfaced by `audiofp`.
 ///
@@ -23,12 +22,11 @@ use thiserror::Error;
 ///     "audio too short: needed at least 16000 samples, got 8000",
 /// );
 /// ```
-#[derive(Debug, Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum AfpError {
     /// The caller-supplied audio buffer is shorter than the fingerprinter's
     /// minimum window.
-    #[error("audio too short: needed at least {needed} samples, got {got}")]
     AudioTooShort {
         /// Minimum required sample count.
         needed: usize,
@@ -41,25 +39,20 @@ pub enum AfpError {
     /// [`Fingerprinter::required_sample_rate`](crate::Fingerprinter::required_sample_rate)
     /// or [`StreamingFingerprinter::required_sample_rate`](crate::StreamingFingerprinter::required_sample_rate)
     /// to learn the value.
-    #[error("unsupported sample rate: {0} Hz")]
     UnsupportedSampleRate(u32),
 
     /// The audio has a channel count `audiofp` cannot consume. The decoder
     /// downmixes up to 64 channels to mono; this is what a file outside
     /// that range reports.
-    #[error("unsupported channel count: {0}")]
     UnsupportedChannels(u16),
 
     /// A model file was expected at the given path but was not found.
-    #[error("model not found at {0}")]
     ModelNotFound(String),
 
     /// The model file was found but failed to load (corrupt, wrong format, …).
-    #[error("model load failed: {0}")]
     ModelLoad(String),
 
     /// Inference against a loaded model failed at runtime.
-    #[error("inference failed: {0}")]
     Inference(String),
 
     /// The input exceeds the configured maximum. Raised early in decode
@@ -68,10 +61,6 @@ pub enum AfpError {
     ///
     /// `limit` / `provided` share the same unit as the check that failed
     /// (samples, bytes, or hash count — see the call site).
-    #[error(
-        "input too large: {provided} exceeds maximum {limit}; \
-         raise the limit or set it to None to disable"
-    )]
     InputTooLarge {
         /// Configured limit that was exceeded.
         limit: usize,
@@ -84,7 +73,6 @@ pub enum AfpError {
     /// Reserved for bounded real-time capture (e.g. mic ring buffer). Not
     /// emitted by classical/neural extractors today; see issue tracking the
     /// mic orchestrator.
-    #[error("buffer overrun: dropped {dropped} samples")]
     BufferOverrun {
         /// Number of samples dropped.
         dropped: usize,
@@ -94,7 +82,6 @@ pub enum AfpError {
     ///
     /// Offline `extract` / watermark `detect` reject non-finite samples.
     /// Streaming `push` sanitizes them to `0.0` instead (infallible API).
-    #[error("audio contains non-finite sample (NaN or Inf) at index {index}")]
     NonFiniteSample {
         /// Index of the first non-finite sample.
         index: usize,
@@ -102,7 +89,6 @@ pub enum AfpError {
 
     /// Deserialization of a fingerprint binary blob failed (magic mismatch,
     /// unsupported version, truncated payload, wrong algorithm, …).
-    #[error("deserialize: {0}")]
     Deserialize(String),
 
     /// Decoding exceeded the configured wall-clock timeout.
@@ -114,7 +100,6 @@ pub enum AfpError {
     ///
     /// [`DecodeLimits::timeout`]: https://docs.rs/audiofp/latest/audiofp/io/struct.DecodeLimits.html#method.timeout
     #[cfg(feature = "std")]
-    #[error("decode timeout: elapsed {elapsed_ms} ms exceeds limit of {limit_ms} ms")]
     Timeout {
         /// Milliseconds elapsed before the timeout fired.
         elapsed_ms: u64,
@@ -123,7 +108,6 @@ pub enum AfpError {
     },
 
     /// A configuration value was rejected (out of range, mutually exclusive, …).
-    #[error("invalid configuration: {0}")]
     Config(String),
 
     /// An I/O failure surfaced through `audiofp`.
@@ -132,18 +116,85 @@ pub enum AfpError {
     /// [`IoError`] with path, kind, and source. Without `std`, it
     /// carries only a string description.
     ///
-    /// `#[error(transparent)]` forwards both `Display` and
-    /// [`source()`](std::error::Error::source), so the underlying
-    /// `std::io::Error` stays reachable through an error chain
-    /// (`anyhow`/`eyre` introspection included).
+    /// This variant is transparent: `Display` and
+    /// [`source()`](std::error::Error::source) both forward to the
+    /// [`IoError`], so the underlying `std::io::Error` stays reachable
+    /// through an error chain (`anyhow`/`eyre` introspection included).
     #[cfg(feature = "std")]
-    #[error(transparent)]
-    Io(#[from] IoError),
+    Io(IoError),
 
     /// An I/O failure (no_std fallback — string only).
     #[cfg(not(feature = "std"))]
-    #[error("io: {0}")]
     Io(String),
+}
+
+// `Display`, `Error` and `From` are written by hand (no derive macro): one
+// small enum does not justify a proc-macro dependency in every build. The
+// messages are part of the API and pinned by the tests below.
+impl core::fmt::Display for AfpError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            AfpError::AudioTooShort { needed, got } => write!(
+                f,
+                "audio too short: needed at least {needed} samples, got {got}"
+            ),
+            AfpError::UnsupportedSampleRate(rate) => {
+                write!(f, "unsupported sample rate: {rate} Hz")
+            }
+            AfpError::UnsupportedChannels(count) => {
+                write!(f, "unsupported channel count: {count}")
+            }
+            AfpError::ModelNotFound(path) => write!(f, "model not found at {path}"),
+            AfpError::ModelLoad(msg) => write!(f, "model load failed: {msg}"),
+            AfpError::Inference(msg) => write!(f, "inference failed: {msg}"),
+            AfpError::InputTooLarge { limit, provided } => write!(
+                f,
+                "input too large: {provided} exceeds maximum {limit}; \
+                 raise the limit or set it to None to disable"
+            ),
+            AfpError::BufferOverrun { dropped } => {
+                write!(f, "buffer overrun: dropped {dropped} samples")
+            }
+            AfpError::NonFiniteSample { index } => write!(
+                f,
+                "audio contains non-finite sample (NaN or Inf) at index {index}"
+            ),
+            AfpError::Deserialize(msg) => write!(f, "deserialize: {msg}"),
+            #[cfg(feature = "std")]
+            AfpError::Timeout {
+                elapsed_ms,
+                limit_ms,
+            } => write!(
+                f,
+                "decode timeout: elapsed {elapsed_ms} ms exceeds limit of {limit_ms} ms"
+            ),
+            AfpError::Config(msg) => write!(f, "invalid configuration: {msg}"),
+            // Transparent: the `IoError` formats itself.
+            #[cfg(feature = "std")]
+            AfpError::Io(err) => core::fmt::Display::fmt(err, f),
+            #[cfg(not(feature = "std"))]
+            AfpError::Io(msg) => write!(f, "io: {msg}"),
+        }
+    }
+}
+
+impl core::error::Error for AfpError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        // Transparent: skip the `IoError` wrapper and report its source,
+        // the underlying `std::io::Error`.
+        #[cfg(feature = "std")]
+        if let AfpError::Io(err) = self {
+            return core::error::Error::source(err);
+        }
+        None
+    }
+}
+
+#[cfg(feature = "std")]
+impl From<IoError> for AfpError {
+    fn from(err: IoError) -> Self {
+        AfpError::Io(err)
+    }
 }
 
 /// Structured I/O error with path and source.
@@ -315,7 +366,7 @@ mod tests {
         assert_eq!(f(21).unwrap(), 42);
     }
 
-    // Pin the Display text so a future thiserror annotation change is caught.
+    // Pin the Display text so a change to the hand-written impl is caught.
 
     #[test]
     fn unsupported_channels_displays_the_count() {
