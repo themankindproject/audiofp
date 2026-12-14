@@ -89,6 +89,19 @@ counts.
   for the cache's "not a regular file" error; the classical watermark's
   finite-sample check reuses `pcm::reject_non_finite`.
 - Unused test generators removed from `tests/common/audio_gen.rs`.
+- **Bakeoff rerun on the unreleased tree.** `BENCHMARKS.md` was regenerated
+  with `bakeoff/ --report` at `4e243f3` (3 commits past v0.4.7, the 0.4.8
+  tree); it is the median of three runs on an idle host, whose kernel totals
+  agree within 0.3 %. The overlap and identification tables are
+  byte-identical to the previous run and all 92 invariants hold. Against the
+  v0.4.7 tag measured on the same host in the same session (four
+  alternating runs each, per-file medians), the median kernel drops
+  7.8 → 7.3 ms and extract 6.3 → 5.6 ms, while the chromaprint control moved
+  the other way (7.1 → 7.7 ms). Normalised to chromaprint, the audiofp
+  kernel improves 1.18× (median over the 26 files, min 1.15×, max 1.24×).
+  The kernel column averages Wang, Panako and Haitsma (unchanged) and
+  includes resampling (unchanged from 44.1 kHz), so it shows less than the
+  1.5× of Wang and Panako alone.
 
 ## [0.4.7] - 2026-11-19
 
