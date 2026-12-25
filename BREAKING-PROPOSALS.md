@@ -4,7 +4,11 @@ Nothing in this file is implemented. It lists what the November 2026 review
 of 0.4.6 found and left alone because doing it would change a public
 signature, an error a caller can match on, a fingerprint, a match result, a
 detector score, or a project rule. Everything that could be done without any
-of that is in the `[Unreleased]` section of `CHANGELOG.md`.
+of that shipped in 0.4.7 and later.
+
+The December 2026 review added more, tracked in
+[#160](https://github.com/themankindproject/audiofp/issues/160):
+Panako's tempo behaviour, how the matchers count votes, and API clean-up.
 
 Each entry says what would change for a caller, why it cannot be done
 compatibly, and what it would buy. Entries are grouped by what they break
@@ -20,17 +24,8 @@ newer one on the affected inputs.
 
 ### 1.1 A vectorised FFT
 
-- **Now.** Every transform runs on rustfft's scalar planner. After this
-  review's work the FFT core is the largest single cost of extraction, a
-  little under half of the instructions of a Wang extract.
-- **Change.** Use an 8-lane FFT (rustfft's SIMD planners, or a radix-4
-  kernel written on `wide` so it stays free of `unsafe`).
-- **Breaks.** A different butterfly order rounds differently, so spectra move
-  in the last bit. Peaks that are exact ties can flip, and with them a small
-  number of hashes on some inputs. rustfft's own SIMD planners also pick the
-  code path from the CPU at run time, which would end the guarantee that two
-  machines produce the same fingerprint; a `wide` kernel would keep it.
-- **Worth.** Roughly 1.5× on extraction, the largest speed-up still available.
+Done without breaking anything: `dsp::lane_fft` runs rustfft's scalar plan on
+eight frames at once, so every value keeps its bits.
 
 ### 1.2 Decibels only for peak candidates
 
@@ -40,10 +35,11 @@ newer one on the affected inputs.
 - **Change.** Pick peaks on power, which orders the same way, and convert
   only the cells that survive.
 - **Breaks.** `log2` is monotonic but not injective in `f32`: two different
-  powers can round to the same dB value. Today those are a plateau, and a
-  plateau is not a peak; on power one of them would be. The peak set changes
-  on inputs with such near-ties. An exact variant (re-check near-ties in dB)
-  is possible but complicated enough that it was not attempted.
+  powers can round to the same dB value. Today those are a plateau, and every
+  cell of a plateau is a peak candidate; on power only the largest would be.
+  The peak set changes on inputs with such near-ties. An exact variant
+  (re-check near-ties in dB) is possible but complicated enough that it was
+  not attempted.
 - **Worth.** 10 to 15 % of extraction.
 
 ### 1.3 One dB path for the last cells of an offline extract
@@ -183,17 +179,13 @@ newer one on the affected inputs.
 ## 4. Detector scores would change
 
 Payloads would not, on anything measured, but `ClassicalResult::score` is a
-public number and both changes move it in about the sixth digit. The recovery
+public number and the change moves it in about the sixth digit. The recovery
 counts quoted in the docs would have to be measured again.
 
 ### 4.1 LogHost detection on the real-input FFT
 
-- **Now.** Detection runs a 2048-point complex transform on real input and
-  reads 300 magnitudes. QIM detection already uses the half-size real
-  transform.
-- **Change.** Use the real transform in LogHost detection too. Embedding must
-  keep the complex one: its output is pinned.
-- **Worth.** About a quarter of LogHost detection time.
+No longer needed: detection now transforms eight frames at once with the same
+arithmetic, so scores keep their bits.
 
 ### 4.2 QIM alignment search eight carriers at a time
 

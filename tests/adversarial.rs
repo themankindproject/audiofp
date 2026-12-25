@@ -50,12 +50,11 @@ fn silence_5sec_panako() {
 }
 
 #[test]
-fn white_noise_wang() {
+fn multi_instrument_audio_produces_wang_landmarks() {
     let audio = audio_gen::multi_instrument(1, 6.0);
     let pcm = audio_gen::resample_48k_to_8k(&audio);
     let mut w = Wang::default();
     let fp = w.extract(&pcm, SampleRate::HZ_8000).unwrap();
-    // Multi-instrument audio must produce landmarks
     assert!(!fp.hashes.is_empty());
 }
 

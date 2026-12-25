@@ -17,12 +17,14 @@ Audio fingerprinting library for Rust with **classical landmark and band-power a
 | Method | Use Case | Sample Rate | Frame Rate | Output Size |
 |--------|----------|-------------|------------|-------------|
 | **Wang** | Music ID, Shazam-style matching | 8 kHz | 62.5 fps | ~2.4 KB/s (fan-out 10) |
-| **Panako** | Music ID with ±5 % tempo robustness | 8 kHz | 62.5 fps | ~2.0 KB/s (fan-out 5) |
+| **Panako** | Music ID on triplets, with a tempo search[^tempo] | 8 kHz | 62.5 fps | ~2.0 KB/s (fan-out 5) |
 | **Haitsma** | Compact dense IDs, fastest extraction | 5 kHz | 78.125 fps | 312 B/s |
 | **Matching** | In-memory ID (`WangMatcher`, `HaitsmaMatcher`, …) | — | — | — |
 | **Streaming** | Real-time hash emission | (per algorithm) | (per algorithm) | Bit-exact offline parity |
 | **Watermark** (deprecated) | AudioSeal detection (BYO ONNX) | 16 kHz | (per model) | Detection + 16-bit message |
 | **Classical watermark** | Keyed embed + blind detect (no model) | 16 kHz | — | Payload + CRC-32 |
+
+[^tempo]: The time ratio in each hash does not depend on tempo and the matcher searches for a scale, but frequency differences are hashed exactly. The two real tracks in the test suite do not match themselves when played 2 % faster, pitch included. See [#160](https://github.com/themankindproject/audiofp/issues/160).
 
 Perfect for:
 - Music identification ("what is this song?")
@@ -34,7 +36,7 @@ Perfect for:
 ## Features
 
 - **Three Classical Algorithms** - Wang (landmark pairs) + Panako (triplet hashes with tempo β) + Haitsma–Kalker (32-bit/frame band sign)
-- **In-Memory Matching** - `WangMatcher` / `HaitsmaMatcher` / `PanakoMatcher` (tempo-invariant 2-D Hough + RANSAC) / `NeuralMatcher` plus `match_best` / `match_ranked` and transient `WangIndex` / `HaitsmaIndex` / `PanakoIndex` accelerators for 1:N identification. No persistence or DB adapters.
+- **In-Memory Matching** - `WangMatcher` / `HaitsmaMatcher` / `PanakoMatcher` (tempo-invariant 2-D Hough + RANSAC) / `NeuralMatcher` plus `match_best` / `match_ranked` and transient `WangIndex` / `HaitsmaIndex` / `PanakoIndex` accelerators for 1:N identification (`query` for the best reference, `query_top_k` for a ranking). No persistence or DB adapters.
 - **Truly Incremental Streaming** - Per-push CPU proportional to new samples, not total stream length. Rolling spectrogram + per-bucket finalisation + per-anchor target accumulator. Bit-exact parity with offline `extract` when you finalise with `flush_complete` (legacy `flush` is retained for byte-identical older streams).
 - **Bit-Exact Determinism** - Same input always produces the same hashes, on every CPU (tested on x86_64 with and without FMA/AVX2/AVX-512, aarch64, and 32-bit ARM); verified down to 1-sample-per-push streaming chunks
 - **`bytemuck::Pod` Hash Types** - Persist hashes directly to mmap'd files or ship over a C ABI without serialization
@@ -275,7 +277,7 @@ cargo bench --bench extract -- --save-baseline main   # save for diffing later
   > In practice, 5–10 matching hashes suffice for confident identification.
 
 - **Two-track discrimination verified** — different songs produce <0.1% hash overlap (random collision floor), while the same song across codecs produces 25–80% overlap.
-- **606 tests** including adversarial stress tests, real-audio E2E across 6 codecs, and property-based streaming/offline parity checks. See [ROBUSTNESS.md](ROBUSTNESS.md) for full methodology.
+- **Tests** include adversarial stress tests, real-audio E2E across 6 codecs, and property-based streaming/offline parity checks. See [ROBUSTNESS.md](ROBUSTNESS.md) for full methodology.
 
 ## Comparison with Alternatives
 
@@ -283,7 +285,7 @@ cargo bench --bench extract -- --save-baseline main   # save for diffing later
 |---------|-----|------------------|-----------------|
 | Pure Rust | Yes | No (FFI to C lib) | No |
 | Wang landmarks | Yes | No | Yes |
-| Panako triplets (tempo-robust) | Yes | No | No |
+| Panako triplets (tempo search) | Yes | No | No |
 | Haitsma–Kalker | Yes | No | No |
 | Streaming variants | Yes | Limited | No |
 | Bit-exact streaming/offline parity | Yes | No | N/A |

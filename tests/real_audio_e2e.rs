@@ -222,26 +222,6 @@ fn panako_survives_5_percent_slowdown() {
     );
 }
 
-#[test]
-fn wang_degrades_under_time_stretch() {
-    // Wang is NOT tempo-invariant — verify it degrades more than Panako
-    let samples = decode_to_mono_at("tests/assets/piano.ogg", 8_000).unwrap();
-    let stretched = time_stretch(&samples, 1.05, 8_000);
-
-    let mut wang = Wang::default();
-    let orig = wang.extract(&samples, SampleRate::HZ_8000).unwrap();
-    let sped = wang.extract(&stretched, SampleRate::HZ_8000).unwrap();
-
-    let orig_set: HashSet<u32> = orig.hashes.iter().map(|h| h.hash).collect();
-    let sped_set: HashSet<u32> = sped.hashes.iter().map(|h| h.hash).collect();
-
-    let jaccard = orig_set.intersection(&sped_set).count() as f32
-        / orig_set.union(&sped_set).count().max(1) as f32;
-    eprintln!("Wang +5% stretch Jaccard: {jaccard:.3} (expected to degrade)");
-    // Wang should have lower overlap than Panako under stretch
-    // (this is informational — we just verify it doesn't crash)
-}
-
 // ═══════════════════════════════════════════════════════════════════
 // Phase E: Decoder edge cases
 // ═══════════════════════════════════════════════════════════════════

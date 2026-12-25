@@ -463,6 +463,32 @@ current second's best 30, and the survivors of finished seconds — rather than
 every cell that clears the floor (a flat plateau makes *every* cell a
 candidate). The kept peaks are unchanged.
 
+Both algorithms build their hashes from these peaks alone, so the peaks can be
+kept instead of the hashes: at most 30 per second at 12 bytes each, against up
+to 300 Wang and 150 Panako hashes. `extract_peaks` returns them and
+`fingerprint_peaks` turns them into exactly what `extract` gives, for either
+algorithm and any `fan_out`:
+
+```rust
+use audiofp::classical::{Panako, Wang};
+use audiofp::{Fingerprinter, SampleRate};
+
+fn main() -> audiofp::Result<()> {
+    let samples: Vec<f32> = (0..8_000 * 4).map(|i| (i as f32 * 0.3).sin() * 0.5).collect();
+    let mut wang = Wang::default();
+    // One analysis of the audio, two fingerprints.
+    let peaks = wang.extract_peaks(&samples, SampleRate::HZ_8000)?;
+    let w = wang.fingerprint_peaks(&peaks)?;
+    let p = Panako::default().fingerprint_peaks(&peaks)?;
+    assert_eq!(w.hashes, wang.extract(&samples, SampleRate::HZ_8000)?.hashes);
+    assert_eq!(p.hashes, Panako::default().extract(&samples, SampleRate::HZ_8000)?.hashes);
+    Ok(())
+}
+```
+
+The two pick the same peaks while their `peaks_per_sec` and
+`min_anchor_mag_db` agree, as the defaults do.
+
 ### Wang (landmark pairs)
 
 Avery Wang's ISMIR-2003 "industrial-strength" algorithm (the Shazam paper;
@@ -1237,8 +1263,8 @@ fn main() {
 `matcher.match_one`:
 
 - `match_best(matcher, query, refs) -> Option<(usize, MatchResult)>` —
-  single best `is_match` result; early-exits on a perfect score. Iterates
-  references in slice order (deterministic).
+  single best `is_match` result. Every reference is scored, in slice order;
+  a tie goes to the lowest index.
 - `match_ranked(matcher, query, refs) -> Vec<(usize, MatchResult)>` — every
   reference scored, sorted by score descending (ties by prominence
   descending, then index order).
@@ -1268,6 +1294,9 @@ fn main() {
     // query.hash hits ref 0 at δ = +50 frames.
     let hit = index.query(&query, &WangMatchConfig::default());
     let _ = hit; // Some((0, result)) once thresholds are met — see below
+    // The three best references, best first.
+    let ranked = index.query_top_k(&query, &WangMatchConfig::default(), 3);
+    assert_eq!(ranked.first().cloned(), hit);
 
     // --- Haitsma: frame u32 → [(ref_id, pos)] LUT -----------------------
     let h_refs = vec![HaitsmaFingerprint {
@@ -1300,15 +1329,20 @@ Build/query cost and semantics:
 Guarantees worth knowing:
 
 - **Determinism:** candidates are visited in ascending reference id, so ties
-  and the perfect-score early-exit never depend on hash-map iteration order.
+  never depend on hash-map iteration order.
+- **Runner-up:** `query_top_k(&query, &cfg, k)` returns up to `k` matching
+  references, best first; `query` is its first entry. Comparing the first two
+  scores tells a clear answer from a close call, such as two masters of one
+  recording.
 - **Index vs matcher parity:** scores/prominence can differ marginally from
   a direct `match_one` (sparse vs dense histograms); the *acceptance*
   thresholds are the same. For exact 1:1 scores use the matcher.
-- **Memory:** postings are `u32`-packed: 8 bytes each for Wang and
-  Haitsma, 12 for Panako, plus roughly 40–75 bytes of table for each
-  distinct hash key. That can reach gigabytes at 10 000 full-length tracks,
-  so size a catalog from `estimated_bytes()` on a sample of it and shard
-  before it outgrows memory.
+- **Memory:** a hash that occurs once costs one table slot, 15–30 bytes for
+  Wang and Haitsma and 20–39 for Panako depending on how full the table is.
+  Further occurrences cost 8 and 12 bytes each plus the slack of their block.
+  Haitsma also keeps 4 bytes per frame. A large catalog can still reach
+  gigabytes, so size it from `estimated_bytes()` on a sample and shard before
+  it outgrows memory.
 - Indexes are transient accelerators: never serialised, no file handles,
   dropped with their owning scope.
 
@@ -1374,9 +1408,10 @@ Semantics worth knowing:
   `live_count()` for the catalog track count.
 - `estimated_bytes()` is `O(map size)` — call rarely (capacity
   planning, shard-split decisions), not per query.
-- Same stop-hash policy as `build` on every path: hashes appearing in
-  more than `max_postings_per_hash` references are dropped, so a
-  pathological insert can't blow up one posting list.
+- Same stop-hash policy as `build` on every path: a hash with more than
+  `max_postings_per_hash` postings is dropped, so a pathological insert
+  can't blow up one posting list. Postings are counted, not references: a
+  reference that repeats a hash counts once per repeat.
 
 ### Parallel 1:N matching (rayon)
 
@@ -1384,8 +1419,7 @@ With the `rayon` feature, [`par_match_best`] and [`par_match_ranked`] score
 every reference in parallel and return **result-identical** output to
 `match_best` / `match_ranked` (parallel best breaks exact ties by lowest
 reference id — same winner as the sequential scan; parallel ranking
-preserves the sequential order). Unlike `match_best`, the parallel scan has
-**no perfect-score early exit** — every reference is scored.
+preserves the sequential order).
 
 ```rust
 use audiofp::classical::{WangHash, WangFingerprint};
@@ -1751,7 +1785,8 @@ Returns `(samples, native_sample_rate_hz)`.
 ### `decode_to_mono_at`
 
 Decode and resample to the target rate in one step (pass-through when the
-file already matches). Internally `dsp::resample::SincResampler` at default
+file already matches). A higher native rate is brought down packet by packet, so
+the native-rate track is never held in memory. Internally `dsp::resample::SincResampler` at default
 quality (32 half-taps, Kaiser β = 8.6, 256 polyphase steps; cutoff
 `min(from, to)/2` to suppress aliasing).
 
@@ -2721,7 +2756,7 @@ fn main() {
    Same for `Panako`, `Haitsma`, `WatermarkDetector`, and the peak picker.
 
 2. **Pick the algorithm for the workload.** Wang for music ID; Panako when
-   tempo robustness matters; Haitsma for smallest fingerprints and lowest
+   the tempo may differ slightly but the pitch does not; Haitsma for smallest fingerprints and lowest
    streaming latency; neural for semantic/cover similarity.
 
 3. **Tune `fan_out` / `peaks_per_sec` to your index.** Wang 5–10 is the

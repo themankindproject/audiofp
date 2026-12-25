@@ -9,13 +9,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 No hash layout, wire format, frame rate, default threshold, error message or
 public signature changed, and every fingerprint is bit-identical to 0.4.8.
-Measured against 0.4.8 on the four 44.1 kHz test tracks (64 s of audio),
-resampled once before timing, one binary per version, best of 25 runs
-interleaved between the two and pinned to one core, with callgrind
-instruction counts; every offline and streaming output was checksummed and
-matched.
+
+The eight-lane FFT figures (the last two performance entries) are against
+0.4.8 on the four 44.1 kHz test tracks (64 s of audio), resampled once before
+timing, best of 25 interleaved runs pinned to one core, with callgrind
+instruction counts. The other figures are against the commit after that work,
+from one binary that links both versions and times them in turn. In that
+binary old and new gave the same output, to the bit, for 235 decodes (47
+files at five rates), the fingerprints of 53 signals offline and streamed, 554
+index queries, the 1:1 matchers on a sample of those, and 11 816 watermark
+detections.
+
+### Added
+
+- **`query_top_k` on `WangIndex`, `PanakoIndex` and `HaitsmaIndex`** returns
+  up to `k` matching references, best first. `query` is its first entry. The
+  runner-up shows whether an answer is clear or a close call.
+- **`extract_peaks` and `fingerprint_peaks` on `Wang` and `Panako`.** The
+  first returns the spectral peaks, the second builds from them exactly the
+  fingerprint `extract` gives. With default settings both algorithms pick the
+  same peaks, so one analysis serves both, and peaks (at most 360 bytes per
+  second) can be stored instead of hashes and rebuilt at any `fan_out`.
 
 ### Performance
+
+- **QIM watermark detection finishes early on a clear mark.** When a clip lies
+  on one block grid throughout, it is decoded there without completing the
+  alignment search: a 30 s clip that was never trimmed takes 8.6 ms instead of
+  100 ms (11.6×), and a trimmed one is 1.5× faster. Every block has to line up
+  better there than one sample to either side, so a clip spliced from two
+  marked ones still gets the full search.
+- **Watermark detection transforms eight frames at once.** LogHost detection
+  is 1.6× faster and QIM on unmarked audio 1.3×. LogHost also skips the
+  transform of digital silence (8.7× on a silent 30 s clip).
+- **Haitsma is 1.15× faster**: band energies are summed on the eight lanes,
+  without computing the third of the spectrum the bands do not use or writing
+  the rest out.
+- **Decoding to a lower rate resamples as it decodes.** Ten minutes of
+  44.1 kHz stereo WAV to 8 kHz take 335 ms instead of 404.
+- **Index queries drop hopeless references before sorting.** Votes for a
+  reference that cannot reach `min_votes` or `min_score` at any offset are
+  discarded unsorted. On 4 000 synthetic tracks of 30 s with a stop limit of
+  1 000, `PanakoIndex` queries are 1.6× faster (1.68 → 1.04 ms); at a limit of
+  100, and for `WangIndex`, the change is within 5 %. `HaitsmaIndex` starts
+  each verification from the best error rate so far (1.1×).
+- `ShortTimeFFT::power_flat` and `magnitude_flat` use the eight-lane FFT, and
+  the check for non-finite samples vectorises.
 
 - **Haitsma computes eight spectrogram frames at once, like Wang and
   Panako.** The eight-lane FFT now also reproduces rustfft's plan for
@@ -38,9 +77,30 @@ matched.
 
 ### Memory
 
+- **The indexes are smaller.** A hash that occurs once costs one table slot
+  and nothing else, and longer posting lists share one allocation. On 4 000
+  synthetic tracks of 30 s with a stop limit of 100: `WangIndex` 400 → 260 MB,
+  `PanakoIndex` 442 → 340 MB, `HaitsmaIndex` 356 → 210 MB. The shared
+  allocation has room for 2^34 postings; an index that would need more panics,
+  so shard before that.
+- **`decode_to_mono_at` no longer holds the native-rate track** when the target
+  rate is lower: ten minutes of 44.1 kHz to 8 kHz peak at 19 MB instead of
+  170. Decoding at the native rate reserves the declared length, up to 15
+  minutes at 48 kHz, instead of doubling (151 → 106 MB).
+- `PanakoMatcher` keeps 16 bytes per vote instead of 48, and a Haitsma
+  extractor or stream drops about 33 KB of scratch.
 - **A Haitsma extractor, offline or streaming, holds about 120 KB more**:
   the eight-lane FFT's tables and buffers (about 90 KB at `n_fft = 2048`)
   and room for eight power spectra instead of one.
+
+### Documentation
+
+- The docs no longer claim that Panako survives a ±5 % speed change. The two
+  real tracks in the test suite do not match themselves when played 2 % faster
+  with the pitch moving too, which `tests/degradation.rs` has pinned all along;
+  [#160](https://github.com/themankindproject/audiofp/issues/160) tracks the fix.
+- `USAGE.md` described a perfect-score early exit that does not exist, and
+  said the stop limit counts references; it counts postings.
 
 ### Internal
 
