@@ -19,6 +19,9 @@ readme       = "README.md"
 # published; tests, benches, examples, fuzz, bakeoff and long-form docs
 # stay on GitHub.
 include      = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
+# `benches/` is a crate of its own, so that building the tests does not build
+# criterion.
+autobenches  = false
 
 [features]
 default = []
@@ -140,7 +143,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dev-dependencies]
 hound     = "3.5.1"
-criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 proptest  = { version = "1.11", default-features = false, features = ["std"] }
 # Test-only: serialises the ONNX protobuf fixtures built in
 # `src/watermark/test_fixture.rs`. tract-onnx bundles the generated prost
@@ -153,30 +155,6 @@ prost     = "0.14"
 # `tests/cross_platform_determinism.rs` fails if the STFT ever plans
 # through the runtime-dispatched `FftPlanner` again.
 rustfft   = "6.4.1"
-
-[[bench]]
-name    = "extract"
-harness = false
-
-[[bench]]
-name              = "neural_frontend"
-harness           = false
-required-features = ["neural"]
-
-[[bench]]
-name    = "streaming"
-harness = false
-
-[[bench]]
-name    = "matching"
-harness = false
-
-# Watermark plan-cache bench (audit §4.2 #11). Needs `watermark` for the
-# detector and `std` for the temp-file fixture.
-[[bench]]
-name              = "watermark_plans"
-harness           = false
-required-features = ["watermark", "std"]
 
 [lib]
 name = "audiofp"
@@ -231,4 +209,4 @@ lto           = "fat"
 codegen-units = 1
 
 [workspace]
-members = ["fuzz"]
+members = ["benches", "fuzz"]

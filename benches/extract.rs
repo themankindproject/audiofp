@@ -2,9 +2,9 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo bench --bench extract
-//! cargo bench --bench extract -- wang/extract_30s   # filter
-//! cargo bench --bench extract -- --save-baseline main
+//! cargo bench -p audiofp-benches --bench extract
+//! cargo bench -p audiofp-benches --bench extract -- wang/extract_30s   # filter
+//! cargo bench -p audiofp-benches --bench extract -- --save-baseline main
 //! ```
 
 use audiofp::classical::{Haitsma, Panako, Wang};

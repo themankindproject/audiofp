@@ -1,0 +1,57 @@
+# Criterion benchmarks, in their own crate so that criterion and its
+# dependencies are built for `cargo bench` only:
+#
+#     cargo bench -p audiofp-benches --bench extract
+[package]
+name         = "audiofp-benches"
+version      = "0.0.0"
+publish      = false
+edition      = "2024"
+rust-version = "1.93.0"
+license      = "MIT"
+autobenches  = false
+
+[features]
+std       = ["audiofp/std"]
+rayon     = ["audiofp/rayon"]
+mimalloc  = ["audiofp/mimalloc"]
+neural    = ["audiofp/neural", "dep:wide"]
+# The bench builds its ONNX fixture itself (see `prost` in the root manifest).
+watermark = ["audiofp/watermark", "dep:prost", "dep:tract-onnx"]
+
+[dependencies]
+audiofp    = { path = ".." }
+prost      = { version = "0.14", optional = true }
+tract-onnx = { version = "0.23", default-features = false, optional = true }
+wide       = { version = "1.6.0", default-features = false, optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name    = "extract"
+path    = "extract.rs"
+harness = false
+
+[[bench]]
+name    = "matching"
+path    = "matching.rs"
+harness = false
+
+[[bench]]
+name              = "neural_frontend"
+path              = "neural_frontend.rs"
+harness           = false
+required-features = ["neural"]
+
+[[bench]]
+name    = "streaming"
+path    = "streaming.rs"
+harness = false
+
+# Plan cache of the deprecated ONNX detector.
+[[bench]]
+name              = "watermark_plans"
+path              = "watermark_plans.rs"
+harness           = false
+required-features = ["watermark"]

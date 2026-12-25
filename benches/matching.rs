@@ -1,7 +1,7 @@
 //! Matching microbenches — Wang / Haitsma 1:1 and WangIndex 1:N.
 //!
 //! ```bash
-//! cargo bench --bench matching
+//! cargo bench -p audiofp-benches --bench matching
 //! ```
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
@@ -138,7 +138,7 @@ fn bench_wang_index(c: &mut Criterion) {
 
     // audit C5: sequential vs rayon-parallel 1:N ranking on the same
     // catalog (bench compiles without the feature; the par case is
-    // cfg'd out). Requires `cargo bench --features rayon`.
+    // cfg'd out). Requires `cargo bench -p audiofp-benches --features rayon`.
     let matcher = WangMatcher::new(WangMatchConfig::default());
     let mut g = c.benchmark_group("matching/wang_ranked_n100");
     g.bench_function("sequential", |b| {

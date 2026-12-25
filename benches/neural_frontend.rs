@@ -12,7 +12,7 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo bench --features neural --bench neural_frontend
+//! cargo bench -p audiofp-benches --features neural --bench neural_frontend
 //! ```
 
 #![cfg(feature = "neural")]

@@ -15,7 +15,7 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo bench --bench streaming
+//! cargo bench -p audiofp-benches --bench streaming
 //! ```
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};

@@ -206,7 +206,7 @@ For complete API reference and usage examples, see [USAGE.md](USAGE.md).
 
 ## Performance
 
-Offline extract (`cargo bench --bench extract`, 30 s of synthetic audio):
+Offline extract (`cargo bench -p audiofp-benches --bench extract`, 30 s of synthetic audio):
 
 | Algorithm  | 30 s of audio | Realtime factor |
 | ---------- | ------------- | --------------- |
@@ -214,7 +214,7 @@ Offline extract (`cargo bench --bench extract`, 30 s of synthetic audio):
 | `Panako`   |  81 ms        | 370×            |
 | `Haitsma`  |  42 ms        | 714×            |
 
-Streaming push (`cargo bench --bench streaming`, 10 s of synthetic audio):
+Streaming push (`cargo bench -p audiofp-benches --bench streaming`, 10 s of synthetic audio):
 
 | Streaming type      | Small chunks (256 samples) | Large chunks (1 s) | `latency_ms()` |
 | ------------------- | -------------------------: | ------------------:| --------------- |
@@ -222,7 +222,7 @@ Streaming push (`cargo bench --bench streaming`, 10 s of synthetic audio):
 | `StreamingPanako`   | 11.6 ms                    | 11.4 ms            | 2 784 ms        |
 | `StreamingHaitsma`  |  6.3 ms                    |  6.7 ms            | 409 ms          |
 
-Neural front-end (`cargo bench --features neural --bench neural_frontend`):
+Neural front-end (`cargo bench -p audiofp-benches --features neural --bench neural_frontend`):
 
 | Path                          | Time       |
 |-------------------------------|:----------:|
@@ -230,7 +230,7 @@ Neural front-end (`cargo bench --features neural --bench neural_frontend`):
 | `strided_tensor_write`        | 7.6 µs     |
 | `l2_normalize_1024d`          | 2.5 µs     |
 
-Matching (`cargo bench --bench matching`, 5 s synthetic fingerprints):
+Matching (`cargo bench -p audiofp-benches --bench matching`, 5 s synthetic fingerprints):
 
 | Path                           | Time       | Notes                                      |
 |--------------------------------|:----------:|--------------------------------------------|
@@ -254,9 +254,9 @@ Latency budget (per query, default configs, Intel i5-1135G7):
 
 Run benchmarks for your own host:
 ```bash
-cargo bench --bench extract
-cargo bench --bench streaming
-cargo bench --bench extract -- --save-baseline main   # save for diffing later
+cargo bench -p audiofp-benches --bench extract
+cargo bench -p audiofp-benches --bench streaming
+cargo bench -p audiofp-benches --bench extract -- --save-baseline main   # save for diffing later
 ```
 
 ## Robustness

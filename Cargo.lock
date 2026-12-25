@@ -70,7 +70,6 @@ name = "audiofp"
 version = "0.4.8"
 dependencies = [
  "bytemuck",
- "criterion",
  "foldhash",
  "hound",
  "libc",
@@ -82,6 +81,17 @@ dependencies = [
  "rayon",
  "rustfft",
  "symphonia",
+ "tract-onnx",
+ "wide",
+]
+
+[[package]]
+name = "audiofp-benches"
+version = "0.0.0"
+dependencies = [
+ "audiofp",
+ "criterion",
+ "prost",
  "tract-onnx",
  "wide",
 ]

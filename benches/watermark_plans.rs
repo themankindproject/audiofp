@@ -1,7 +1,7 @@
 //! Watermark plan-cache microbench (audit §4.2 #11 / F23).
 //!
 //! ```bash
-//! cargo bench --bench watermark_plans --features watermark
+//! cargo bench -p audiofp-benches --features watermark --bench watermark_plans
 //! ```
 //!
 //! Compares two access patterns with **equal total samples processed per
