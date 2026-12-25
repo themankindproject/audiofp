@@ -393,6 +393,64 @@ where
         .collect()
 }
 
+/// Load and fingerprint a batch in parallel, holding only the audio being
+/// worked on.
+///
+/// [`fingerprint_batch_parallel`] takes every buffer up front, so all the
+/// audio of the batch is in memory at once. Here `load` runs on the worker
+/// that fingerprints the item and its samples are dropped straight after, so
+/// at most one buffer per worker thread is alive. An item is whatever `load`
+/// needs to find the audio, such as a path or a database key.
+///
+/// Results come back in the order of `items`, each with its item. An error
+/// from `load` becomes that item's result and does not stop the others.
+///
+/// `make_fingerprinter` builds one fingerprinter per unit of work rayon hands
+/// to a thread, and it is reused for the items in it. `extract` must
+/// therefore not depend on earlier calls, which holds for every fingerprinter
+/// in this crate.
+///
+/// # Example
+///
+/// ```
+/// use audiofp::classical::Wang;
+/// use audiofp::{AfpError, SampleRate, fingerprint_batch_parallel_with};
+///
+/// // With a codec feature this would be
+/// // `|path| Ok((audiofp::io::decode_to_mono_at(path, 8_000)?, SampleRate::HZ_8000))`.
+/// let load = |name: &&str| match *name {
+///     "missing" => Err(AfpError::Config("no such track".into())),
+///     _ => Ok((vec![0.0_f32; 8_000 * 3], SampleRate::HZ_8000)),
+/// };
+/// let results = fingerprint_batch_parallel_with(vec!["a", "missing", "b"], Wang::default, load);
+/// assert_eq!(results[0].0, "a");
+/// assert!(results[0].1.is_ok());
+/// assert!(results[1].1.is_err());
+/// assert!(results[2].1.is_ok());
+/// ```
+#[cfg(feature = "rayon")]
+#[must_use]
+pub fn fingerprint_batch_parallel_with<F, T>(
+    items: Vec<T>,
+    make_fingerprinter: impl Fn() -> F + Sync,
+    load: impl Fn(&T) -> Result<(Vec<f32>, crate::SampleRate)> + Sync,
+) -> Vec<(T, Result<F::Output>)>
+where
+    F: Fingerprinter,
+    F::Output: Send,
+    T: Send,
+{
+    use rayon::prelude::*;
+
+    items
+        .into_par_iter()
+        .map_init(&make_fingerprinter, |fp, item| {
+            let print = load(&item).and_then(|(samples, rate)| fp.extract(&samples, rate));
+            (item, print)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;
@@ -563,6 +621,61 @@ mod tests {
             assert_eq!(s.0, p.0, "tags must match in order");
             assert!((s.1.as_ref().unwrap() - p.1.as_ref().unwrap()).abs() < 1e-6);
         }
+    }
+
+    /// Every item keeps its place and its own error, and no more buffers are
+    /// alive at once than there are threads.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn batch_with_loads_one_buffer_per_thread() {
+        use super::fingerprint_batch_parallel_with;
+        use crate::{AfpError, SampleRate};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Sum<'a>(&'a AtomicUsize);
+        impl Fingerprinter for Sum<'_> {
+            type Output = f32;
+            type Config = ();
+            fn name(&self) -> &'static str {
+                "sum"
+            }
+            fn config(&self) -> &Self::Config {
+                &()
+            }
+            fn required_sample_rate(&self) -> SampleRate {
+                SampleRate::HZ_8000
+            }
+            fn min_samples(&self) -> usize {
+                1
+            }
+            fn extract(&mut self, samples: &[f32], _rate: SampleRate) -> crate::Result<f32> {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+                Ok(samples.iter().sum())
+            }
+        }
+
+        let (alive, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let load = |&i: &u32| {
+            if i % 7 == 3 {
+                return Err(AfpError::Config("no such track".into()));
+            }
+            let now = alive.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            Ok((vec![i as f32; 10], SampleRate::HZ_8000))
+        };
+        let results = fingerprint_batch_parallel_with((0..200).collect(), || Sum(&alive), load);
+
+        assert_eq!(results.len(), 200);
+        for (want, (item, sum)) in (0..200).zip(&results) {
+            assert_eq!(want, *item);
+            match sum {
+                Ok(sum) => assert_eq!(*sum, want as f32 * 10.0),
+                Err(AfpError::Config(_)) => assert_eq!(want % 7, 3),
+                Err(e) => panic!("item {want}: {e}"),
+            }
+        }
+        assert_eq!(results.iter().filter(|r| r.1.is_err()).count(), 29);
+        assert!((1..=rayon::current_num_threads()).contains(&most.into_inner()));
     }
 
     #[test]
