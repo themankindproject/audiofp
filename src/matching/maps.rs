@@ -48,166 +48,13 @@ pub(crate) fn hashmap_with_capacity<K: core::hash::Hash + Eq, V>(cap: usize) -> 
     HashMap::with_capacity_and_hasher(cap, foldhash::fast::RandomState::default())
 }
 
-/// Create an empty map.
-#[cfg(feature = "std")]
-#[inline]
-pub(crate) fn hashmap_new<K: core::hash::Hash + Eq, V>() -> HashMap<K, V> {
-    HashMap::with_hasher(foldhash::fast::RandomState::default())
-}
-
 #[cfg(not(feature = "std"))]
 #[inline]
 pub(crate) fn hashmap_with_capacity<K: Ord, V>(_cap: usize) -> HashMap<K, V> {
     HashMap::new()
 }
 
-/// Create an empty map (BTreeMap fallback).
-#[cfg(not(feature = "std"))]
-#[inline]
-pub(crate) fn hashmap_new<K: Ord, V>() -> HashMap<K, V> {
-    HashMap::new()
-}
-
 use alloc::vec::Vec;
-
-/// A posting list that stores a single posting inline.
-///
-/// `P` is the posting tuple: `(ref_id, position)` for the Wang and Haitsma
-/// indexes, `(ref_id, t_anchor, t_c)` for Panako.
-///
-/// Measured on 300-reference catalogs, 82 % (Wang) and 85 % (Panako) of
-/// hash keys have exactly one posting. As a `Vec<P>` each of those costs a
-/// separate heap allocation (rounded up by the allocator) on top of the
-/// `Vec` header in the map slot. Here the singleton lives in the slot
-/// itself, so the common case allocates nothing and reading it needs no
-/// pointer chase. The enum is exactly the size of a `Vec` for both posting
-/// sizes on 64-bit targets (24 bytes); on 32-bit targets it is for
-/// `(ref_id, position)` and 4 bytes larger for Panako's 12-byte posting.
-///
-/// Behaviour is exactly that of the `Vec` it replaces: postings are kept in
-/// insertion order, `retain` preserves the order of survivors, and iteration
-/// yields postings in the same order, so index queries are bit-identical.
-/// An emptied list is `Empty`; whether it stays in the map is the caller's
-/// choice.
-#[derive(Clone, Debug)]
-pub(crate) enum Postings<P> {
-    /// No postings (a list emptied by `remove`).
-    Empty,
-    /// Exactly one posting, stored inline.
-    One(P),
-    /// Two or more postings, on the heap.
-    Many(Vec<P>),
-}
-
-impl<P> Default for Postings<P> {
-    #[inline]
-    fn default() -> Self {
-        Postings::Empty
-    }
-}
-
-impl<P: Copy> Postings<P> {
-    /// Append a posting.
-    #[inline]
-    pub(crate) fn push(&mut self, p: P) {
-        match self {
-            Postings::Empty => *self = Postings::One(p),
-            Postings::One(first) => *self = Postings::Many(alloc::vec![*first, p]),
-            Postings::Many(v) => v.push(p),
-        }
-    }
-
-    /// The postings as a slice, in insertion order.
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[P] {
-        match self {
-            Postings::Empty => &[],
-            Postings::One(p) => core::slice::from_ref(p),
-            Postings::Many(v) => v,
-        }
-    }
-
-    /// Number of postings.
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    /// `true` if the list holds no postings.
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
-    }
-
-    /// Iterate postings by reference, in insertion order.
-    #[inline]
-    pub(crate) fn iter(&self) -> core::slice::Iter<'_, P> {
-        self.as_slice().iter()
-    }
-
-    /// Keep only the postings for which `keep` returns `true`, preserving
-    /// order (same contract as [`Vec::retain`]).
-    ///
-    /// A spilled list gives its heap block back as it shrinks: none or one
-    /// survivor returns to the inline forms, and a block left more than
-    /// half unused is trimmed to fit. A catalog purge would otherwise keep
-    /// every surviving list at its peak size.
-    #[inline]
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&P) -> bool) {
-        match self {
-            Postings::Empty => {}
-            Postings::One(p) => {
-                if !keep(p) {
-                    *self = Postings::Empty;
-                }
-            }
-            Postings::Many(v) => {
-                v.retain(|p| keep(p));
-                match v[..] {
-                    [] => *self = Postings::Empty,
-                    [only] => *self = Postings::One(only),
-                    _ if v.capacity() > 2 * v.len() => v.shrink_to_fit(),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    /// Heap bytes owned by this list (0 unless spilled to a `Vec`).
-    #[inline]
-    pub(crate) fn heap_bytes(&self) -> usize {
-        match self {
-            Postings::Many(v) => v.capacity() * core::mem::size_of::<P>(),
-            _ => 0,
-        }
-    }
-}
-
-impl<'a, P: Copy> IntoIterator for &'a Postings<P> {
-    type Item = &'a P;
-    type IntoIter = core::slice::Iter<'a, P>;
-
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-// The inline singleton must not grow the map slot beyond a `Vec` header.
-const _: () = assert!(
-    core::mem::size_of::<Postings<(u32, u32)>>() == core::mem::size_of::<Vec<(u32, u32)>>(),
-    "Postings singleton must not grow the map slot beyond a Vec header"
-);
-// A 12-byte Panako posting fits in a 64-bit `Vec` header's niche (24 bytes)
-// but not in a 32-bit one (12 bytes); there the enum is 16 bytes and each
-// singleton still saves a heap allocation, so only 64-bit targets can hold
-// it to the `Vec` size.
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(
-    core::mem::size_of::<Postings<(u32, u32, u32)>>()
-        == core::mem::size_of::<Vec<(u32, u32, u32)>>(),
-    "Panako Postings must fit in a Vec header on 64-bit targets"
-);
 
 /// One-bit-per-slot membership filter over `u32` keys.
 ///
@@ -258,37 +105,40 @@ impl KeyFilter {
     }
 }
 
-/// A sorted inverted index for `(hash, t_anchor)` pairs.
+/// A sorted inverted index over one reference's `(hash, posting)` pairs. A
+/// posting is `t_anchor` for Wang and `(t_anchor, t_c)` for Panako.
 ///
-/// Replaces `HashMap<hash, Vec<t_anchor>>` with a single sort + three
-/// flat arrays (`hashes`, `starts`, `anchors`). Lookup is binary search
-/// on `hashes` followed by a contiguous slice on `anchors`.
+/// Replaces `HashMap<hash, Vec<posting>>` with a single sort + three
+/// flat arrays (`hashes`, `starts`, `postings`). Lookup is binary search
+/// on `hashes` followed by a contiguous slice on `postings`.
 ///
 /// # Performance vs HashMap
 ///
 /// - Build: O(N log N), single sort + 3 compact arrays (vs N+1 allocs).
 /// - Lookup: binary search O(log U) per query hash (U = unique hashes).
-///   For song-length fingerprints, U ≈ 500–2000 → log₂U ≈ 9–11.
+///   A song-length fingerprint has tens of thousands, so log₂U ≈ 15.
 /// - Cache: flat contiguous arrays beat pointer-chasing hash-table probes.
 #[derive(Clone, Debug)]
-pub(crate) struct SortedPostings {
+pub(crate) struct SortedPostings<P> {
     /// Unique hashes in ascending order.
     hashes: Vec<u32>,
-    /// `starts[i]` is the first index into `anchors` for `hashes[i]`.
+    /// `starts[i]` is the first index into `postings` for `hashes[i]`.
     /// `starts[i+1]` is one-past-last (so `starts.len() == hashes.len() + 1`).
     starts: Vec<u32>,
-    /// t_anchor values, grouped by hash and sorted within each group.
-    anchors: Vec<u32>,
+    /// Postings, grouped by hash, in the order the pairs were in.
+    postings: Vec<P>,
 }
 
-impl SortedPostings {
+impl SortedPostings<u32> {
     /// Build from a flat slice of `(hash, t_anchor)` pairs.
     ///
     /// Drops entries where the hash appears in more than `max_postings`
     /// positions (stop-hash removal). Returns `None` if nothing remains.
     #[cfg(test)]
     pub(crate) fn build(pairs: &[(u32, u32)], max_postings: u32) -> Option<Self> {
-        Self::build_sorted(pairs.to_vec(), max_postings)
+        let mut sorted = pairs.to_vec();
+        sorted.sort_unstable();
+        Self::from_sorted(&sorted, max_postings)
     }
 
     /// Build from [`WangHash`] anchors without an intermediate projection
@@ -303,21 +153,51 @@ impl SortedPostings {
         max_postings: u32,
         wanted: Option<&KeyFilter>,
     ) -> Option<Self> {
-        let pair = |h: &crate::classical::WangHash| (h.hash, h.t_anchor);
-        let sorted: Vec<(u32, u32)> = match wanted {
-            None => hashes.iter().map(pair).collect(),
-            Some(wanted) => hashes
-                .iter()
-                .filter(|h| wanted.may_contain(h.hash))
-                .map(pair)
-                .collect(),
-        };
-        Self::build_sorted(sorted, max_postings)
+        let mut pairs = wanted_pairs(hashes, |h| (h.hash, h.t_anchor), wanted);
+        // By anchor within a hash.
+        pairs.sort_unstable();
+        Self::from_sorted(&pairs, max_postings)
     }
+}
 
-    fn build_sorted(mut sorted: Vec<(u32, u32)>, max_postings: u32) -> Option<Self> {
-        sorted.sort_unstable();
+impl SortedPostings<(u32, u32)> {
+    /// Build from [`PanakoHash`](crate::classical::PanakoHash)es, with
+    /// `wanted` as in [`build_from_wang`](SortedPostings::build_from_wang).
+    ///
+    /// The postings of a hash stay in the order of the fingerprint, which
+    /// fixes the order RANSAC samples them in.
+    pub(crate) fn build_from_panako(
+        hashes: &[crate::classical::PanakoHash],
+        max_postings: u32,
+        wanted: Option<&KeyFilter>,
+    ) -> Option<Self> {
+        let mut pairs = wanted_pairs(hashes, |h| (h.hash, (h.t_anchor, h.t_c)), wanted);
+        // Stable: see above.
+        pairs.sort_by_key(|&(hash, _)| hash);
+        Self::from_sorted(&pairs, max_postings)
+    }
+}
 
+/// `pair` of every hash whose key `wanted` may contain, or of all of them.
+fn wanted_pairs<H, P>(
+    hashes: &[H],
+    pair: impl Fn(&H) -> (u32, P),
+    wanted: Option<&KeyFilter>,
+) -> Vec<(u32, P)> {
+    match wanted {
+        None => hashes.iter().map(pair).collect(),
+        Some(wanted) => hashes
+            .iter()
+            .map(pair)
+            .filter(|&(hash, _)| wanted.may_contain(hash))
+            .collect(),
+    }
+}
+
+impl<P: Copy> SortedPostings<P> {
+    /// Build from pairs sorted by hash. A hash with more than `max_postings`
+    /// of them is left out; `None` if that leaves nothing.
+    fn from_sorted(sorted: &[(u32, P)], max_postings: u32) -> Option<Self> {
         // One run per hash; a run longer than `max_postings` is a stop-hash.
         let kept_runs = || {
             sorted
@@ -325,8 +205,8 @@ impl SortedPostings {
                 .filter(|run| run.len() as u64 <= u64::from(max_postings))
         };
         // Counted first so the three arrays are allocated once, exactly.
-        let (n_hashes, n_anchors) = kept_runs().fold((0, 0), |(hashes, anchors), run| {
-            (hashes + 1, anchors + run.len())
+        let (n_hashes, n_postings) = kept_runs().fold((0, 0), |(hashes, postings), run| {
+            (hashes + 1, postings + run.len())
         });
         if n_hashes == 0 {
             return None;
@@ -334,54 +214,43 @@ impl SortedPostings {
 
         let mut hashes = Vec::with_capacity(n_hashes);
         let mut starts = Vec::with_capacity(n_hashes + 1);
-        let mut anchors = Vec::with_capacity(n_anchors);
+        let mut postings = Vec::with_capacity(n_postings);
         for run in kept_runs() {
             hashes.push(run[0].0);
-            starts.push(anchors.len() as u32);
-            anchors.extend(run.iter().map(|&(_, t_anchor)| t_anchor));
+            starts.push(postings.len() as u32);
+            postings.extend(run.iter().map(|&(_, posting)| posting));
         }
-        starts.push(anchors.len() as u32); // sentinel
+        starts.push(postings.len() as u32); // sentinel
 
         Some(Self {
             hashes,
             starts,
-            anchors,
+            postings,
         })
     }
 
-    /// Return all `t_anchor` values for `hash`, or an empty slice if absent.
-    ///
-    /// Anchors within a hash group are sorted ascending (invariant of
-    /// [`Self::build`]). Callers may rely on this for ordered scans.
+    /// The postings of `hash`, or an empty slice if it has none. Wang's are
+    /// in ascending order.
     #[inline]
-    pub(crate) fn get(&self, hash: u32) -> &[u32] {
+    pub(crate) fn get(&self, hash: u32) -> &[P] {
         match self.hashes.binary_search(&hash) {
             Ok(idx) => {
                 let lo = self.starts[idx] as usize;
                 let hi = self.starts[idx + 1] as usize;
-                &self.anchors[lo..hi]
+                &self.postings[lo..hi]
             }
             Err(_) => &[],
         }
     }
 
-    /// True when empty.
+    /// Total number of postings.
     #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.anchors.is_empty()
-    }
-
-    /// Total number of postings (t_anchor entries).
-    #[inline]
-    #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
-        self.anchors.len()
+        self.postings.len()
     }
 
     /// Number of unique hashes in the index.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn num_hashes(&self) -> usize {
         self.hashes.len()
     }
@@ -390,39 +259,6 @@ impl SortedPostings {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn retain_gives_a_shrunken_list_its_heap_block_back() {
-        let mut list: Postings<(u32, u32)> = Postings::default();
-        for i in 0..100 {
-            list.push((i, i));
-        }
-        let peak = list.heap_bytes();
-        assert!(peak >= 100 * 8);
-
-        // Left more than half unused: trimmed.
-        list.retain(|&(r, _)| r < 40);
-        assert_eq!(list.len(), 40);
-        assert!(list.heap_bytes() < peak / 2, "{}", list.heap_bytes());
-
-        // One survivor, then none: back to the inline forms.
-        list.retain(|&(r, _)| r == 7);
-        assert!(matches!(list, Postings::One((7, 7))));
-        assert_eq!(list.heap_bytes(), 0);
-        list.retain(|_| false);
-        assert!(matches!(list, Postings::Empty));
-
-        // A list that stays more than half full keeps its block, and the
-        // survivors keep their order.
-        let mut list: Postings<u32> = Postings::default();
-        for i in 0..8 {
-            list.push(i);
-        }
-        let block = list.heap_bytes();
-        list.retain(|&p| p != 3);
-        assert_eq!(list.as_slice(), &[0, 1, 2, 4, 5, 6, 7]);
-        assert_eq!(list.heap_bytes(), block);
-    }
 
     #[test]
     fn key_filter_never_misses_and_passes_few_others() {
@@ -470,7 +306,7 @@ mod tests {
 
             let full = SortedPostings::build_from_wang(&reference, max_postings, None);
             let filtered = SortedPostings::build_from_wang(&reference, max_postings, Some(&wanted));
-            let get = |index: &Option<SortedPostings>, hash| {
+            let get = |index: &Option<SortedPostings<u32>>, hash| {
                 index.as_ref().map_or(Vec::new(), |i| i.get(hash).to_vec())
             };
             for &key in &wanted_keys {
@@ -488,7 +324,7 @@ mod tests {
         let sp = SortedPostings::build(&pairs, 100).unwrap();
         assert_eq!(sp.hashes.capacity(), 50);
         assert_eq!(sp.starts.capacity(), 51);
-        assert_eq!(sp.anchors.capacity(), 500);
+        assert_eq!(sp.postings.capacity(), 500);
     }
 
     #[test]
@@ -560,8 +396,7 @@ mod tests {
         let pairs: Vec<(u32, u32)> = (0..500u32).map(|i| (i % 50, i)).collect();
         let sp = SortedPostings::build(&pairs, 100).unwrap();
         assert_eq!(sp.hashes.len(), 50); // 50 unique hashes
-        assert_eq!(sp.anchors.len(), 500);
-        assert!(!sp.is_empty());
+        assert_eq!(sp.len(), 500);
     }
 
     #[test]
@@ -623,43 +458,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// `Postings` must behave exactly like the `Vec` it replaced under any
-    /// interleaving of push and retain (order, contents, emptiness).
-    #[test]
-    fn postings_matches_vec_under_random_push_retain() {
-        let mut x: u32 = 0xA11CE;
-        let mut next = move || {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            x
-        };
-        for _ in 0..2000 {
-            let mut p: Postings<(u32, u32)> = Postings::default();
-            let mut v: Vec<(u32, u32)> = Vec::new();
-            for _ in 0..(next() % 12) {
-                if next() % 3 == 0 {
-                    let kill = next() % 4;
-                    p.retain(|&(r, _)| r != kill);
-                    v.retain(|&(r, _)| r != kill);
-                } else {
-                    let e = (next() % 4, next());
-                    p.push(e);
-                    v.push(e);
-                }
-                assert_eq!(p.as_slice(), v.as_slice());
-                assert_eq!(p.len(), v.len());
-                assert_eq!(p.is_empty(), v.is_empty());
-                assert_eq!((&p).into_iter().copied().collect::<Vec<_>>(), v);
-            }
-        }
-        // A singleton owns no heap; a spilled list reports its capacity.
-        let mut p: Postings<(u32, u32)> = Postings::default();
-        p.push((1, 2));
-        assert_eq!(p.heap_bytes(), 0);
-        p.push((3, 4));
-        assert!(p.heap_bytes() >= 2 * core::mem::size_of::<(u32, u32)>());
     }
 }

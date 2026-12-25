@@ -31,7 +31,7 @@
 //! - Exact: `O(Q·R)` popcounts with aggressive early-abort.
 //! - LUT: `O(Q + candidates·overlap)` — sub-millisecond for song-length.
 //! - Memory: transient sorted LUT of `r_len` `(frame, position)` pairs
-//!   (16 bytes each) plus a `q_len + r_len`-bit seen-offset set.
+//!   (8 bytes each) plus a `q_len + r_len`-bit seen-offset set.
 
 extern crate alloc;
 
@@ -189,8 +189,16 @@ pub(crate) struct BestAlignment {
 
 impl BestAlignment {
     pub(crate) fn new() -> Self {
+        Self::below(f64::INFINITY)
+    }
+
+    /// Start with a limit: only an alignment whose BER is under `limit`
+    /// counts as found, and one that cannot get there is abandoned early.
+    /// The best alignment under the limit is the one an unlimited search
+    /// finds; if that one is not under it, nothing is found.
+    pub(crate) fn below(limit: f64) -> Self {
         Self {
-            ber: f64::INFINITY,
+            ber: limit,
             hamming: u64::MAX,
             delta: 0,
             overlap: 0,
@@ -198,7 +206,7 @@ impl BestAlignment {
     }
 
     pub(crate) fn found(&self) -> bool {
-        self.ber < f64::INFINITY
+        self.hamming != u64::MAX
     }
 
     /// Verify `delta` and update the incumbent if its BER is strictly

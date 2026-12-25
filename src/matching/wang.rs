@@ -84,7 +84,7 @@ impl Default for WangMatchConfig {
 /// carries, which answers every lookup that query makes exactly as the
 /// full index does.
 pub struct WangRefIndex {
-    postings: SortedPostings,
+    postings: SortedPostings<u32>,
     r_max: i64,
     frames_per_sec: f32,
 }

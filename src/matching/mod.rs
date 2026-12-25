@@ -64,6 +64,7 @@ mod neural;
 #[cfg(feature = "neural")]
 pub use neural::{Aggregation, NeuralMatchConfig, NeuralMatcher};
 
+mod catalog;
 mod index;
 pub use index::{HaitsmaIndex, PanakoIndex, WangIndex, match_best, match_ranked};
 #[cfg(feature = "rayon")]

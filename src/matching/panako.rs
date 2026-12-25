@@ -1,7 +1,7 @@
 //! Panako matcher — tempo-invariant 2-D Hough voter.
 //!
-//! Panako's β makes hashes survive ±5 % time-stretch, but under scale `s`
-//! the alignment is a **line** `t_ref ≈ s·t_query + b`, not a constant
+//! Panako's β does not depend on tempo, but under a time scale `s` the
+//! alignment is a **line** `t_ref ≈ s·t_query + b`, not a constant
 //! offset. So voting happens in 2-D `(scale, offset)` space.
 //!
 //! # Algorithm
@@ -38,7 +38,7 @@ use alloc::vec::Vec;
 
 use crate::classical::PanakoFingerprint;
 use crate::matching::consolidate::{MAX_VOTES_PER_QUERY, ScaleGrid, push_capped};
-use crate::matching::maps::{HashMap, KeyFilter, Postings, hashmap_new, hashmap_with_capacity};
+use crate::matching::maps::{KeyFilter, SortedPostings};
 use crate::matching::{MatchResult, Matcher, TimeOffset, clamp_score, frames_per_sec_compatible};
 
 /// Configuration for [`PanakoMatcher`].
@@ -115,18 +115,18 @@ impl core::fmt::Debug for PanakoMatcher {
 
 /// Prebuilt reference index for [`PanakoMatcher::match_one_prebuilt`].
 ///
-/// Holds the stop-hash-filtered inverted map `hash → [(t_anchor, t_c)]`
+/// Holds the stop-hash-filtered inverted index `hash → [(t_anchor, t_c)]`
 /// (the two triplet times matching reads) plus the reference's
 /// `frames_per_sec`. Build once with [`PanakoRefIndex::build`], then
-/// match many queries against the same reference without the per-call
-/// O(R) HashMap construction.
+/// match many queries against the same reference without rebuilding the
+/// index on every call.
 ///
 /// The two entry points are guaranteed to agree: `match_one` runs
 /// `match_one_prebuilt` on an index of just the reference hashes its query
 /// carries, which answers every lookup that query makes exactly as the
 /// full index does.
 pub struct PanakoRefIndex {
-    index: HashMap<u32, Postings<(u32, u32)>>,
+    postings: SortedPostings<(u32, u32)>,
     frames_per_sec: f32,
     hash_count: usize,
 }
@@ -136,7 +136,7 @@ impl core::fmt::Debug for PanakoRefIndex {
         f.debug_struct("PanakoRefIndex")
             .field("frames_per_sec", &self.frames_per_sec)
             .field("hash_count", &self.hash_count)
-            .field("unique_hashes", &self.index.len())
+            .field("unique_hashes", &self.postings.num_hashes())
             .finish_non_exhaustive()
     }
 }
@@ -159,22 +159,13 @@ impl PanakoRefIndex {
         cfg: &PanakoMatchConfig,
         wanted: Option<&KeyFilter>,
     ) -> Option<Self> {
-        let mut index: HashMap<u32, Postings<(u32, u32)>> = match wanted {
-            None => hashmap_with_capacity(reference.hashes.len()),
-            Some(_) => hashmap_new(),
-        };
-        for h in &reference.hashes {
-            let hash = h.hash;
-            if wanted.is_none_or(|wanted| wanted.may_contain(hash)) {
-                index.entry(hash).or_default().push((h.t_anchor, h.t_c));
-            }
-        }
-        index.retain(|_, v| (v.len() as u32) <= cfg.max_postings_per_hash);
-        if index.is_empty() {
-            return None;
-        }
+        let postings = SortedPostings::build_from_panako(
+            &reference.hashes,
+            cfg.max_postings_per_hash,
+            wanted,
+        )?;
         Some(Self {
-            index,
+            postings,
             frames_per_sec: reference.frames_per_sec,
             hash_count: reference.hashes.len(),
         })
@@ -243,8 +234,8 @@ impl PanakoMatcher {
     }
 
     /// Match `query` against a reference whose index was built once
-    /// ([`PanakoRefIndex::build`]), skipping the per-call O(R) HashMap
-    /// construction.
+    /// ([`PanakoRefIndex::build`]), skipping the per-call index
+    /// build.
     ///
     /// Produces exactly the [`Matcher::match_one`] result for the same
     /// query/reference pair.
@@ -264,7 +255,7 @@ impl PanakoMatcher {
         }
 
         let cfg = &self.cfg;
-        let index = &reference.index;
+        let postings = &reference.postings;
 
         // --- 2. Match → (scale, offset) vote pairs ---
         //
@@ -273,47 +264,38 @@ impl PanakoMatcher {
         // temporal spans of the two triples:  s = ref_span / query_span.
         // The predicted alignment is  b = t_a_ref − s·t_a_query.
         //
-        // We also collect the raw (t_query, t_ref) anchor pairs so the
-        // optional RANSAC pass can re-fit without rescanning the index.
+        // Capped like the index queries: the reference side is stop-hash
+        // filtered but the query side is not, so a query that repeats one
+        // hash (a loop, or a crafted `.afp`) multiplies its votes by up to
+        // `max_postings_per_hash`.
         let grid = ScaleGrid::new(cfg);
+        let tol = cfg.offset_tolerance_frames as i64;
+        // Every vote, with the `(t_query, t_ref)` anchor pair that cast it.
+        // Walked once to find the peak and, for a match worth refining, once
+        // more to collect the pairs: three parallel lists of them cost 48
+        // bytes per vote, and most calls never got to read two of the three.
+        let cast_votes = || {
+            let grid = &grid;
+            query
+                .hashes
+                .iter()
+                .flat_map(move |h| {
+                    let q_times = (h.t_anchor, h.t_c);
+                    postings.get(h.hash).iter().filter_map(move |&r_times| {
+                        let vote = grid.vote(q_times, r_times)?;
+                        Some(((q_times.0, r_times.0), vote))
+                    })
+                })
+                .take(MAX_VOTES_PER_QUERY)
+        };
 
         // Votes as a flat `(scale_bin, offset_bin)` list, counted after one
         // sort below — cheaper than a map entry per vote (≈ 4× on a
         // 100k-vote accumulator with the no_std `BTreeMap`), and the sort
         // yields the key order consolidation needs anyway.
-        //
-        // Capped like the index queries: the reference side is stop-hash
-        // filtered but the query side is not, so a query that repeats one
-        // hash (a loop, or a crafted `.afp`) multiplies its votes by up to
-        // `max_postings_per_hash`.
         let mut votes: Vec<(u32, i64)> = Vec::new();
-        // Candidate anchor pairs for RANSAC: (t_query_anchor, t_ref_anchor),
-        // with the accumulator key each one voted into (same order), so
-        // refinement can sample from the Hough peak's own pairs.
-        let mut pairs: Vec<(f64, f64)> = Vec::new();
-        let mut pair_keys: Vec<(u32, i64)> = Vec::new();
-        let tol = cfg.offset_tolerance_frames as i64;
-
-        'voting: for h in &query.hashes {
-            let hash = h.hash;
-            let q_times = (h.t_anchor, h.t_c);
-            if let Some(list) = index.get(&hash) {
-                for &r_times in list {
-                    let Some(vote) = grid.vote(q_times, r_times) else {
-                        continue;
-                    };
-                    if !push_capped(&mut votes, vote, MAX_VOTES_PER_QUERY) {
-                        break 'voting;
-                    }
-                    // Only the refinement pass reads these; skip the pushes
-                    // (and the growth) when refinement is disabled.
-                    if cfg.ransac_refine {
-                        let pair = (q_times.0 as f64, r_times.0 as f64);
-                        push_capped(&mut pairs, pair, MAX_VOTES_PER_QUERY);
-                        push_capped(&mut pair_keys, vote, MAX_VOTES_PER_QUERY);
-                    }
-                }
-            }
+        for (_, vote) in cast_votes() {
+            push_capped(&mut votes, vote, MAX_VOTES_PER_QUERY);
         }
 
         if votes.is_empty() {
@@ -338,6 +320,7 @@ impl PanakoMatcher {
         votes.sort_unstable();
         let mut acc_vec: Vec<((u32, i64), u32)> = Vec::new();
         super::consolidate::count_sorted(&votes, &mut acc_vec);
+        let n_votes = votes.len();
         drop(votes);
 
         let mut scratch = super::consolidate::HoughScratch::default();
@@ -377,8 +360,7 @@ impl PanakoMatcher {
         ) as f64;
 
         // --- 5. RANSAC refinement ---
-        // Reuses the (t_q, t_r) pairs gathered during voting — no second
-        // scan over the index. Candidate lines are fitted only from pairs
+        // Works on the (t_q, t_r) pairs behind the votes. Candidate lines are fitted only from pairs
         // that voted into the peak's consolidation neighbourhood (±1 scale
         // bin, ±tol offset): sampling from *all* pairs let a line through
         // two noise pairs replace a strong Hough peak whenever true pairs
@@ -388,14 +370,15 @@ impl PanakoMatcher {
         // no inliers (degenerate input), fall back to the coarse Hough
         // result.
         let (final_scale, final_offset, votes) = if cfg.ransac_refine {
-            let peak_pairs: Vec<(f64, f64)> = pairs
-                .iter()
-                .zip(&pair_keys)
-                .filter(|&(_, &(s_bin, off_key))| {
-                    s_bin.abs_diff(peak_s_bin) <= 1 && (off_key - peak_off_key).abs() <= tol_i64
-                })
-                .map(|(&pair, _)| pair)
-                .collect();
+            let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(n_votes);
+            let mut peak_pairs: Vec<(f64, f64)> = Vec::new();
+            for ((t_query, t_ref), (s_bin, off_key)) in cast_votes() {
+                let pair = (f64::from(t_query), f64::from(t_ref));
+                pairs.push(pair);
+                if s_bin.abs_diff(peak_s_bin) <= 1 && (off_key - peak_off_key).abs() <= tol_i64 {
+                    peak_pairs.push(pair);
+                }
+            }
             let (s, b, n) =
                 ransac_refine(&peak_pairs, &pairs, coarse_s as f32, coarse_b, tol_i64, cfg);
             // Refinement fits a SINGLE line, so a consolidated coarse peak
@@ -493,8 +476,6 @@ fn count_inliers_wide(pairs: &[(f64, f64)], s: f64, b: f64, tol: f64) -> u32 {
 /// available or no valid model is found, returns `(coarse_s, coarse_b, 0)`
 /// so the caller can fall back to the Hough peak geometry without mixing
 /// the RANSAC score with the Hough vote count (audit B4).
-///
-/// The pairs are reused from voting — no second scan over the index.
 fn ransac_refine(
     samples: &[(f64, f64)],
     pairs: &[(f64, f64)],
