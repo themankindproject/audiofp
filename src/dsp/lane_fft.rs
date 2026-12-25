@@ -25,8 +25,9 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
-use wide::f32x8;
+use wide::{f32x4, f32x8};
 
 use super::stft::{RealFft, untangle};
 
@@ -50,6 +51,27 @@ fn base_len(half: usize) -> usize {
     } else {
         16
     }
+}
+
+/// Turn eight rows of eight values into eight columns, or back: value `j` of
+/// result `k` is value `k` of row `j`.
+///
+/// Built from 4×4 blocks, which are shuffles on every target with 128-bit
+/// vectors; `f32x8::transpose` moves the values one by one without AVX.
+#[inline(always)]
+fn transpose8(rows: [f32x8; LANES]) -> [f32x8; LANES] {
+    let rows: [[f32x4; 2]; LANES] = bytemuck::cast(rows);
+    let block =
+        |from: usize, half: usize| f32x4::transpose(core::array::from_fn(|j| rows[from + j][half]));
+    let (left, left_low) = (block(0, 0), block(4, 0));
+    let (right, right_low) = (block(0, 1), block(4, 1));
+    core::array::from_fn(|k| {
+        bytemuck::cast(if k < 4 {
+            [left[k], left_low[k]]
+        } else {
+            [right[k - 4], right_low[k - 4]]
+        })
+    })
 }
 
 /// Eight complex values, one per lane. The methods are the `num_complex`
@@ -282,22 +304,24 @@ fn twiddle(index: usize, fft_len: usize) -> (f32, f32) {
 
 /// Eight-lane power spectra for one `n_fft` (see the module docs).
 ///
-/// Holds about `n_fft · 44` bytes of tables and lane buffers (45 KB at
-/// `n_fft = 1024`, 90 KB at 2048, most of it the two lane buffers).
+/// Built with [`new`](Self::new) it is the packed real-input transform
+/// described there. Built with [`new_unpacked`](Self::new_unpacked) it runs the
+/// complex transform of length `n_fft` itself on samples with a zero
+/// imaginary part, for callers pinned to that arithmetic.
+///
+/// Holds about `n_fft · 46` bytes of tables and lane buffers (47 KB at
+/// `n_fft = 1024`, 94 KB at 2048, most of it the two lane buffers).
 pub(crate) struct LaneFft {
     n_fft: usize,
-    /// Complex FFT length, `n_fft / 2`.
+    /// Complex FFT length: `n_fft / 2`, or `n_fft` when unpacked.
     half: usize,
     /// Length of the base butterfly, 8 or 16 ([`base_len`]).
     base: usize,
-    /// For each slot of the transposed buffer, the packed complex sample
-    /// (real `2i`, imaginary `2i + 1`) that rustfft's digit-reversed
-    /// transpose puts there.
-    source: Vec<u32>,
-    /// The window values for the real and imaginary half of each slot, in
-    /// slot order: `window[2i]` and `window[2i + 1]` for `i = source[slot]`.
-    window_re: Vec<f32>,
-    window_im: Vec<f32>,
+    /// For each packed complex sample `i` (real `2i`, imaginary `2i + 1`),
+    /// the slot of the transposed buffer that rustfft's digit-reversed
+    /// transpose puts it in.
+    slot: Vec<u32>,
+    window: Vec<f32>,
     /// Radix-4 twiddles, bottom layer first, three per column, packed as
     /// rustfft's `Radix4` packs them.
     twiddles: Vec<(f32, f32)>,
@@ -319,28 +343,39 @@ impl LaneFft {
     /// Tables for `n_fft` (which [`supports`] must accept), from the scalar
     /// transform `fft` and the analysis `window` it is paired with.
     pub(crate) fn new(fft: &RealFft, window: &[f32]) -> Self {
+        let (post_re, post_im) = fft.post_twiddles();
+        Self {
+            post_re: post_re.to_vec(),
+            post_im: post_im.to_vec(),
+            ..Self::with_complex_len(window.len() / 2, window)
+        }
+    }
+
+    /// Tables for the complex transform of `window.len()` windowed real
+    /// samples. Only [`power_at`](Self::power_at) works on it.
+    #[cfg(feature = "classical-watermark")]
+    pub(crate) fn new_unpacked(window: &[f32]) -> Self {
+        Self::with_complex_len(window.len(), window)
+    }
+
+    fn with_complex_len(half: usize, window: &[f32]) -> Self {
         let n_fft = window.len();
         assert!(
-            supports(n_fft),
-            "LaneFft does not reproduce the plan for n_fft = {n_fft}"
+            supports(2 * half),
+            "LaneFft does not reproduce the plan for a complex length of {half}"
         );
-        let half = n_fft / 2;
         let base = base_len(half);
         // `bitreversed_transpose::<4>(base, input, output)`: input
         // `x + y · width` goes to `y + rev(x) · base`.
         let width = half / base;
         let digits = width.trailing_zeros() / 2;
-        let mut source = vec![0_u32; half];
+        let mut slot = vec![0_u32; half];
         for x in 0..width {
             let rev = reverse_base4(x, digits);
             for y in 0..base {
-                source[y + rev * base] = u32::try_from(x + y * width).expect("n_fft fits u32");
+                slot[x + y * width] = u32::try_from(y + rev * base).expect("n_fft fits u32");
             }
         }
-        let (window_re, window_im) = source
-            .iter()
-            .map(|&i| (window[2 * i as usize], window[2 * i as usize + 1]))
-            .unzip();
 
         // `Radix4::new_with_base`: for each layer, columns `i`, `k` = 1..4.
         let mut twiddles = Vec::with_capacity(half);
@@ -355,17 +390,15 @@ impl LaneFft {
             }
         }
 
-        let (post_re, post_im) = fft.post_twiddles();
         Self {
             n_fft,
             half,
             base,
-            source,
-            window_re,
-            window_im,
+            slot,
+            window: window.to_vec(),
             twiddles,
-            post_re: post_re.to_vec(),
-            post_im: post_im.to_vec(),
+            post_re: Vec::new(),
+            post_im: Vec::new(),
             root2: f32x8::splat(libm::sqrt(0.5) as f32),
             base_twiddles: [twiddle(1, 16), twiddle(2, 16), twiddle(3, 16)],
             re: vec![f32x8::ZERO; half + 1],
@@ -382,11 +415,72 @@ impl LaneFft {
         debug_assert!(frames.iter().all(|f| f.len() == self.n_fft));
         debug_assert_eq!(out.len(), frames.len() * n_bins);
         self.transform(frames);
-        self.power();
-        let power: &[f32] = bytemuck::cast_slice(&self.re[..n_bins]);
-        for (lane, row) in out.chunks_exact_mut(n_bins).enumerate() {
-            for (o, bin) in row.iter_mut().zip(power.chunks_exact(LANES)) {
-                *o = bin[lane];
+        self.power(0..n_bins);
+        let (blocks, tail) = self.re[..n_bins].as_chunks::<LANES>();
+        for (k, block) in blocks.iter().enumerate() {
+            let at = k * LANES;
+            let rows = transpose8(*block);
+            for (row, values) in out.chunks_exact_mut(n_bins).zip(rows) {
+                row[at..at + LANES].copy_from_slice(&values.to_array());
+            }
+        }
+        let at = n_bins - tail.len();
+        for (k, bin) in tail.iter().enumerate() {
+            for (row, value) in out.chunks_exact_mut(n_bins).zip(bin.to_array()) {
+                row[at + k] = value;
+            }
+        }
+    }
+
+    /// Sum the power of `frames` (one to eight) over each of `bands`,
+    /// `(first bin, one past the last)`: lane `j` of `sums[b]` is band `b`
+    /// of frame `j`, and lanes without a frame are zero.
+    ///
+    /// Each sum adds its bins in ascending order, as summing that range of a
+    /// [`power_rows`](Self::power_rows) row does, so it is bit-identical to
+    /// that sum. Only the bins between the lowest and highest band are
+    /// computed, and no row is ever written out.
+    pub(crate) fn band_sums(
+        &mut self,
+        frames: &[&[f32]],
+        bands: &[(usize, usize)],
+        sums: &mut [f32x8],
+    ) {
+        debug_assert!((1..=LANES).contains(&frames.len()));
+        debug_assert!(frames.iter().all(|f| f.len() == self.n_fft));
+        debug_assert_eq!(bands.len(), sums.len());
+        let first = bands.iter().map(|b| b.0).min().unwrap_or(0);
+        let end = bands.iter().map(|b| b.1).max().unwrap_or(0);
+        self.transform(frames);
+        self.power(first..end);
+        for (sum, &(from, to)) in sums.iter_mut().zip(bands) {
+            *sum = self.re[from..to]
+                .iter()
+                .fold(f32x8::ZERO, |acc, &p| acc + p);
+        }
+    }
+
+    /// The power of `frames` (one to eight) at `bins` alone: value `k` of row
+    /// `j` of `out` is bin `bins[k]` of frame `j`.
+    #[cfg(feature = "classical-watermark")]
+    pub(crate) fn power_at(&mut self, frames: &[&[f32]], bins: &[usize], out: &mut [f32]) {
+        debug_assert!((1..=LANES).contains(&frames.len()));
+        debug_assert!(frames.iter().all(|f| f.len() == self.n_fft));
+        debug_assert_eq!(out.len(), frames.len() * bins.len());
+        let (Some(first), Some(last)) = (bins.iter().min(), bins.iter().max()) else {
+            return;
+        };
+        self.transform(frames);
+        let packed = self.half != self.n_fft;
+        if packed {
+            self.power(*first..last + 1);
+        }
+        for (k, &bin) in bins.iter().enumerate() {
+            let (re, im) = (self.re[bin], self.im[bin]);
+            let power = if packed { re } else { re * re + im * im };
+            let rows = out.chunks_exact_mut(bins.len());
+            for (row, power) in rows.zip(power.to_array()) {
+                row[k] = power;
             }
         }
     }
@@ -395,32 +489,19 @@ impl LaneFft {
     /// `frames`, one per lane: the digit-reversed transpose, the base
     /// butterfly on every chunk, then the radix-4 layers.
     ///
-    /// The transpose is a gather: each slot reads its sample from all the
-    /// frames at once and is written once. (Filling one frame's lane at a
-    /// time touched every slot once per frame, which at `n_fft = 2048` no
-    /// longer fits in L1 and cost more than the FFT.) A slot holds
-    /// `sample * window` for each lane with a frame, as `simd::mul_into`
-    /// computes it. Lanes without a frame read the last frame and are then
-    /// zeroed, so whatever the last call left there stays out of the
-    /// arithmetic.
+    /// Lanes without a frame are zero, so whatever the last call left there
+    /// stays out of the arithmetic.
     fn transform(&mut self, frames: &[&[f32]]) {
-        let half = self.half;
-        let last = frames.len() - 1;
-        let pairs: [&[[f32; 2]]; LANES] =
-            core::array::from_fn(|lane| frames[lane.min(last)].as_chunks::<2>().0);
-        let lane_index = f32x8::from([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
-        let used = lane_index.simd_lt(f32x8::splat(frames.len() as f32));
-        let (re, im) = (&mut self.re[..half], &mut self.im[..half]);
-        let slots = re.iter_mut().zip(im.iter_mut()).zip(&self.source);
-        let windows = self.window_re.iter().zip(&self.window_im);
-        for (((re, im), &i), (&w_re, &w_im)) in slots.zip(windows) {
-            let i = i as usize;
-            let sample_re = f32x8::from(core::array::from_fn(|lane| pairs[lane][i][0]));
-            let sample_im = f32x8::from(core::array::from_fn(|lane| pairs[lane][i][1]));
-            *re = (sample_re * f32x8::splat(w_re)) & used;
-            *im = (sample_im * f32x8::splat(w_im)) & used;
+        // The full batch, nearly every call, gets a copy of the loop with no
+        // question of which lanes have a frame.
+        if let Ok(all) = <&[&[f32]; LANES]>::try_from(frames) {
+            self.gather(|lane| Some(all[lane]));
+        } else {
+            self.gather(|lane| frames.get(lane).copied());
         }
 
+        let half = self.half;
+        let (re, im) = (&mut self.re[..half], &mut self.im[..half]);
         let root2 = self.root2;
         if self.base == 8 {
             base_pass(re, im, |re, im| butterfly8_in_place(re, im, root2));
@@ -443,15 +524,61 @@ impl LaneFft {
         }
     }
 
-    /// `RealFft::process`'s post-processing, then `|X|²` into `re`.
-    fn power(&mut self) {
+    /// Window the frame of every lane and put its samples in their slots.
+    ///
+    /// The frames are read in order, four packed samples of each at a time:
+    /// eight values per frame, windowed as `simd::mul_into` does it, then
+    /// transposed so that each sample's real and imaginary parts are one
+    /// vector over the lanes. (Filling one frame's lane at a time touched
+    /// every slot once per frame, which at `n_fft = 2048` no longer fits in
+    /// L1 and cost more than the FFT.)
+    #[inline(always)]
+    fn gather<'a>(&mut self, frame: impl Fn(usize) -> Option<&'a [f32]>) {
+        let frames: [Option<&[[f32; 8]]>; LANES] =
+            core::array::from_fn(|lane| frame(lane).map(|f| f.as_chunks::<8>().0));
+        let (windows, _) = self.window.as_chunks::<8>();
+        let columns = |k: usize| {
+            let window = f32x8::from(windows[k]);
+            transpose8(core::array::from_fn(|lane| match frames[lane] {
+                Some(frame) => f32x8::from(frame[k]) * window,
+                None => f32x8::ZERO,
+            }))
+        };
+        if self.half == self.n_fft {
+            // Unpacked: every sample is a real part of its own.
+            let (slots, _) = self.slot.as_chunks::<8>();
+            for (k, slots) in slots.iter().enumerate() {
+                for (&slot, column) in slots.iter().zip(columns(k)) {
+                    self.re[slot as usize] = column;
+                    self.im[slot as usize] = f32x8::ZERO;
+                }
+            }
+            return;
+        }
+        let (slots, _) = self.slot.as_chunks::<4>();
+        for (k, slots) in slots.iter().enumerate() {
+            let columns = columns(k);
+            for (j, &slot) in slots.iter().enumerate() {
+                self.re[slot as usize] = columns[2 * j];
+                self.im[slot as usize] = columns[2 * j + 1];
+            }
+        }
+    }
+
+    /// `RealFft::process`'s post-processing, then `|X|²` into `re`, for
+    /// `bins`. Other entries of the lane buffers are left meaningless.
+    fn power(&mut self, bins: Range<usize>) {
         let half = self.half;
         let (re, im) = (&mut self.re[..=half], &mut self.im[..=half]);
         let (dc_re, dc_im) = (re[0], im[0]);
         (re[0], im[0]) = (dc_re + dc_im, f32x8::ZERO);
         (re[half], im[half]) = (dc_re - dc_im, f32x8::ZERO);
+        // Bin `1 + i` is computed together with bin `half - 1 - i`. Pairs
+        // move inwards, so those before the first one with a bin in range
+        // can be skipped.
+        let outside = bins.start.min((half + 1).saturating_sub(bins.end));
         let twiddles = self.post_re.iter().zip(&self.post_im);
-        for (i, (&t_re, &t_im)) in twiddles.enumerate() {
+        for (i, (&t_re, &t_im)) in twiddles.enumerate().skip(outside.saturating_sub(1)) {
             let mirror = half - 1 - i;
             let (bin, mirrored) = untangle(
                 (re[1 + i], im[1 + i]),
@@ -465,7 +592,7 @@ impl LaneFft {
         // `half + 1` bins: the centre one has no partner and is conjugated.
         let centre = half / 2;
         im[centre] = -im[centre];
-        for (re, &im) in re.iter_mut().zip(im.iter()) {
+        for (re, &im) in re[bins.clone()].iter_mut().zip(&im[bins]) {
             *re = *re * *re + im * im;
         }
     }
@@ -505,6 +632,18 @@ mod tests {
 
     fn bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn transpose8_swaps_rows_and_columns() {
+        let rows: [[f32; 8]; 8] =
+            core::array::from_fn(|j| core::array::from_fn(|k| (10 * j + k) as f32));
+        let columns = transpose8(rows.map(f32x8::from)).map(f32x8::to_array);
+        for j in 0..8 {
+            for k in 0..8 {
+                assert_eq!(columns[k][j], rows[j][k]);
+            }
+        }
     }
 
     #[test]
@@ -571,6 +710,91 @@ mod tests {
                         (w.re.to_bits(), w.im.to_bits()),
                         "half {half}, lane {lane}, bin {k}"
                     );
+                }
+            }
+        }
+    }
+
+    /// The unpacked transform against rustfft on `sample * window + 0i`.
+    #[cfg(feature = "classical-watermark")]
+    #[test]
+    fn unpacked_power_matches_the_full_complex_fft_bit_for_bit() {
+        for n_fft in [128, 256, 1024, 2048] {
+            let window: Vec<f32> = (0..n_fft).map(|i| 0.5 + (i % 7) as f32 / 9.0).collect();
+            let mut lanes = LaneFft::new_unpacked(&window);
+            let fft = FftPlannerScalar::new().plan_fft_forward(n_fft);
+            let bins = [3, 0, n_fft / 2, 17, n_fft / 2 - 1, 40];
+            for count in [LANES, 1, 5] {
+                let frames: Vec<Vec<f32>> = (0..count as u32)
+                    .map(|s| signal(0xACE + s, n_fft))
+                    .collect();
+                let refs: Vec<&[f32]> = frames.iter().map(Vec::as_slice).collect();
+                let mut got = vec![0.0; count * bins.len()];
+                lanes.power_at(&refs, &bins, &mut got);
+                for (frame, row) in frames.iter().zip(got.chunks_exact(bins.len())) {
+                    let mut buffer: Vec<Complex<f32>> = frame
+                        .iter()
+                        .zip(&window)
+                        .map(|(s, w)| Complex::new(s * w, 0.0))
+                        .collect();
+                    fft.process(&mut buffer);
+                    let want: Vec<f32> = bins
+                        .iter()
+                        .map(|&bin| {
+                            buffer[bin].re * buffer[bin].re + buffer[bin].im * buffer[bin].im
+                        })
+                        .collect();
+                    assert_eq!(bits(row), bits(&want), "n_fft {n_fft}, {count} frames");
+                }
+            }
+        }
+    }
+
+    /// Band sums must equal summing the same bins of each frame's own power
+    /// row, wherever the bands lie: at either end of the spectrum, around
+    /// its centre, and with gaps.
+    #[test]
+    fn band_sums_match_summing_the_rows_bit_for_bit() {
+        for n_fft in [256, 512, 2048] {
+            let half = n_fft / 2;
+            let window: Vec<f32> = (0..n_fft).map(|i| 0.5 + (i % 7) as f32 / 9.0).collect();
+            let mut lanes = LaneFft::new(&RealFft::new(n_fft), &window);
+            let n_bins = half + 1;
+            let layouts: [&[(usize, usize)]; 8] = [
+                &[(0, n_bins)],
+                &[(0, 1), (half, n_bins)],
+                &[(1, 2), (2, 5)],
+                &[(half - 2, half)],
+                &[(half / 2, half / 2 + 1)],
+                &[
+                    (half / 8, half / 4),
+                    (half / 4, half / 2),
+                    (half / 2, half - half / 5),
+                ],
+                &[(half / 2 + 3, half - 9), (half - 9, half - 8)],
+                &[(half / 3, half / 3 + 2), (half / 2 + 1, half / 2 + 2)],
+            ];
+            for (seed, bands) in layouts.into_iter().enumerate() {
+                for count in [1, 3, LANES] {
+                    let frames: Vec<Vec<f32>> = (0..count as u32)
+                        .map(|s| signal(0x51 + 16 * seed as u32 + s, n_fft))
+                        .collect();
+                    let refs: Vec<&[f32]> = frames.iter().map(Vec::as_slice).collect();
+                    let mut rows = vec![0.0; count * n_bins];
+                    lanes.power_rows(&refs, &mut rows);
+                    let mut sums = vec![f32x8::splat(f32::NAN); bands.len()];
+                    lanes.band_sums(&refs, bands, &mut sums);
+                    for (sum, &(from, to)) in sums.iter().zip(bands) {
+                        let mut want = [0.0_f32; LANES];
+                        for (want, row) in want.iter_mut().zip(rows.chunks_exact(n_bins)) {
+                            *want = row[from..to].iter().sum();
+                        }
+                        assert_eq!(
+                            bits(&sum.to_array()),
+                            bits(&want),
+                            "n_fft {n_fft}, bins {from}..{to}, {count} frames"
+                        );
+                    }
                 }
             }
         }

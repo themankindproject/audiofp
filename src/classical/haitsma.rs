@@ -53,6 +53,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use libm::powf;
+use wide::f32x8;
 
 use crate::dsp::lane_fft::LANES;
 use crate::dsp::stft::{ShortTimeFFT, StftConfig};
@@ -160,9 +161,6 @@ pub struct Haitsma {
     /// (start_bin, end_bin)` (exclusive end). Eliminates per-bin branching
     /// in the energy accumulation loop and enables SIMD auto-vectorization.
     band_ranges: Vec<(usize, usize)>,
-    /// Reused power spectra of up to eight frames (`LANES · n_bins`
-    /// elements) across `extract` calls, one row per frame.
-    power_buf: Vec<f32>,
 }
 
 impl core::fmt::Debug for Haitsma {
@@ -208,7 +206,6 @@ impl Haitsma {
             cfg,
             stft,
             band_ranges,
-            power_buf: Vec::new(),
         })
     }
 }
@@ -302,11 +299,6 @@ impl Haitsma {
             });
         }
 
-        let n_bins = self.stft.n_bins();
-        if self.power_buf.len() != LANES * n_bins {
-            self.power_buf.resize(LANES * n_bins, 0.0);
-        }
-
         let total_frames = n_frames;
         let interval = HAITSMA_PROGRESS_INTERVAL;
 
@@ -317,8 +309,9 @@ impl Haitsma {
         let hop = HAITSMA_HOP;
         let n_fft = HAITSMA_N_FFT;
         let mut prev_energy: Option<[f32; HAITSMA_N_BANDS]> = None;
-        // Up to eight frames share one eight-lane transform; each row is
-        // bit-identical to one frame at a time and is consumed in order.
+        // Up to eight frames share one eight-lane transform; each one's band
+        // energies are bit-identical to one frame at a time and are consumed
+        // in order.
         let mut first = 0;
         while first < n_frames {
             let batch = (n_frames - first).min(LANES);
@@ -326,12 +319,8 @@ impl Haitsma {
                 let start = (first + j.min(batch - 1)) * hop;
                 &samples[start..start + n_fft]
             });
-            let rows = &mut self.power_buf[..batch * n_bins];
-            self.stft
-                .process_frames_power(&windows[..batch], rows)
-                .expect("power_buf holds batch * n_bins values and frames are exactly n_fft");
-            for (f, row) in (first..).zip(rows.chunks_exact(n_bins)) {
-                let e = band_energies(row, &self.band_ranges);
+            let energies = band_energies(&mut self.stft, &windows[..batch], &self.band_ranges);
+            for (f, e) in (first..).zip(energies).take(batch) {
                 if let Some(prev) = prev_energy {
                     frames.push(pack_frame_bits(&e, &prev));
                 }
@@ -378,18 +367,23 @@ impl Fingerprinter for Haitsma {
     }
 }
 
-/// Sum one power-spectrum row into the 33 Haitsma band energies.
-/// Shared by the offline extractor and the streaming push path (whose
-/// loops were identical). Kept scalar: the ranges are short and
-/// non-contiguous, so this stays a plain sum — the SIMD site remains
-/// `pack_frame_bits`.
-#[inline]
-fn band_energies(power_row: &[f32], band_ranges: &[(usize, usize)]) -> [f32; HAITSMA_N_BANDS] {
-    let mut e = [0.0_f32; HAITSMA_N_BANDS];
-    for (b, &(start, end)) in band_ranges.iter().enumerate() {
-        e[b] = power_row[start..end].iter().sum();
+/// The 33 band energies of up to eight frames, frame `j` in row `j`; rows
+/// past the last frame are zero. Shared by the offline extractor and the
+/// streaming push path.
+fn band_energies(
+    stft: &mut ShortTimeFFT,
+    frames: &[&[f32]],
+    band_ranges: &[(usize, usize)],
+) -> [[f32; HAITSMA_N_BANDS]; LANES] {
+    let mut sums = [f32x8::ZERO; HAITSMA_N_BANDS];
+    stft.frames_band_power(frames, band_ranges, &mut sums);
+    let mut energies = [[0.0_f32; HAITSMA_N_BANDS]; LANES];
+    for (b, sum) in sums.iter().enumerate() {
+        for (row, energy) in energies.iter_mut().zip(sum.to_array()) {
+            row[b] = energy;
+        }
     }
-    e
+    energies
 }
 
 /// Pack 32 sign bits comparing band-difference deltas between frame `n`
@@ -411,7 +405,6 @@ fn pack_frame_bits(curr: &[f32; HAITSMA_N_BANDS], prev: &[f32; HAITSMA_N_BANDS])
     // Each iteration reads curr[off..off+8] and curr[off+1..off+9] to
     // compute 8 adjacent-band differences from the 33-band array.
     use crate::dsp::simd::load8;
-    use wide::f32x8;
 
     let zero = f32x8::ZERO;
     for chunk in 0..4 {
@@ -545,9 +538,6 @@ pub struct StreamingHaitsma {
     /// Precomputed contiguous bin ranges for each band.
     band_ranges: Vec<(usize, usize)>,
 
-    /// Power spectra of up to eight frames, one `n_bins` row each.
-    frame_power: Vec<f32>,
-
     /// Whether we've seen any frame at all (frame 0 has no hash but we
     /// still need its band energies as the "prev" for frame 1).
     has_prev: bool,
@@ -602,13 +592,11 @@ impl StreamingHaitsma {
     /// or the band layout leaves an FFT bin range empty.
     pub fn try_new(cfg: HaitsmaConfig) -> crate::Result<Self> {
         let (cfg, stft, band_ranges) = front_end(cfg)?;
-        let n_bins = stft.n_bins();
         Ok(Self {
             cfg,
             stft,
             sample_carry: Vec::with_capacity(HAITSMA_N_FFT + crate::pcm::PUSH_BLOCK),
             band_ranges,
-            frame_power: alloc::vec![0.0_f32; LANES * n_bins],
             has_prev: false,
             prev_energy: [0.0_f32; HAITSMA_N_BANDS],
             next_frame_idx: 1,
@@ -641,7 +629,6 @@ impl StreamingHaitsma {
         for block in samples.chunks(crate::pcm::PUSH_BLOCK) {
             crate::pcm::extend_sanitized(&mut self.sample_carry, block);
 
-            let n_bins = self.stft.n_bins();
             let mut off = 0usize;
             while self.sample_carry.len() - off >= HAITSMA_N_FFT {
                 // Every complete frame in the carry, up to eight at a time.
@@ -652,12 +639,8 @@ impl StreamingHaitsma {
                     let start = off + j.min(batch - 1) * HAITSMA_HOP;
                     &carry[start..start + HAITSMA_N_FFT]
                 });
-                let rows = &mut self.frame_power[..batch * n_bins];
-                self.stft
-                    .process_frames_power(&windows[..batch], rows)
-                    .expect("frame_power holds batch * n_bins values and frames are exactly n_fft");
-                for row in rows.chunks_exact(n_bins) {
-                    let e = band_energies(row, &self.band_ranges);
+                let energies = band_energies(&mut self.stft, &windows[..batch], &self.band_ranges);
+                for e in energies.into_iter().take(batch) {
                     if self.has_prev {
                         let hash = pack_frame_bits(&e, &self.prev_energy);
                         let abs_frame = self.next_frame_idx;

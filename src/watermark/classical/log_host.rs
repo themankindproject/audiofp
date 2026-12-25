@@ -15,6 +15,7 @@ use num_complex::Complex;
 
 use super::stft::{ComplexStft, modulus};
 use super::{Detection, HOP, N_FFT};
+use crate::dsp::lane_fft::LANES;
 
 /// Linear gain for a +3 dB chip: `10^(3/20)`.
 const GAIN_UP: f32 = 1.412_537_6;
@@ -101,10 +102,37 @@ pub(crate) fn detect(samples: &[f32], payload_len: usize, n_bits: usize, key: &[
     // 1025-bin complex spectrum), and a frame is analysed when the host
     // estimate first needs it and forgotten once its window has passed, so
     // what the detector holds does not grow with the clip.
+    let level_of = |magnitude: f32| 20.0 * libm::log10f(magnitude.max(1e-7));
+    // Powers of the frames `ahead` covers, transformed eight at a time.
+    let mut powers = vec![0.0f32; LANES * order.len()];
+    let mut ahead = 0..0;
     let levels = |f: usize, row: &mut [f32]| {
+        if stft.frame_is_silent(samples, f) {
+            // Every bin is zero: the transform would only reproduce the floor.
+            row.fill(level_of(0.0));
+            return;
+        }
+        if !ahead.contains(&f) {
+            let count = stft.whole_frames(samples.len(), f);
+            ahead = f..f + count;
+            if count > 0 {
+                let rows = &mut powers[..count * order.len()];
+                stft.power_at(samples, f, count, &order, rows);
+            }
+        }
+        if ahead.contains(&f) {
+            let powers = &powers[(f - ahead.start) * order.len()..][..order.len()];
+            // A power past `f32::MAX` needs the wider arithmetic of `modulus`.
+            if powers.iter().all(|p| p.is_finite()) {
+                for (level, &power) in row.iter_mut().zip(powers) {
+                    *level = level_of(libm::sqrtf(power));
+                }
+                return;
+            }
+        }
         let bins = stft.analyze_frame(samples, f);
         for (level, &bin) in row.iter_mut().zip(&order) {
-            *level = 20.0 * libm::log10f(modulus(bins[bin]).max(1e-7));
+            *level = level_of(modulus(bins[bin]));
         }
     };
     pick_phase(levels, n_frames, n_bits, &chips, payload_len)
@@ -117,8 +145,9 @@ pub(crate) fn detect(samples: &[f32], payload_len: usize, n_bits: usize, key: &[
 /// allocated one `derive_key` buffer per (phase, frame) pair.
 fn chips(key: &[u8], n_bits: usize, n_ord: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(n_bits * n_ord);
+    let spread_key = derive_key(key, b"log-host-spread");
     for b in 0..n_bits {
-        let mut rng = ChaCha::new(&derive_key(key, b"log-host-spread"), b as u64);
+        let mut rng = ChaCha::new(&spread_key, b as u64);
         for _ in 0..n_ord {
             out.push(hard_chip(&mut rng));
         }

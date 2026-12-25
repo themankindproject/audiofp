@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use num_complex::Complex;
 use rustfft::{Fft, FftPlannerScalar};
 
+use crate::dsp::lane_fft::{LANES, LaneFft};
 use crate::dsp::windows::{WindowKind, make_window};
 
 /// Modulus of a complex bin. `libm` so the value does not depend on the host libm.
@@ -39,6 +40,9 @@ pub(crate) struct ComplexStft {
     win: Vec<f32>,
     buf: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
+    /// Eight-frame transform for [`power_at`](Self::power_at), built on its
+    /// first use.
+    lanes: Option<LaneFft>,
 }
 
 impl ComplexStft {
@@ -57,6 +61,7 @@ impl ComplexStft {
             win: make_window(WindowKind::Hann, n_fft),
             buf: vec![Complex::new(0.0, 0.0); n_fft],
             scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+            lanes: None,
         }
     }
 
@@ -79,14 +84,7 @@ impl ComplexStft {
     /// Frames are produced one at a time so neither embed nor detect holds
     /// the whole complex spectrogram (16 bytes per input sample).
     pub(crate) fn analyze_frame(&mut self, samples: &[f32], f: usize) -> &[Complex<f32>] {
-        // The frame is centred on sample `f * hop`, so it starts half a
-        // frame earlier. `before` of its slots lie ahead of the clip's first
-        // sample, and it reads the clip from `from` on, as far as the clip
-        // goes. Every slot outside the clip is zero.
-        let center = self.n_fft / 2;
-        let before = center.saturating_sub(f * self.hop);
-        let from = (f * self.hop).saturating_sub(center).min(samples.len());
-        let inside = &samples[from..samples.len().min(from + self.n_fft - before)];
+        let (before, inside) = self.frame_span(samples, f);
         let after = before + inside.len();
         let zero = Complex::new(0.0, 0.0);
         self.buf[..before].fill(zero);
@@ -101,6 +99,59 @@ impl ComplexStft {
         self.fwd
             .process_with_scratch(&mut self.buf, &mut self.scratch);
         &self.buf[..self.n_bins()]
+    }
+
+    /// The part of the clip frame `f` reads, and how many of its slots come
+    /// before it.
+    ///
+    /// The frame is centred on sample `f * hop`, so it starts half a frame
+    /// earlier. `before` of its slots lie ahead of the clip's first sample,
+    /// and it reads the clip from there on, as far as the clip goes. Every
+    /// slot outside the clip is zero.
+    fn frame_span<'s>(&self, samples: &'s [f32], f: usize) -> (usize, &'s [f32]) {
+        let center = self.n_fft / 2;
+        let before = center.saturating_sub(f * self.hop);
+        let from = (f * self.hop).saturating_sub(center).min(samples.len());
+        let to = samples.len().min(from + self.n_fft - before);
+        (before, &samples[from..to])
+    }
+
+    /// `true` when every slot of frame `f` is zero, so every bin of its
+    /// spectrum is too.
+    pub(crate) fn frame_is_silent(&self, samples: &[f32], f: usize) -> bool {
+        self.frame_span(samples, f).1.iter().all(|&s| s == 0.0)
+    }
+
+    /// How many frames from `f` on, up to eight, read no sample outside a clip
+    /// of `n_samples`.
+    pub(crate) fn whole_frames(&self, n_samples: usize, f: usize) -> usize {
+        let Some(start) = (f * self.hop).checked_sub(self.n_fft / 2) else {
+            return 0;
+        };
+        n_samples
+            .checked_sub(start + self.n_fft)
+            .map_or(0, |room| (room / self.hop + 1).min(LANES))
+    }
+
+    /// `re² + im²` of [`analyze_frame`](Self::analyze_frame)'s `bins`, to the
+    /// bit, for `count` frames from `f` on at once, one row of `out` each.
+    /// They must be [`whole_frames`](Self::whole_frames).
+    pub(crate) fn power_at(
+        &mut self,
+        samples: &[f32],
+        f: usize,
+        count: usize,
+        bins: &[usize],
+        out: &mut [f32],
+    ) {
+        let first = f * self.hop - self.n_fft / 2;
+        let frames: [&[f32]; LANES] = core::array::from_fn(|j| {
+            let start = first + j.min(count - 1) * self.hop;
+            &samples[start..start + self.n_fft]
+        });
+        self.lanes
+            .get_or_insert_with(|| LaneFft::new_unpacked(&self.win))
+            .power_at(&frames[..count], bins, out);
     }
 
     /// Start weighted overlap-add synthesis of `n_samples` output samples.
@@ -288,6 +339,57 @@ mod tests {
                         "n_fft {n_fft}, {len} samples, frame {f}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_power_matches_the_analysed_bins_bit_for_bit() {
+        let (n_fft, hop) = (2048, 512);
+        let mut stft = ComplexStft::new(n_fft, hop);
+        let bins = [20, 7, 512, 300, 1024];
+        for len in [100, n_fft - 1, n_fft, 3 * n_fft, 9 * n_fft + 77] {
+            let clip = samples(len);
+            for f in 0..stft.n_frames(len) {
+                let count = stft.whole_frames(len, f);
+                for j in 0..count {
+                    let (before, inside) = stft.frame_span(&clip, f + j);
+                    assert_eq!((before, inside.len()), (0, n_fft));
+                }
+                if count < LANES {
+                    assert!(stft.frame_span(&clip, f + count).1.len() < n_fft);
+                }
+                if count == 0 {
+                    continue;
+                }
+                let mut rows = vec![0.0; count * bins.len()];
+                stft.power_at(&clip, f, count, &bins, &mut rows);
+                for (j, row) in rows.chunks_exact(bins.len()).enumerate() {
+                    let spectrum = stft.analyze_frame(&clip, f + j);
+                    for (&bin, power) in bins.iter().zip(row) {
+                        let want = spectrum[bin].re * spectrum[bin].re
+                            + spectrum[bin].im * spectrum[bin].im;
+                        assert_eq!(power.to_bits(), want.to_bits(), "frame {}", f + j);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_frame_of_zeros_is_silent() {
+        let (n_fft, hop) = (32, 8);
+        let mut stft = ComplexStft::new(n_fft, hop);
+        let mut clip = vec![0.0f32; 10 * n_fft];
+        clip[100] = 1e-30;
+        clip[7] = -0.0;
+        for f in 0..stft.n_frames(clip.len()) {
+            // Frame `f` covers `n_fft` samples centred on `f * hop`.
+            let reaches = (f * hop) as isize - 16 <= 100 && 100 < (f * hop) as isize + 16;
+            assert_eq!(stft.frame_is_silent(&clip, f), !reaches, "frame {f}");
+            if !reaches {
+                let bins = stft.analyze_frame(&clip, f);
+                assert!(bins.iter().all(|&bin| modulus(bin) == 0.0), "frame {f}");
             }
         }
     }

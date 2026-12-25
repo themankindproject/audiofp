@@ -416,6 +416,18 @@ pub(crate) fn complex_magnitude_into(complex: &[Complex<f32>], dst: &mut [f32]) 
     complex_power_impl::<true>(complex, dst);
 }
 
+/// `v[i] = sqrt(v[i])`. IEEE 754 fixes the result of a square root to the bit,
+/// so this turns powers into what [`complex_magnitude_into`] gives.
+pub(crate) fn sqrt_in_place(v: &mut [f32]) {
+    let (wide, tail) = v.as_chunks_mut::<8>();
+    for chunk in wide {
+        *chunk = f32x8::from(*chunk).sqrt().to_array();
+    }
+    for value in tail {
+        *value = libm::sqrtf(*value);
+    }
+}
+
 /// Shared implementation, specialized at compile time on `SQRT` so the
 /// hot loop contains no branch (the pre-split code passed a runtime
 /// `sqrt: bool`, which relies on the predictor / loop versioning).

@@ -33,6 +33,7 @@ use alloc::vec::Vec;
 use num_complex::Complex;
 use rustfft::FftPlannerScalar;
 
+use crate::dsp::lane_fft::{LANES, LaneFft};
 use crate::dsp::stft::RealFft;
 
 use super::coding::{hard_bits, unframe_either_polarity};
@@ -62,6 +63,9 @@ const MEDIUM_STEP: usize = 8;
 /// CRC trials (the two polarities), so a detection on unmarked audio is a
 /// false accept with probability about `2 * CANDIDATES * 2^-32`.
 const CANDIDATES: usize = 3;
+/// Statistic from which an alignment may be decoded before the search is
+/// complete, if [`Search::is_clear`] finds no trace of a second one.
+const CLEAR_MARK: f64 = 0.6;
 /// Blocks an alignment hypothesis is ranked on. The final decode uses all.
 const SCORE_BLOCKS: usize = 24;
 /// Blocks on each side averaged into one block's level estimate.
@@ -200,6 +204,15 @@ pub(crate) fn detect(samples: &[f32], payload_len: usize, n_bits: usize, key: &[
         return Detection::none();
     }
 
+    // A marked file that was never trimmed starts on the block grid. Offset
+    // 0 is then the best alignment by far, so it is worth one decode before
+    // the search, which costs the same however long the clip is.
+    if search.is_clear(0)
+        && let Some(found) = search.payload_at(0, payload_len, n_bits)
+    {
+        return found;
+    }
+
     let mut ranked: Vec<(f64, usize)> = Vec::new();
     for offset in (0..N_FFT).step_by(COARSE_STEP) {
         let score = search.score(offset);
@@ -217,6 +230,11 @@ pub(crate) fn detect(samples: &[f32], payload_len: usize, n_bits: usize, key: &[
     let mut candidates: Vec<(f64, usize)> = Vec::with_capacity(ranked.len());
     for &(_, coarse) in &ranked {
         let (score, offset) = search.refine(coarse);
+        if search.is_clear(offset)
+            && let Some(found) = search.payload_at(offset, payload_len, n_bits)
+        {
+            return found;
+        }
         if candidates.iter().all(|&(_, seen)| seen != offset) {
             candidates.push((score, offset));
         }
@@ -254,13 +272,20 @@ struct Carriers<'a> {
     fft: RealFft,
     time: Vec<f32>,
     spec: Vec<Complex<f32>>,
+    /// The same transform on eight blocks at once, and the powers it gives.
+    lanes: LaneFft,
+    powers: Vec<f32>,
 }
 
 impl<'a> Carriers<'a> {
     fn new(order: &'a [usize]) -> Self {
+        let fft = RealFft::new(N_FFT);
         Self {
             order,
-            fft: RealFft::new(N_FFT),
+            // Blocks are not windowed; a window of ones multiplies exactly.
+            lanes: LaneFft::new(&fft, &[1.0; N_FFT]),
+            powers: vec![0.0; LANES * order.len()],
+            fft,
             time: vec![0.0; N_FFT],
             spec: vec![Complex::new(0.0, 0.0); N_FFT / 2 + 1],
         }
@@ -272,13 +297,46 @@ impl<'a> Carriers<'a> {
         self.time.copy_from_slice(&samples[pos..pos + N_FFT]);
         self.fft.process(&mut self.time, &mut self.spec);
         for (slot, &bin) in out.iter_mut().zip(self.order) {
-            let mag = modulus(self.spec[bin]);
-            *slot = if mag < SKIP_MAG {
-                SKIPPED
-            } else {
-                20.0 * libm::log10f(mag)
-            };
+            *slot = carrier_db(modulus(self.spec[bin]));
         }
+    }
+
+    /// [`block_db`](Self::block_db) for up to eight blocks, the one starting
+    /// at `starts[j]` into row `j` of `out`: the same values to the bit.
+    fn blocks_db(&mut self, samples: &[f32], starts: &[usize], out: &mut [f32]) {
+        let width = self.order.len();
+        if let [pos] = *starts {
+            self.block_db(samples, pos, out);
+            return;
+        }
+        let blocks: [&[f32]; LANES] = core::array::from_fn(|j| {
+            let pos = starts[j.min(starts.len() - 1)];
+            &samples[pos..pos + N_FFT]
+        });
+        let n = starts.len() * width;
+        self.lanes
+            .power_at(&blocks[..starts.len()], self.order, &mut self.powers[..n]);
+        for (j, &pos) in starts.iter().enumerate() {
+            let row = j * width..(j + 1) * width;
+            // A power past `f32::MAX` needs the wider arithmetic of `modulus`.
+            if self.powers[row.clone()].iter().any(|p| !p.is_finite()) {
+                self.block_db(samples, pos, &mut out[row]);
+                continue;
+            }
+            for (slot, &power) in out[row.clone()].iter_mut().zip(&self.powers[row]) {
+                *slot = carrier_db(libm::sqrtf(power));
+            }
+        }
+    }
+}
+
+/// A carrier's level in dB, [`SKIPPED`] when the embedder left it alone.
+#[inline]
+fn carrier_db(magnitude: f32) -> f32 {
+    if magnitude < SKIP_MAG {
+        SKIPPED
+    } else {
+        20.0 * libm::log10f(magnitude)
     }
 }
 
@@ -323,8 +381,8 @@ struct Search<'a> {
     /// big enough for any carrier to reach [`SKIP_MAG`]?
     live: Vec<bool>,
     carriers: Carriers<'a>,
-    /// Scratch: one block's carrier dB.
-    row: Vec<f32>,
+    /// Scratch: carrier dB of up to eight blocks, one row each.
+    rows: Vec<f32>,
     /// Scratch: the blocks an alignment is ranked on.
     picked: Vec<usize>,
     /// Alignment score by offset; NaN until evaluated.
@@ -340,10 +398,76 @@ impl<'a> Search<'a> {
                 .map(|segment| segment.iter().any(|s| s.abs() >= LIVE_PEAK))
                 .collect(),
             carriers: Carriers::new(order),
-            row: vec![0.0; order.len()],
+            rows: vec![0.0; LANES * order.len()],
             picked: Vec::new(),
             memo: vec![f64::NAN; N_FFT],
         }
+    }
+
+    /// The detection at `offset`, if a payload decodes there.
+    fn payload_at(
+        &mut self,
+        offset: usize,
+        payload_len: usize,
+        n_bits: usize,
+    ) -> Option<Detection> {
+        let decoded = self.decode(offset, payload_len, n_bits);
+        decoded.payload.is_some().then_some(Detection {
+            payload: decoded.payload,
+            score: decoded.mean_vote,
+            sync_offset: offset,
+        })
+    }
+
+    /// Whether the whole clip lies on the grid at `offset`: the alignment
+    /// scores high, and every block it was ranked on lines up better there
+    /// than one sample to either side.
+    ///
+    /// The second condition is what makes stopping here safe. A clip cut
+    /// together from two marked ones can score high at both alignments, and
+    /// then the complete search has to say which is better; but the blocks of
+    /// the other mark do not peak at this one.
+    fn is_clear(&mut self, offset: usize) -> bool {
+        if self.score(offset) < CLEAR_MARK {
+            return false;
+        }
+        self.pick_blocks(offset);
+        let picked = core::mem::take(&mut self.picked);
+        let clear = picked.chunks(LANES).all(|picked| {
+            let mut starts = [0; LANES];
+            for (start, &j) in starts.iter_mut().zip(picked) {
+                *start = offset + j * N_FFT;
+            }
+            let starts = &starts[..picked.len()];
+            let last = self.samples.len() - N_FFT;
+            let here = self.lengths(starts);
+            // At an end of the clip a block has a neighbour on one side only.
+            let before = self.lengths(
+                &starts
+                    .iter()
+                    .map(|s| s.saturating_sub(1))
+                    .collect::<Vec<_>>(),
+            );
+            let after = self.lengths(&starts.iter().map(|s| (s + 1).min(last)).collect::<Vec<_>>());
+            (0..starts.len()).all(|i| {
+                (starts[i] == 0 || here[i] > before[i]) && (starts[i] == last || here[i] > after[i])
+            })
+        });
+        self.picked = picked;
+        clear
+    }
+
+    /// Mean phasor length per carrier of up to eight blocks.
+    fn lengths(&mut self, starts: &[usize]) -> [f64; LANES] {
+        let width = self.carriers.order.len();
+        self.carriers
+            .blocks_db(self.samples, starts, &mut self.rows[..starts.len() * width]);
+        let mut lengths = [0.0; LANES];
+        for (length, row) in lengths.iter_mut().zip(self.rows.chunks_exact(width)) {
+            let phasor = Phasor::of(row);
+            *length = phasor.length() / phasor.count.max(1) as f64;
+        }
+        lengths
     }
 
     /// Blocks that start at `offset` and fit in the clip.
@@ -357,19 +481,10 @@ impl<'a> Search<'a> {
         self.live[j] || (offset > 0 && self.live[j + 1])
     }
 
-    /// Alignment statistic: the mean length of the per-block phasors. On
-    /// real audio it is 0.6 to 1.0 where the blocks line up with a marked
-    /// clip and about 0.05 elsewhere, and it does not depend on the bits or
-    /// on the level. `-inf` for an offset with no whole block.
-    fn score(&mut self, offset: usize) -> f64 {
-        if offset + N_FFT > self.samples.len() {
-            return f64::NEG_INFINITY;
-        }
-        if !self.memo[offset].is_nan() {
-            return self.memo[offset];
-        }
-        // Rank on evenly spaced blocks that can carry evidence, so a clip
-        // that is mostly silence is not scored on its silence.
+    /// Pick the blocks `offset` is ranked on: evenly spaced ones that can
+    /// carry evidence, so a clip that is mostly silence is not scored on its
+    /// silence.
+    fn pick_blocks(&mut self, offset: usize) {
         self.picked.clear();
         for j in 0..self.blocks_at(offset) {
             if self.is_live(offset, j) {
@@ -383,13 +498,35 @@ impl<'a> Search<'a> {
             }
             self.picked.truncate(SCORE_BLOCKS);
         }
+    }
+
+    /// Alignment statistic: the mean length of the per-block phasors. On
+    /// real audio it is 0.6 to 1.0 where the blocks line up with a marked
+    /// clip and about 0.05 elsewhere, and it does not depend on the bits or
+    /// on the level. `-inf` for an offset with no whole block.
+    fn score(&mut self, offset: usize) -> f64 {
+        if offset + N_FFT > self.samples.len() {
+            return f64::NEG_INFINITY;
+        }
+        if !self.memo[offset].is_nan() {
+            return self.memo[offset];
+        }
+        self.pick_blocks(offset);
         let (mut length, mut count) = (0.0f64, 0usize);
-        for &j in &self.picked {
+        let width = self.carriers.order.len();
+        let mut starts = [0; LANES];
+        for picked in self.picked.chunks(LANES) {
+            for (start, &j) in starts.iter_mut().zip(picked) {
+                *start = offset + j * N_FFT;
+            }
+            let rows = &mut self.rows[..picked.len() * width];
             self.carriers
-                .block_db(self.samples, offset + j * N_FFT, &mut self.row);
-            let phasor = Phasor::of(&self.row);
-            length += phasor.length();
-            count += phasor.count;
+                .blocks_db(self.samples, &starts[..picked.len()], rows);
+            for row in rows.chunks_exact(width) {
+                let phasor = Phasor::of(row);
+                length += phasor.length();
+                count += phasor.count;
+            }
         }
         let score = if count == 0 {
             0.0
@@ -431,7 +568,7 @@ impl<'a> Search<'a> {
     /// been read, and only the carriers of those blocks are kept until
     /// then: [`DECODE_ROWS`] rows whatever the length of the clip.
     fn decode(&mut self, offset: usize, payload_len: usize, n_bits: usize) -> Decoded {
-        let width = self.row.len();
+        let width = self.carriers.order.len();
         let blocks = self.blocks_at(offset);
         let mut rows = vec![SKIPPED; DECODE_ROWS * width];
         let row_of = |j: usize| {
@@ -441,17 +578,29 @@ impl<'a> Search<'a> {
         let mut phasors = Vec::with_capacity(blocks);
         let mut level = LevelTracker::default();
         let mut votes = Votes::new(n_bits);
-        for j in 0..blocks {
-            let row = &mut rows[row_of(j)];
-            if self.is_live(offset, j) {
-                self.carriers
-                    .block_db(self.samples, offset + j * N_FFT, row);
-            } else {
-                row.fill(SKIPPED);
+        for first in (0..blocks).step_by(LANES) {
+            let group = first..(first + LANES).min(blocks);
+            let mut starts = [0; LANES];
+            let mut n_live = 0;
+            for j in group.clone().filter(|&j| self.is_live(offset, j)) {
+                starts[n_live] = offset + j * N_FFT;
+                n_live += 1;
             }
-            phasors.push(Phasor::of(row));
-            if let Some(ready) = j.checked_sub(GAIN_SMOOTH) {
-                votes.add(&rows[row_of(ready)], level.next(&phasors, ready));
+            if n_live > 0 {
+                self.carriers
+                    .blocks_db(self.samples, &starts[..n_live], &mut self.rows);
+            }
+            let mut live_rows = self.rows.chunks_exact(width);
+            for j in group {
+                let row = &mut rows[row_of(j)];
+                match self.is_live(offset, j).then(|| live_rows.next()).flatten() {
+                    Some(live) => row.copy_from_slice(live),
+                    None => row.fill(SKIPPED),
+                }
+                phasors.push(Phasor::of(row));
+                if let Some(ready) = j.checked_sub(GAIN_SMOOTH) {
+                    votes.add(&rows[row_of(ready)], level.next(&phasors, ready));
+                }
             }
         }
         // The clip ends before these blocks' windows do.
@@ -935,6 +1084,51 @@ mod tests {
             })
             .collect();
         assert_payload(&detected(&through_pcm16(&ramp)), "gain ramp");
+    }
+
+    #[test]
+    fn blocks_read_together_match_blocks_read_alone_bit_for_bit() {
+        let order = qim_bins(KEY, N_BITS);
+        let mut carriers = Carriers::new(&order);
+        let mut clip = marked(10);
+        // One block too loud for `f32` powers, one below the skip floor.
+        clip[3 * N_FFT..4 * N_FFT]
+            .iter_mut()
+            .for_each(|s| *s *= 1e20);
+        clip[5 * N_FFT..6 * N_FFT].fill(1e-12);
+        let bits = |row: &[f32]| row.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for count in 1..=LANES {
+            let starts: Vec<usize> = (0..count).map(|j| j * N_FFT + 13 * j).collect();
+            let mut together = vec![0.0; count * order.len()];
+            carriers.blocks_db(&clip, &starts, &mut together);
+            for (&pos, row) in starts.iter().zip(together.chunks_exact(order.len())) {
+                let mut alone = vec![0.0; order.len()];
+                carriers.block_db(&clip, pos, &mut alone);
+                assert_eq!(bits(row), bits(&alone), "{count} blocks, at {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_clip_on_the_block_grid_skips_the_search() {
+        let clip = marked(12);
+        let order = qim_bins(KEY, N_BITS);
+        assert!(Search::new(&clip, &order).is_clear(0));
+        for trim in [1usize, 17, 1024, 2047] {
+            assert!(
+                !Search::new(&clip[trim..], &order).is_clear(0),
+                "lead trim {trim}"
+            );
+        }
+        let unmarked = noise(12 * N_FFT);
+        assert!(!Search::new(&unmarked, &order).is_clear(0));
+        // The short cut gives what decoding the best alignment gives.
+        let found = detected(&clip);
+        let mut search = Search::new(&clip, &order);
+        assert_eq!(search.refine(0).1, 0);
+        let decoded = search.decode(0, PAYLOAD.len(), N_BITS);
+        assert_eq!(found.payload, decoded.payload);
+        assert_eq!(found.score.to_bits(), decoded.mean_vote.to_bits());
     }
 
     #[test]

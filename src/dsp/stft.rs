@@ -396,17 +396,20 @@ impl ShortTimeFFT {
             out.clear();
             return (0, 0);
         }
-        self.flat_frames(samples, out, crate::dsp::simd::complex_power_into)
+        self.flat_frames::<false>(samples, out)
     }
 
-    /// Shared frame loop for the flat spectrogram APIs: window each frame,
-    /// FFT it, and reduce each spectrum into its row of `out` with
-    /// `compute`. `samples` must be non-empty.
-    fn flat_frames(
+    /// Shared frame loop for the flat spectrogram APIs: the power of every
+    /// frame, or its magnitude with `SQRT`, into its row of `out`. `samples`
+    /// must be non-empty.
+    ///
+    /// Frames that lie inside `samples` go eight at a time where
+    /// [`process_frames_power`](Self::process_frames_power) can; the few that
+    /// reach past an end are padded one by one.
+    fn flat_frames<const SQRT: bool>(
         &mut self,
         samples: &[f32],
         out: &mut Vec<f32>,
-        compute: fn(&[Complex<f32>], &mut [f32]),
     ) -> (usize, usize) {
         let n_fft = self.cfg.n_fft;
         let hop = self.cfg.hop;
@@ -421,15 +424,43 @@ impl ShortTimeFFT {
 
         out.resize(n_frames * n_bins, 0.0);
 
-        for f in 0..n_frames {
+        let mut f = 0;
+        while f < n_frames {
             let start = (f * hop) as isize - center_off;
+            // The frames from `f` on that need no padding, up to eight.
+            let whole = match usize::try_from(start) {
+                Ok(start) if start + n_fft <= samples.len() => {
+                    let fitting = (samples.len() - start - n_fft) / hop + 1;
+                    fitting.min(n_frames - f).min(lane_fft::LANES)
+                }
+                _ => 0,
+            };
+            if whole >= 2 && lane_fft::supports(n_fft) {
+                let frames: [&[f32]; lane_fft::LANES] = core::array::from_fn(|j| {
+                    let start = start as usize + j.min(whole - 1) * hop;
+                    &samples[start..start + n_fft]
+                });
+                let rows = &mut out[f * n_bins..(f + whole) * n_bins];
+                let (fft, window) = (&self.fft, &self.window);
+                self.lanes
+                    .get_or_insert_with(|| LaneFft::new(fft, window))
+                    .power_rows(&frames[..whole], rows);
+                if SQRT {
+                    simd::sqrt_in_place(rows);
+                }
+                f += whole;
+                continue;
+            }
             self.fill_windowed(samples, start);
-
             self.fft
                 .process(&mut self.scratch_in, &mut self.scratch_out);
-
             let row = &mut out[f * n_bins..(f + 1) * n_bins];
-            compute(&self.scratch_out, row);
+            if SQRT {
+                simd::complex_magnitude_into(&self.scratch_out, row);
+            } else {
+                simd::complex_power_into(&self.scratch_out, row);
+            }
+            f += 1;
         }
 
         (n_frames, n_bins)
@@ -493,8 +524,7 @@ impl ShortTimeFFT {
             return (Vec::new(), 0, 0);
         }
         let mut out = Vec::new();
-        let (n_frames, n_bins) =
-            self.flat_frames(samples, &mut out, crate::dsp::simd::complex_magnitude_into);
+        let (n_frames, n_bins) = self.flat_frames::<true>(samples, &mut out);
         (out, n_frames, n_bins)
     }
 
@@ -586,6 +616,49 @@ impl ShortTimeFFT {
             self.process_frame_power(frame, row)?;
         }
         Ok(())
+    }
+
+    /// Band powers of up to eight frames at once: lane `j` of `sums[b]` is
+    /// the sum of frame `j`'s power over the bins of `bands[b]`
+    /// (`(first, one past the last)`), bit-identical to summing that range of
+    /// its [`process_frame_power`](Self::process_frame_power) row. Lanes past
+    /// `frames.len()` are zero.
+    ///
+    /// # Panics
+    ///
+    /// If `frames` is empty or holds more than eight frames, a frame is not
+    /// `n_fft` samples, a band reaches past `n_bins`, or `sums` is not as
+    /// long as `bands`.
+    pub(crate) fn frames_band_power(
+        &mut self,
+        frames: &[&[f32]],
+        bands: &[(usize, usize)],
+        sums: &mut [f32x8],
+    ) {
+        assert!((1..=lane_fft::LANES).contains(&frames.len()));
+        assert!(frames.iter().all(|f| f.len() == self.cfg.n_fft));
+        assert_eq!(bands.len(), sums.len());
+        if frames.len() >= 2 && lane_fft::supports(self.cfg.n_fft) {
+            let (fft, window) = (&self.fft, &self.window);
+            self.lanes
+                .get_or_insert_with(|| LaneFft::new(fft, window))
+                .band_sums(frames, bands, sums);
+            return;
+        }
+        sums.fill(f32x8::ZERO);
+        let sums: &mut [f32] = bytemuck::cast_slice_mut(sums);
+        for (j, frame) in frames.iter().enumerate() {
+            simd::mul_into(frame, &self.window, &mut self.scratch_in);
+            self.fft
+                .process(&mut self.scratch_in, &mut self.scratch_out);
+            let sums = sums.chunks_exact_mut(lane_fft::LANES);
+            for (sum, &(from, to)) in sums.zip(bands) {
+                sum[j] = self.scratch_out[from..to]
+                    .iter()
+                    .map(|c| c.re * c.re + c.im * c.im)
+                    .sum();
+            }
+        }
     }
 
     /// Shared single-frame pipeline: validate lengths, apply the window,
@@ -956,6 +1029,48 @@ mod tests {
     // identity `power = |magnitude|²` (modulo float-rounding), which
     // is the contract that lets the hash builders skip the redundant
     // `sqrt`.
+
+    /// The flat APIs must equal transforming the padded frames one by one,
+    /// whichever frames share an eight-lane transform.
+    #[test]
+    fn flat_spectrograms_match_one_frame_at_a_time_bit_for_bit() {
+        let audio: Vec<f32> = (0..9_000_u32)
+            .map(|i| ((i.wrapping_mul(2_654_435_761) >> 8) as f32 / 8_388_608.0) - 1.0)
+            .collect();
+        for (n_fft, hop) in [(64, 16), (256, 64), (1024, 256), (2048, 2048)] {
+            for center in [true, false] {
+                let mut stft = ShortTimeFFT::new(StftConfig {
+                    n_fft,
+                    hop,
+                    window: WindowKind::Hann,
+                    center,
+                });
+                for len in [1, n_fft / 2 + 1, n_fft, 2 * n_fft + hop, audio.len()] {
+                    let audio = &audio[..len];
+                    let (power, n_frames, n_bins) = stft.power_flat(audio);
+                    let (magnitude, ..) = stft.magnitude_flat(audio);
+                    assert_eq!(n_frames, stft.n_frames(len));
+                    let pad = if center { n_fft as isize / 2 } else { 0 };
+                    for f in 0..n_frames {
+                        let start = (f * hop) as isize - pad;
+                        let frame: Vec<f32> = (start..start + n_fft as isize)
+                            .map(|i| audio[reflect(i, len)])
+                            .collect();
+                        let row = f * n_bins..(f + 1) * n_bins;
+                        let mut want = vec![0.0; n_bins];
+                        let same = |a: &[f32], b: &[f32]| {
+                            a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+                        };
+                        let at = (n_fft, center, len, f);
+                        stft.process_frame_power(&frame, &mut want).unwrap();
+                        assert!(same(&power[row.clone()], &want), "power {at:?}");
+                        stft.process_frame(&frame, &mut want).unwrap();
+                        assert!(same(&magnitude[row], &want), "magnitude {at:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn power_flat_matches_magnitude_squared() {
