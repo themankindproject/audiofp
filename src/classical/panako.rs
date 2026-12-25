@@ -3,7 +3,11 @@
 //! Same front-end as [`super::Wang`] (8 kHz, STFT `n_fft=1024 hop=128`
 //! Hann, dB log-magnitude peak picking) but each anchor produces hashes
 //! over *triplets* `(a, b, c)` rather than pairs. The third peak gives a
-//! tempo-invariant ratio `β` that is robust to ±5 % time stretch.
+//! ratio of times `β` that does not depend on tempo.
+//!
+//! The frequency differences in the hash do depend on pitch, and are hashed
+//! exactly: real tracks played 2 % faster, pitch included, do not match
+//! today (pinned by `tests/degradation.rs`).
 //!
 //! Hash layout (this crate's `panako-v2`), high to low bit:
 //! ```text
@@ -67,7 +71,7 @@ use alloc::vec::Vec;
 
 use crate::classical::landmark_common::{
     FRAMES_PER_SEC, FrontEnd, HOP, LOG_FLOOR_POWER, MIN_SAMPLES, N_FFT, PEAK_NEIGHBOURHOOD, SR,
-    lookahead_frames, peak_cfg,
+    check_peaks, lookahead_frames, peak_cfg,
 };
 use crate::classical::stream;
 use crate::dsp::peaks::Peak;
@@ -85,8 +89,8 @@ use crate::{AfpError, Fingerprinter, Result, SampleRate, StreamingFingerprinter,
 /// `t_anchor < t_b <= t_c` — the anchor is always the earliest peak,
 /// `t_b` is the nearer target, and `t_c` is the farther one (two targets
 /// can share a frame, so `t_b == t_c` occurs). The hash
-/// field encodes a tempo-invariant ratio `β = (t_c − t_b) / (t_c − t_a)`
-/// so matching survives ±5 % speed changes.
+/// field encodes a ratio `β = (t_c − t_b) / (t_c − t_a)` that does not
+/// depend on tempo.
 ///
 /// See the module-level doc for the full 32-bit hash layout.
 #[repr(C)]
@@ -269,10 +273,45 @@ impl Panako {
             cfg.max_input_samples,
             progress,
             |peaks| build_triplet_hashes(peaks, cfg),
-            |h| (h.t_anchor, h.t_b, h.t_c, h.hash),
         )?;
         Ok(PanakoFingerprint {
             hashes,
+            frames_per_sec: FRAMES_PER_SEC,
+        })
+    }
+
+    /// The spectral peaks [`extract`](Fingerprinter::extract) builds its
+    /// hashes from, in `(t_frame, f_bin)` order with magnitudes in dB.
+    ///
+    /// [`fingerprint_peaks`](Self::fingerprint_peaks) turns them into the
+    /// fingerprint `extract` returns, bit for bit. Peaks are worth keeping
+    /// on their own: at most `peaks_per_sec` of them per second stand for
+    /// every fingerprint any `fan_out` or target zone can give, and
+    /// [`Wang`](crate::classical::Wang) picks the same ones when its
+    /// `peaks_per_sec` and `min_anchor_mag_db` are the same (the defaults
+    /// are), so a caller who wants both kinds analyses the audio once.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Fingerprinter::extract`], except that `max_hashes` is not
+    /// checked here.
+    pub fn extract_peaks(&mut self, samples: &[f32], rate: SampleRate) -> Result<Vec<Peak>> {
+        self.frontend
+            .extract_peaks(samples, rate, self.cfg.max_input_samples)
+    }
+
+    /// Build the fingerprint of the audio that `peaks` were picked from. See
+    /// [`extract_peaks`](Self::extract_peaks).
+    ///
+    /// # Errors
+    ///
+    /// - [`AfpError::Config`] when `peaks` are not in `(t_frame, f_bin)`
+    ///   order or a magnitude is not finite.
+    /// - [`AfpError::InputTooLarge`] past `max_hashes`.
+    pub fn fingerprint_peaks(&self, peaks: &[Peak]) -> Result<PanakoFingerprint> {
+        check_peaks(peaks)?;
+        Ok(PanakoFingerprint {
+            hashes: build_triplet_hashes(peaks, &self.cfg)?,
             frames_per_sec: FRAMES_PER_SEC,
         })
     }
@@ -402,8 +441,7 @@ fn build_triplet_hashes(peaks: &[Peak], cfg: &PanakoConfig) -> Result<Vec<Panako
         // Collect peaks in the cone (time + freq zone, strict inequalities).
         targets.clear();
         for target in &peaks[i + 1..i + 1 + zone_end] {
-            let dt = target.t_frame as i32 - anchor.t_frame as i32;
-            if dt < 1 {
+            if target.t_frame == anchor.t_frame {
                 continue;
             }
             let df = target.f_bin as i32 - anchor.f_bin as i32;
@@ -475,6 +513,8 @@ fn build_triplet_hashes(peaks: &[Peak], cfg: &PanakoConfig) -> Result<Vec<Panako
             provided: total_emits,
         });
     }
+    // Stable, deterministic ordering for round-trip and golden tests.
+    hashes.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
     Ok(hashes)
 }
 

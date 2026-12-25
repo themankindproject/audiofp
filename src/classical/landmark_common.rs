@@ -92,6 +92,20 @@ pub(crate) fn check_extract_preamble(
     Ok(())
 }
 
+/// Check that peaks from outside the crate are what the hash builders rely
+/// on: in `(t_frame, f_bin)` order, with finite magnitudes.
+pub(crate) fn check_peaks(peaks: &[Peak]) -> Result<()> {
+    if !peaks.is_sorted_by_key(|p| (p.t_frame, p.f_bin)) {
+        return Err(AfpError::Config(
+            "peaks must be sorted by (t_frame, f_bin)".into(),
+        ));
+    }
+    if peaks.iter().any(|p| !p.mag.is_finite()) {
+        return Err(AfpError::Config("peak magnitudes must be finite".into()));
+    }
+    Ok(())
+}
+
 /// Shared offline front-end for the landmark fingerprinters: Hann STFT,
 /// per-frame dB conversion, and a pooled row-streaming peak picker.
 ///
@@ -144,20 +158,18 @@ impl FrontEnd {
     /// input, pick peaks while reporting progress, then build and sort the
     /// hashes.
     ///
-    /// `build_hashes` turns the `(t, f)`-sorted peaks into hashes and
-    /// `sort_key` fixes their deterministic output order (round-trip and
-    /// golden tests). Progress is reported as `0.0`, the front-end's own
+    /// `build_hashes` turns the `(t, f)`-sorted peaks into hashes in their
+    /// deterministic output order (round-trip and golden tests). Progress is reported as `0.0`, the front-end's own
     /// frame-by-frame values scaled to `0.7`, `0.80`, `0.90`, then `1.0`; an
     /// input shorter than one frame reports `0.0` then `1.0` and yields no
     /// hashes.
-    pub(crate) fn extract_hashes<H, K: Ord>(
+    pub(crate) fn extract_hashes<H>(
         &mut self,
         samples: &[f32],
         rate: SampleRate,
         max_input: Option<usize>,
         mut progress: impl FnMut(f32),
         build_hashes: impl FnOnce(&[Peak]) -> Result<Vec<H>>,
-        sort_key: impl FnMut(&H) -> K,
     ) -> Result<Vec<H>> {
         check_extract_preamble(samples, rate, SR, MIN_SAMPLES, max_input)?;
 
@@ -184,13 +196,31 @@ impl FrontEnd {
         progress(0.80);
         progress(0.90);
 
-        let mut hashes = build_hashes(&peaks)?;
-        // Stable, deterministic ordering for round-trip and golden tests.
-        hashes.sort_unstable_by_key(sort_key);
+        let hashes = build_hashes(&peaks)?;
 
         progress(1.0);
 
         Ok(hashes)
+    }
+
+    /// The peaks [`extract_hashes`](Self::extract_hashes) builds from, after
+    /// the same input checks.
+    pub(crate) fn extract_peaks(
+        &mut self,
+        samples: &[f32],
+        rate: SampleRate,
+        max_input: Option<usize>,
+    ) -> Result<Vec<Peak>> {
+        check_extract_preamble(samples, rate, SR, MIN_SAMPLES, max_input)?;
+        let (_, peaks) = self.pick_peaks(
+            samples,
+            FRAMES_PER_SEC,
+            LOG_FLOOR_POWER,
+            1.0,
+            PROGRESS_INTERVAL,
+            &mut |_| {},
+        );
+        Ok(peaks)
     }
 
     /// Run STFT → dB → peak pick. Picker config is fixed at construction

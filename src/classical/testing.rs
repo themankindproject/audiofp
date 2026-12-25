@@ -73,6 +73,79 @@ macro_rules! landmark_shared_tests {
             assert_eq!(fa.hashes, fb.hashes);
         }
 
+        /// Peaks are a lossless halfway point: whoever picked them, the
+        /// fingerprint built from them is the one `extract` gives.
+        #[test]
+        fn fingerprint_from_peaks_equals_extract() {
+            use crate::classical::{Panako, Wang};
+            let samples = synthetic_audio(0xFEED, 8_000 * 6 + 77);
+            let rate = SampleRate::HZ_8000;
+            let want = $fp::default().extract(&samples, rate).unwrap();
+            assert!(!want.hashes.is_empty());
+            let peaks = $fp::default().extract_peaks(&samples, rate).unwrap();
+            assert_eq!(
+                peaks,
+                Wang::default().extract_peaks(&samples, rate).unwrap()
+            );
+            assert_eq!(
+                peaks,
+                Panako::default().extract_peaks(&samples, rate).unwrap()
+            );
+            let got = $fp::default().fingerprint_peaks(&peaks).unwrap();
+            assert_eq!(got.hashes, want.hashes);
+            assert_eq!(got.frames_per_sec, want.frames_per_sec);
+
+            // The same peaks serve another fan-out.
+            let cfg = $cfg {
+                fan_out: 3,
+                ..$cfg::default()
+            };
+            let want = $fp::new(cfg.clone()).extract(&samples, rate).unwrap();
+            let got = $fp::new(cfg).fingerprint_peaks(&peaks).unwrap();
+            assert_eq!(got.hashes, want.hashes);
+
+            let cfg = $cfg {
+                max_hashes: Some(want.hashes.len() - 1),
+                ..$cfg::default()
+            };
+            assert!(matches!(
+                $fp::new(cfg).fingerprint_peaks(&peaks),
+                Err(crate::AfpError::InputTooLarge { .. })
+            ));
+        }
+
+        #[test]
+        fn fingerprint_peaks_rejects_what_it_cannot_use() {
+            use crate::dsp::peaks::Peak;
+            let peak = |t_frame, f_bin, mag| Peak {
+                t_frame,
+                f_bin,
+                _pad: 0,
+                mag,
+            };
+            let build = |peaks: &[Peak]| $fp::default().fingerprint_peaks(peaks);
+            assert!(build(&[]).unwrap().hashes.is_empty());
+            // The far end of the range, and bins no FFT of ours has.
+            let last = u32::MAX;
+            assert!(
+                build(&[
+                    peak(0, 0, f32::MIN),
+                    peak(last - 30, u16::MAX, f32::MAX),
+                    peak(last - 20, u16::MAX, f32::MAX),
+                    peak(last, u16::MAX - 9, 0.0),
+                ])
+                .is_ok()
+            );
+            for bad in [
+                [peak(5, 1, 0.0), peak(4, 1, 0.0)],
+                [peak(5, 2, 0.0), peak(5, 1, 0.0)],
+                [peak(5, 1, f32::NAN), peak(6, 1, 0.0)],
+                [peak(5, 1, 0.0), peak(6, 1, f32::INFINITY)],
+            ] {
+                assert!(matches!(build(&bad), Err(crate::AfpError::Config(_))));
+            }
+        }
+
         #[test]
         fn extreme_config_is_clamped_within_safe_bounds() {
             let cfg = $cfg {

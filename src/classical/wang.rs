@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 
 use crate::classical::landmark_common::{
     FRAMES_PER_SEC, FrontEnd, HOP, LOG_FLOOR_POWER, MIN_SAMPLES, N_FFT, PEAK_NEIGHBOURHOOD, SR,
-    lookahead_frames, peak_cfg,
+    check_peaks, lookahead_frames, peak_cfg,
 };
 use crate::classical::stream;
 use crate::dsp::peaks::Peak;
@@ -247,10 +247,45 @@ impl Wang {
             cfg.max_input_samples,
             progress,
             |peaks| build_hashes(peaks, cfg),
-            |h| (h.t_anchor, h.hash),
         )?;
         Ok(WangFingerprint {
             hashes,
+            frames_per_sec: FRAMES_PER_SEC,
+        })
+    }
+
+    /// The spectral peaks [`extract`](Fingerprinter::extract) builds its
+    /// hashes from, in `(t_frame, f_bin)` order with magnitudes in dB.
+    ///
+    /// [`fingerprint_peaks`](Self::fingerprint_peaks) turns them into the
+    /// fingerprint `extract` returns, bit for bit. Peaks are worth keeping
+    /// on their own: at most `peaks_per_sec` of them per second stand for
+    /// every fingerprint any `fan_out` or target zone can give, and
+    /// [`Panako`](crate::classical::Panako) picks the same ones when its
+    /// `peaks_per_sec` and `min_anchor_mag_db` are the same (the defaults
+    /// are), so a caller who wants both kinds analyses the audio once.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Fingerprinter::extract`], except that `max_hashes` is not
+    /// checked here.
+    pub fn extract_peaks(&mut self, samples: &[f32], rate: SampleRate) -> Result<Vec<Peak>> {
+        self.frontend
+            .extract_peaks(samples, rate, self.cfg.max_input_samples)
+    }
+
+    /// Build the fingerprint of the audio that `peaks` were picked from. See
+    /// [`extract_peaks`](Self::extract_peaks).
+    ///
+    /// # Errors
+    ///
+    /// - [`AfpError::Config`] when `peaks` are not in `(t_frame, f_bin)`
+    ///   order or a magnitude is not finite.
+    /// - [`AfpError::InputTooLarge`] past `max_hashes`.
+    pub fn fingerprint_peaks(&self, peaks: &[Peak]) -> Result<WangFingerprint> {
+        check_peaks(peaks)?;
+        Ok(WangFingerprint {
+            hashes: build_hashes(peaks, &self.cfg)?,
             frames_per_sec: FRAMES_PER_SEC,
         })
     }
@@ -352,6 +387,8 @@ fn build_hashes(peaks: &[Peak], cfg: &WangConfig) -> Result<Vec<WangHash>> {
             provided: total_emits,
         });
     }
+    // Stable, deterministic ordering for round-trip and golden tests.
+    hashes.sort_unstable_by_key(|h| (h.t_anchor, h.hash));
     Ok(hashes)
 }
 
