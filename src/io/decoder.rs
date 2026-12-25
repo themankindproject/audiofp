@@ -9,9 +9,11 @@ use symphonia::core::audio::{Audio, AudioBuffer, GenericAudioBufferRef};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::well_known::{FORMAT_ID_FLAC, FORMAT_ID_OGG};
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet;
 
 use super::MAX_DECODE_CHANNELS;
 use crate::dsp::resample::SincResampler;
@@ -66,7 +68,14 @@ pub struct DecodeLimits {
     pub max_samples: Option<usize>,
     /// When `true`, any per-packet decode error (corrupt frame, I/O glitch,
     /// a packet reporting no channels or a zero sample rate) becomes a
-    /// fatal error instead of being silently skipped.
+    /// fatal error instead of being silently skipped. So does audio missing
+    /// from a damaged FLAC or Ogg file, whose failed checksums make the
+    /// reader drop a block or page without an error.
+    ///
+    /// Some damage still goes unnoticed: a hole in an Ogg file that
+    /// is in its last two pages or no longer than 4096 samples, wrong samples in WAV and
+    /// AIFF, which have no checksums, and MP3 or AAC data that is wrong and
+    /// still decodes.
     /// Default: `false` (skip recoverable errors, matching legacy behavior).
     pub integrity_mode: bool,
     /// Maximum wall-clock time allowed for the entire decode operation.
@@ -345,8 +354,9 @@ pub struct DecodeStats {
     pub packets_total: u64,
     /// Packets skipped without failing the decode: recoverable per-packet
     /// decode failures (`integrity_mode: false`, the default), malformed
-    /// 0-channel packets, and one for a stream that ends mid-packet (a
-    /// truncated file). A large count relative to
+    /// 0-channel packets, one for a stream that ends mid-packet (a
+    /// truncated file), and the packets missing from a damaged FLAC or Ogg
+    /// file, estimated from the length of the hole. A large count relative to
     /// `packets_total` means the fingerprint was built from partial audio
     /// and may fail to match for that reason — not because the recording
     /// differs. Route on this number (enroll / enroll+flag / quarantine)
@@ -564,6 +574,90 @@ fn decode_failure(
     AfpError::io_with_path(path, std::io::Error::other(msg))
 }
 
+/// Finds audio that a container reader dropped without an error.
+///
+/// Symphonia checks the checksum of every FLAC frame and Ogg page, but when
+/// one fails it only logs a warning and goes on with the next good one. The
+/// decoded audio is then shorter than the file, and everything after the hole
+/// is early. What gives the hole away is time: the packets that did arrive do
+/// not add up to the length of the stream (FLAC), or their timestamps jump
+/// (Ogg).
+struct Holes {
+    /// Longest jump of the timestamps that is no hole; `None` for a container
+    /// that reports damage itself or has no way to notice it.
+    slack: Option<u64>,
+    /// Does the header declare the exact length?
+    exact_length: bool,
+    /// Where the next packet should start.
+    next: Option<i64>,
+    /// Samples in all packets, and in the longest one.
+    received: u64,
+    longest: u64,
+    /// Samples the timestamps jumped over.
+    jumped: u64,
+}
+
+impl Holes {
+    /// Slack for Ogg. Symphonia misjudges the length of some packets, for
+    /// Vorbis next to a change of block size, so timestamps jump by a few
+    /// hundred samples in healthy files too. A Vorbis packet decodes to at
+    /// most this many, and a page usually holds dozens.
+    const OGG_SLACK: u64 = 4_096;
+
+    fn new(format: &dyn FormatReader) -> Self {
+        let container = format.format_info().format;
+        let slack = match container {
+            FORMAT_ID_FLAC => Some(0),
+            FORMAT_ID_OGG => Some(Self::OGG_SLACK),
+            _ => None,
+        };
+        Self {
+            slack,
+            exact_length: container == FORMAT_ID_FLAC,
+            next: None,
+            received: 0,
+            longest: 0,
+            jumped: 0,
+        }
+    }
+
+    /// Take note of a packet of the decoded track, whether or not it decodes.
+    fn inspect(&mut self, packet: &Packet) {
+        let Some(slack) = self.slack else {
+            return;
+        };
+        let (start, length) = (packet.pts.get(), packet.dur.get());
+        let next = self.next.unwrap_or(start);
+        let jump = u64::try_from(start.saturating_sub(next)).unwrap_or(0);
+        if jump > slack {
+            self.jumped = self.jumped.saturating_add(jump);
+        }
+        self.next = Some(start.saturating_add_unsigned(length));
+        self.received = self.received.saturating_add(length);
+        self.longest = self.longest.max(length);
+    }
+
+    /// About how many packets the reader dropped, given the length the header
+    /// declares.
+    ///
+    /// The length in a FLAC header is the better witness where there is one:
+    /// some old encoders number frames so that timestamps jump for no reason.
+    /// The one Symphonia finds for an Ogg file is no help: it is a position,
+    /// which a recording cut from a live stream does not start from 0, and
+    /// damage near the end hides it.
+    fn missing_packets(&self, declared: Option<u64>) -> u64 {
+        let samples = match declared {
+            Some(declared) if self.exact_length => declared.saturating_sub(self.received),
+            _ => self.jumped,
+        };
+        if self.longest == 0 {
+            // Not one packet arrived to measure the hole with.
+            return u64::from(samples > 0);
+        }
+        samples.div_ceil(self.longest)
+    }
+}
+
 /// Open `path` and decode it with `limits`. Shared by every public decode
 /// entry point so the open + decode sequence cannot drift.
 ///
@@ -700,6 +794,7 @@ fn decode_inner_report(
     let mut resampling: Option<(SincStream, Vec<f32>)> = None;
 
     let mut stats = DecodeStats::default();
+    let mut holes = Holes::new(format.as_ref());
     let mut truncated_eof = false;
     // The rate the decoded PCM is ACTUALLY at, taken from the decoder's
     // output spec on the first successfully decoded packet. The container
@@ -763,6 +858,7 @@ fn decode_inner_report(
             continue;
         }
         stats.packets_total += 1;
+        holes.inspect(&packet);
 
         let decoded: GenericAudioBufferRef = match decoder.decode(&packet) {
             Ok(d) => d,
@@ -886,6 +982,11 @@ fn decode_inner_report(
         }
     }
 
+    // A truncated stream is counted already, and falls short of that length.
+    let declared = track.num_frames.filter(|_| !truncated_eof);
+    let missing = holes.missing_packets(declared);
+    stats.packets_skipped = stats.packets_skipped.saturating_add(missing);
+
     if integrity_mode {
         if truncated_eof {
             return Err(AfpError::io_with_path(
@@ -906,6 +1007,12 @@ fn decode_inner_report(
                         stats.resets
                     ),
                 ),
+            ));
+        }
+        if missing > 0 {
+            return Err(decode_failure(
+                path,
+                format!("decode integrity: about {missing} packet(s) missing from a damaged file"),
             ));
         }
     }
@@ -1992,6 +2099,161 @@ mod tests {
             report.stats
         );
         assert!(!report.samples.is_empty(), "partial audio must remain");
+    }
+
+    #[cfg(any(feature = "std-flac", feature = "std-ogg"))]
+    fn asset(name: &str) -> String {
+        format!("{}/tests/assets/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// Decode `bytes` leniently and strictly.
+    #[cfg(any(feature = "std-flac", feature = "std-ogg"))]
+    fn decode_bytes(bytes: &[u8], ext: &str) -> (DecodeReport, Result<(Vec<f32>, u32)>) {
+        static COUNTER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let mut path = std::env::temp_dir();
+        path.push(format!("audiofp-damaged-{}-{n}.{ext}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let report = decode_to_mono_report(&path, DecodeLimits::default());
+        let strict = decode_to_mono_limited(&path, DecodeLimits::default().strict());
+        std::fs::remove_file(&path).ok();
+        (report.unwrap(), strict)
+    }
+
+    #[cfg(any(feature = "std-flac", feature = "std-ogg"))]
+    fn assert_integrity_error(strict: Result<(Vec<f32>, u32)>, what: &str) {
+        match strict {
+            Err(AfpError::Io(ref e)) if e.source.to_string().contains("decode integrity") => {}
+            Err(e) => panic!("{what}: expected a decode-integrity error, got {e}"),
+            Ok(_) => panic!("{what}: strict mode accepted a damaged file"),
+        }
+    }
+
+    /// Symphonia drops a FLAC frame whose checksum fails without an error, so
+    /// strict mode used to accept the file and the report looked healthy.
+    #[cfg(feature = "std-flac")]
+    #[test]
+    fn a_damaged_flac_frame_is_reported() {
+        const BLOCK: usize = 4_608;
+        let bytes = std::fs::read(asset("freak.flac")).unwrap();
+        let clean = decode_to_mono(asset("freak.flac")).unwrap().0.len();
+        // The first frame follows the last metadata block.
+        let mut first = 4;
+        loop {
+            let last = bytes[first] & 0x80 != 0;
+            let len = [0, bytes[first + 1], bytes[first + 2], bytes[first + 3]];
+            first += 4 + u32::from_be_bytes(len) as usize;
+            if last {
+                break;
+            }
+        }
+        for at in [first + 40, bytes.len() / 2, bytes.len() - 3_000] {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 0x5B;
+            let (report, strict) = decode_bytes(&damaged, "flac");
+            assert_eq!(report.stats.packets_skipped, 1, "byte {at}");
+            assert_eq!(report.samples.len(), clean - BLOCK, "byte {at}");
+            assert_integrity_error(strict, "one byte");
+        }
+        // Several frames in a row.
+        let mut damaged = bytes.clone();
+        let mid = bytes.len() / 2;
+        damaged[mid..mid + 4_096]
+            .iter_mut()
+            .for_each(|b| *b ^= 0x5B);
+        let (report, strict) = decode_bytes(&damaged, "flac");
+        let lost = (clean - report.samples.len()) as u64;
+        assert!(lost > BLOCK as u64);
+        assert_eq!(report.stats.packets_skipped, lost / BLOCK as u64);
+        assert_integrity_error(strict, "4096 bytes");
+        // A file whose only frame is lost.
+        let mut short = bytes[..first].to_vec();
+        short.extend(&bytes[first..first + 200]);
+        let (report, strict) = decode_bytes(&short, "flac");
+        assert!(report.samples.is_empty());
+        assert_eq!(report.stats.packets_skipped, 1);
+        assert!(strict.is_err());
+        // A header that declares no length leaves only the timestamps. The
+        // total is the low 36 bits of bytes 21..26.
+        let mut undeclared = bytes;
+        undeclared[21] &= 0xF0;
+        undeclared[22..26].fill(0);
+        let (report, strict) = decode_bytes(&undeclared, "flac");
+        assert_eq!(report.stats.packets_skipped, 0);
+        assert!(strict.is_ok());
+        undeclared[mid] ^= 0x5B;
+        let (report, strict) = decode_bytes(&undeclared, "flac");
+        assert_eq!(report.stats.packets_skipped, 1);
+        assert_integrity_error(strict, "no declared length");
+    }
+
+    /// The same for an Ogg page, which holds about a second of audio here.
+    #[cfg(feature = "std-ogg")]
+    #[test]
+    fn a_damaged_ogg_page_is_reported() {
+        for name in ["freak.ogg", "speech.ogg"] {
+            let bytes = std::fs::read(asset(name)).unwrap();
+            let clean = decode_to_mono(asset(name)).unwrap().0.len();
+            let pages: Vec<usize> = (0..bytes.len() - 4)
+                .filter(|&at| &bytes[at..at + 4] == b"OggS")
+                .collect();
+            // The headers fill the first pages. Nothing follows the last page
+            // to show it is missing, and Symphonia times that one from the
+            // page before it, which hides the loss of either.
+            let audio = &pages[3..pages.len() - 2];
+            assert!(audio.len() >= 3, "{name}: {} pages", pages.len());
+            for &page in audio {
+                let mut damaged = bytes.clone();
+                damaged[page + 1_000] ^= 0x5B;
+                let (report, strict) = decode_bytes(&damaged, "ogg");
+                let what = format!("{name}, page at {page}: {:?}", report.stats);
+                assert!(report.samples.len() + 40_000 < clean, "{what}");
+                assert!(report.stats.packets_skipped > 10, "{what}");
+                assert_integrity_error(strict, &what);
+            }
+        }
+    }
+
+    /// Neither is a chained file, which `resets` reports, nor a recording cut
+    /// from a live stream, whose timestamps start late.
+    #[cfg(feature = "std-ogg")]
+    #[test]
+    fn odd_but_whole_ogg_files_are_not_called_damaged() {
+        let speech = std::fs::read(asset("speech.ogg")).unwrap();
+        let mut chained = speech.clone();
+        chained.extend(std::fs::read(asset("freak.ogg")).unwrap());
+        let (report, _) = decode_bytes(&chained, "ogg");
+        assert!(report.stats.resets > 0, "{:?}", report.stats);
+        assert_eq!(report.stats.packets_skipped, 0);
+
+        let pages: Vec<usize> = (0..speech.len() - 4)
+            .filter(|&at| &speech[at..at + 4] == b"OggS")
+            .collect();
+        let mut cut = speech[..pages[2]].to_vec();
+        cut.extend(&speech[pages[4]..]);
+        let (report, strict) = decode_bytes(&cut, "ogg");
+        assert_eq!(report.stats.packets_skipped, 0);
+        assert!(report.samples.len() > 100_000);
+        assert!(strict.is_ok(), "{strict:?}");
+    }
+
+    /// Healthy files must pass strict mode, including the Ogg files whose
+    /// timestamps jump a little.
+    #[cfg(all(feature = "std-flac", feature = "std-ogg"))]
+    #[test]
+    fn healthy_files_have_no_holes() {
+        let mut checked = 0;
+        for dir in ["", "catalog"] {
+            for entry in std::fs::read_dir(asset(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "flac" || e == "ogg") {
+                    let report = decode_to_mono_report(&path, DecodeLimits::default().strict());
+                    assert_eq!(report.unwrap().stats.packets_skipped, 0, "{path:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 10, "only {checked} files");
     }
 
     /// A 70-byte AIFF declaring 65535 channels: debug Symphonia panicked
