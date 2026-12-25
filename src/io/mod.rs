@@ -4,8 +4,8 @@
 //! (`std-wav`, `std-mp3`, `std-flac`, `std-ogg`, `std-aac`, `std-mp4`,
 //! `std-aiff`, `std-mkv`, `std-adpcm`, `std-alac`), or `all-codecs` for
 //! every codec at once. Each sub-feature pulls the matching Symphonia
-//! decoder; the bare `std` feature alone enables no codecs and produces a
-//! compile error if you try to use this module. Wraps Symphonia's probe →
+//! decoder; the bare `std` feature enables no codec and leaves this module
+//! out. Wraps Symphonia's probe →
 //! format-reader → decoder pipeline behind simple,
 //! allocation-conservative helpers:
 //!
@@ -48,6 +48,7 @@
 //! [`SincResampler`]: crate::dsp::resample::SincResampler
 
 mod riff_preflight;
+mod sinc_stream;
 
 /// Maximum channel count `audiofp` will decode.
 ///

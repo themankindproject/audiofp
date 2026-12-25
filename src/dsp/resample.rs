@@ -13,6 +13,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use libm::{sinf, sqrtf};
 
@@ -373,10 +374,8 @@ impl SincResampler {
         }
 
         let n_in = input.len();
-        let n_out = ((n_in as u64 * self.to_sr as u64).div_ceil(self.from_sr as u64)) as usize;
+        let n_out = self.output_len(n_in);
         let ratio = self.from_sr as f64 / self.to_sr as f64;
-        let half = self.quality.half_taps;
-        let taps = 2 * half + 1;
 
         // Determine the output-sample range where the kernel is fully
         // inside the input buffer (no bounds check needed).
@@ -386,44 +385,51 @@ impl SincResampler {
         // the filter width the raw bounds can cross (`n_safe_start > n_out`
         // or `n_safe_end < n_safe_start`), which used to make the boundary
         // loops double-emit samples — clamp so that can't happen.
-        //
-        // `ceil(half / ratio)` is the exact-arithmetic bound, but the middle
-        // loop floors `n as f64 * ratio`, and that product can round one
-        // ULP below `half` (e.g. 1920 → 44 100: `147 * ratio` evaluates to
-        // 5.999…). Step forward until the f64 product the loop will
-        // actually compute clears `half`; the product is monotone in `n`,
-        // so this runs at most a couple of iterations.
-        let mut n_safe_start = (((half as f64) / ratio).ceil() as usize).min(n_out);
-        while n_safe_start < n_out && self.phase(n_safe_start, ratio).0 < half {
-            n_safe_start += 1;
-        }
-        let n_safe_end = (((n_in.saturating_sub(1 + half)) as f64) / ratio).floor() as usize + 1;
-        let n_safe_end = n_safe_end.min(n_out).max(n_safe_start);
+        let n_safe_start = self.safe_start(ratio).min(n_out);
+        let n_safe_end = self.safe_end(n_in, ratio).min(n_out).max(n_safe_start);
 
         out.clear();
         out.reserve(n_out);
 
         // Left boundary: kernel may extend past the start of input.
         for n in 0..n_safe_start {
-            self.convolve_bounded(input, n, ratio, out);
+            self.convolve_bounded(input, 0, n, ratio, out);
         }
+        self.convolve_inside(input, 0, n_safe_start..n_safe_end, ratio, out);
+        // Right boundary: kernel may extend past the end of input.
+        for n in n_safe_end..n_out {
+            self.convolve_bounded(input, 0, n, ratio, out);
+        }
+    }
 
-        // Middle: kernel is fully inside input — no bounds check. Four
-        // outputs per step: each is an independent dot product, and
+    /// Output samples `range`, whose kernels lie fully inside `input` — no
+    /// bounds check. `input[0]` is sample `base` of the signal.
+    pub(crate) fn convolve_inside(
+        &self,
+        input: &[f32],
+        base: usize,
+        range: Range<usize>,
+        ratio: f64,
+        out: &mut Vec<f32>,
+    ) {
+        let half = self.quality.half_taps;
+        let taps = 2 * half + 1;
+
+        // Four outputs per step: each is an independent dot product, and
         // running their accumulator chains side by side is several times
         // faster than one after the other (see `simd::dot_core_x4`).
         //
-        // `n_safe_start` was chosen so the f64 product floors to at least
-        // `half`, so `centre - half` cannot wrap.
+        // The range starts where the f64 product floors to at least `half`,
+        // so `centre - half` cannot wrap.
         let window = |centre: usize| {
             debug_assert!(
-                centre >= half,
-                "safe-start bound violated: i_centre={centre}, half={half}"
+                centre >= base + half,
+                "safe-start bound violated: i_centre={centre}, half={half}, base={base}"
             );
-            &input[centre - half..centre - half + taps]
+            &input[centre - half - base..][..taps]
         };
-        let mut n = n_safe_start;
-        while n + 4 <= n_safe_end {
+        let mut n = range.start;
+        while n + 4 <= range.end {
             let phases: [(usize, usize); 4] = core::array::from_fn(|j| self.phase(n + j, ratio));
             let acc = super::simd::dot_core_x4(
                 phases.map(|(centre, _)| window(centre)),
@@ -432,21 +438,45 @@ impl SincResampler {
             out.extend_from_slice(&acc);
             n += 4;
         }
-        for n in n..n_safe_end {
+        for n in n..range.end {
             let (centre, step) = self.phase(n, ratio);
             out.push(super::simd::dot_core(window(centre), self.kernel(step)));
         }
+    }
 
-        // Right boundary: kernel may extend past the end of input.
-        for n in n_safe_end..n_out {
-            self.convolve_bounded(input, n, ratio, out);
+    /// The first output sample whose kernel starts inside the input.
+    ///
+    /// `ceil(half / ratio)` is the exact-arithmetic bound, but the loops
+    /// floor `n as f64 * ratio`, and that product can round one ULP below
+    /// `half` (e.g. 1920 → 44 100: `147 * ratio` evaluates to 5.999…). Step
+    /// forward until the f64 product the loop will actually compute clears
+    /// `half`; the product is monotone in `n`, so this runs at most a couple
+    /// of iterations.
+    pub(crate) fn safe_start(&self, ratio: f64) -> usize {
+        let half = self.quality.half_taps;
+        let mut n = ((half as f64) / ratio).ceil() as usize;
+        while self.phase(n, ratio).0 < half {
+            n += 1;
         }
+        n
+    }
+
+    /// One past the last output sample whose kernel ends inside an input of
+    /// `n_in` samples. Never shrinks as `n_in` grows.
+    pub(crate) fn safe_end(&self, n_in: usize, ratio: f64) -> usize {
+        let half = self.quality.half_taps;
+        (((n_in.saturating_sub(1 + half)) as f64) / ratio).floor() as usize + 1
+    }
+
+    /// Length of the output for `n_in` input samples.
+    pub(crate) fn output_len(&self, n_in: usize) -> usize {
+        ((n_in as u64 * self.to_sr as u64).div_ceil(self.from_sr as u64)) as usize
     }
 
     /// Where output sample `n` sits in the input: the input index under
     /// the kernel centre, and the polyphase row for the fractional part.
     #[inline]
-    fn phase(&self, n: usize, ratio: f64) -> (usize, usize) {
+    pub(crate) fn phase(&self, n: usize, ratio: f64) -> (usize, usize) {
         let steps = self.quality.polyphase_steps as usize;
         let pos = n as f64 * ratio;
         // `pos` is never negative, so the cast truncates to `floor(pos)`
@@ -468,14 +498,24 @@ impl SincResampler {
     /// Output sample `n` with a bounds-checked kernel gather: taps that
     /// fall outside `input` read as silence. Used for the left and right
     /// edges; the middle region takes the unchecked SIMD path.
-    fn convolve_bounded(&self, input: &[f32], n: usize, ratio: f64, out: &mut Vec<f32>) {
+    pub(crate) fn convolve_bounded(
+        &self,
+        input: &[f32],
+        base: usize,
+        n: usize,
+        ratio: f64,
+        out: &mut Vec<f32>,
+    ) {
         let half = self.quality.half_taps;
         let (centre, step) = self.phase(n, ratio);
 
         let mut acc = 0.0_f32;
         for (k, &coeff) in self.kernel(step).iter().enumerate() {
-            // Input index of tap `k` is `centre + k - half`.
-            if let Some(&sample) = (centre + k).checked_sub(half).and_then(|i| input.get(i)) {
+            // Tap `k` reads sample `centre + k - half` of the signal.
+            if let Some(&sample) = (centre + k)
+                .checked_sub(half + base)
+                .and_then(|i| input.get(i))
+            {
                 acc += sample * coeff;
             }
         }

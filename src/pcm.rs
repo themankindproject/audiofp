@@ -10,10 +10,24 @@ use crate::{AfpError, Result};
 /// peaks/hashes with an `Ok` result.
 #[inline]
 pub(crate) fn reject_non_finite(samples: &[f32]) -> Result<()> {
-    if let Some(index) = samples.iter().position(|s| !s.is_finite()) {
-        return Err(AfpError::NonFiniteSample { index });
+    if all_finite(samples) {
+        return Ok(());
     }
-    Ok(())
+    match samples.iter().position(|s| !s.is_finite()) {
+        Some(index) => Err(AfpError::NonFiniteSample { index }),
+        None => Ok(()),
+    }
+}
+
+/// `true` when no sample is NaN or ±Inf.
+///
+/// Checks a block at a time without leaving it early, which the compiler
+/// can vectorise; a plain `all` tests one sample per step.
+#[inline]
+fn all_finite(samples: &[f32]) -> bool {
+    samples
+        .chunks(64)
+        .all(|block| block.iter().fold(true, |ok, s| ok & s.is_finite()))
 }
 
 /// Truncate a streaming `push` chunk to `max` samples when configured.
@@ -42,7 +56,7 @@ pub(crate) const PUSH_BLOCK: usize = 1024;
 /// (all-finite) chunks take the fast `extend_from_slice` path.
 #[inline]
 pub(crate) fn extend_sanitized(carry: &mut Vec<f32>, samples: &[f32]) {
-    if samples.iter().all(|s| s.is_finite()) {
+    if all_finite(samples) {
         carry.extend_from_slice(samples);
         return;
     }
@@ -66,6 +80,20 @@ mod tests {
     fn reject_reports_first_nan_index() {
         let err = reject_non_finite(&[0.0, f32::NAN, f32::INFINITY]).unwrap_err();
         assert!(matches!(err, AfpError::NonFiniteSample { index: 1 }));
+    }
+
+    #[test]
+    fn a_bad_sample_is_found_wherever_it_sits_in_a_block() {
+        for index in [0, 1, 63, 64, 65, 127, 128, 199] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut samples = vec![0.25_f32; 200];
+                samples[index] = bad;
+                let err = reject_non_finite(&samples).unwrap_err();
+                assert!(matches!(err, AfpError::NonFiniteSample { index: i } if i == index));
+            }
+        }
+        assert!(reject_non_finite(&[]).is_ok());
+        assert!(reject_non_finite(&[f32::MAX; 130]).is_ok());
     }
 
     #[test]

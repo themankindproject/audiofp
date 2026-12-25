@@ -16,6 +16,7 @@ use symphonia::core::meta::MetadataOptions;
 use super::MAX_DECODE_CHANNELS;
 use crate::dsp::resample::SincResampler;
 use crate::io::riff_preflight::preflight_header_from_file;
+use crate::io::sinc_stream::SincStream;
 use crate::{AfpError, Result};
 
 /// Floor of the ceiling on the mono buffer produced by an upsampling
@@ -40,6 +41,11 @@ const DEFAULT_MAX_RESAMPLED_SAMPLES: usize = 48_000 * 60 * 10;
 /// out while letting a long file go through any ordinary rate change,
 /// including every downsample (growth < 1).
 const MAX_UNCAPPED_UPSAMPLE_GROWTH: usize = 8;
+
+/// Most samples reserved up front on the strength of a header's declared
+/// length: 15 minutes at 48 kHz (165 MB of address space, touched only as
+/// samples arrive). Longer files grow from there as usual.
+const MAX_PRESIZED_SAMPLES: usize = 48_000 * 60 * 15;
 
 /// Resource limits for untrusted-upload decoding.
 ///
@@ -73,7 +79,8 @@ pub struct DecodeLimits {
     ///
     /// **Limitation:** the deadline is cooperative — it is only checked
     /// between packets. Time spent inside container probing, a single
-    /// packet decode, or the resample step is not interruptible, so a
+    /// packet decode, or the bulk resample of an upsampling
+    /// [`decode_to_mono_at_limited`] is not interruptible, so a
     /// pathological stream can still exceed the timeout. For a hard
     /// wall-clock guarantee, run the decode on a watchdog thread.
     ///
@@ -209,7 +216,7 @@ pub fn decode_to_mono_limited<P: AsRef<Path>>(
     path: P,
     limits: DecodeLimits,
 ) -> Result<(Vec<f32>, u32)> {
-    let (samples, sample_rate, _) = decode_file(path.as_ref(), &limits)?;
+    let (samples, sample_rate, _) = decode_file(path.as_ref(), &limits, None)?;
     Ok((trim_capacity(samples), sample_rate))
 }
 
@@ -279,9 +286,11 @@ pub fn decode_to_mono_at_limited<P: AsRef<Path>>(
     if target_sr == 0 {
         return Err(AfpError::Config("target sample rate must be > 0".into()));
     }
-    // The native-rate buffer is only an intermediate here unless the rates
-    // already match, so it is trimmed in that case alone.
-    let (samples, sr, _) = decode_file(path.as_ref(), &limits)?;
+    // A higher native rate is brought down to `target_sr` while decoding, so
+    // the usual case (44.1 kHz to a fingerprinter's 5 or 8 kHz) never holds
+    // the native-rate track. Its output cannot outgrow the native samples,
+    // which `max_samples` has already bounded.
+    let (samples, sr, _) = decode_file(path.as_ref(), &limits, Some(target_sr))?;
     if sr == target_sr {
         Ok(trim_capacity(samples))
     } else {
@@ -557,7 +566,15 @@ fn decode_failure(
 
 /// Open `path` and decode it with `limits`. Shared by every public decode
 /// entry point so the open + decode sequence cannot drift.
-fn decode_file(path: &Path, limits: &DecodeLimits) -> Result<(Vec<f32>, u32, DecodeStats)> {
+///
+/// Audio at a rate above `down_to` is resampled to it packet by packet; the
+/// returned rate is that of the returned samples. Anything else comes back at
+/// its native rate.
+fn decode_file(
+    path: &Path,
+    limits: &DecodeLimits,
+    down_to: Option<u32>,
+) -> Result<(Vec<f32>, u32, DecodeStats)> {
     let (mss, hint, deadline) = open_source(path, limits)?;
     decode_inner_report(
         path,
@@ -566,6 +583,7 @@ fn decode_file(path: &Path, limits: &DecodeLimits) -> Result<(Vec<f32>, u32, Dec
         limits.max_samples,
         limits.integrity_mode,
         deadline,
+        down_to,
     )
 }
 
@@ -603,7 +621,7 @@ pub fn decode_to_mono_report<P: AsRef<Path>>(
     path: P,
     limits: DecodeLimits,
 ) -> Result<DecodeReport> {
-    let (samples, sample_rate, stats) = decode_file(path.as_ref(), &limits)?;
+    let (samples, sample_rate, stats) = decode_file(path.as_ref(), &limits, None)?;
     Ok(DecodeReport {
         samples: trim_capacity(samples),
         sample_rate,
@@ -618,6 +636,7 @@ fn decode_inner_report(
     max_samples: Option<usize>,
     integrity_mode: bool,
     deadline: Option<(std::time::Instant, std::time::Duration)>,
+    down_to: Option<u32>,
 ) -> Result<(Vec<f32>, u32, DecodeStats)> {
     let mut format: Box<dyn FormatReader> = symphonia::default::get_probe()
         .probe(
@@ -675,6 +694,10 @@ fn decode_inner_report(
         .map_err(|e| decode_failure(path, format!("make decoder: {e}")))?;
 
     let mut samples: Vec<f32> = Vec::new();
+    // Native-rate samples decoded so far, and when they are being brought
+    // down to `down_to`, the resampler with the packet it is fed next.
+    let mut decoded_samples = 0_usize;
+    let mut resampling: Option<(SincStream, Vec<f32>)> = None;
 
     let mut stats = DecodeStats::default();
     let mut truncated_eof = false;
@@ -696,7 +719,7 @@ fn decode_inner_report(
         //
         // This is a *cooperative* deadline — it is only observed between
         // packets, so time spent inside a single `probe()`,
-        // `next_packet()`, or `decode()` call (and the resample step in
+        // `next_packet()`, or `decode()` call (and the upsampling step in
         // `decode_to_mono_at_limited`) is not interruptible. A pathological
         // stream that hangs inside one of those calls can still exceed the
         // timeout; callers needing a hard wall-clock guarantee should run
@@ -807,7 +830,7 @@ fn decode_inner_report(
         // transient multichannel conversion buffer is sized to the actual
         // packet frame count, not the decoder's reserved capacity.
         if let Some(limit) = max_samples {
-            let next = samples.len().saturating_add(decoded.frames());
+            let next = decoded_samples.saturating_add(decoded.frames());
             if next > limit {
                 return Err(AfpError::InputTooLarge {
                     limit,
@@ -831,11 +854,36 @@ fn decode_inner_report(
                 continue;
             }
             decoded_rate = Some(actual);
+            resampling = down_to
+                .filter(|&to| to < actual)
+                .map(|to| (SincStream::new(actual, to), Vec::new()));
+            // Growing by doubling can hold twice the samples a long file
+            // needs. The declared length is only a hint from an untrusted
+            // header, so it is capped, and a reservation that fails is left
+            // to ordinary growth.
+            let declared = track
+                .num_frames
+                .and_then(|frames| usize::try_from(frames).ok())
+                .unwrap_or(0)
+                .min(max_samples.unwrap_or(usize::MAX))
+                .min(MAX_PRESIZED_SAMPLES);
+            let expected = resampling
+                .as_ref()
+                .map_or(declared, |(stream, _)| stream.output_len(declared));
+            let _ = samples.try_reserve_exact(expected);
         }
 
         // Convert individual samples with Symphonia's own conversion trait.
         // No duplicated capacity-sized or channel-multiplied f32 buffer.
-        append_decoded_mono(decoded, &mut samples);
+        decoded_samples = decoded_samples.saturating_add(decoded.frames());
+        match &mut resampling {
+            None => append_decoded_mono(decoded, &mut samples),
+            Some((stream, packet)) => {
+                packet.clear();
+                append_decoded_mono(decoded, packet);
+                stream.push(packet, &mut samples);
+            }
+        }
     }
 
     if integrity_mode {
@@ -867,7 +915,11 @@ fn decode_inner_report(
     // sample entry, a patched header) the container value would mislabel
     // the PCM and produce a duration and fingerprint pitch/speed error.
     // The real rate is what the samples are at, so it is authoritative.
-    let sample_rate = decoded_rate.unwrap_or(sample_rate);
+    let mut sample_rate = decoded_rate.unwrap_or(sample_rate);
+    if let (Some((stream, _)), Some(to)) = (resampling, down_to) {
+        stream.finish(&mut samples);
+        sample_rate = to;
+    }
     Ok((samples, sample_rate, stats))
 }
 
@@ -960,6 +1012,40 @@ mod tests {
         check!(i32, S32, -1073741824);
         check!(f32, F32, 0.375);
         check!(f64, F64, -0.375);
+    }
+
+    /// Resampling while decoding must give what decoding the whole file and
+    /// resampling it afterwards does, up or down, to the bit.
+    #[cfg(all(feature = "std-wav", feature = "std-mp3", feature = "std-flac"))]
+    #[test]
+    fn decoding_at_a_rate_equals_resampling_the_decoded_file() {
+        let asset = |name: &str| format!("{}/tests/assets/{name}", env!("CARGO_MANIFEST_DIR"));
+        for name in ["freak.wav", "galway_stereo.flac", "freak_11025hz.mp3"] {
+            let (native, rate) = decode_to_mono(asset(name)).unwrap();
+            for target in [5_000, 8_000, 11_025, 16_000] {
+                let got = decode_to_mono_at(asset(name), target).unwrap();
+                let want = SincResampler::new(rate, target).process(&native);
+                assert!(got.len() > 10_000);
+                assert!(
+                    got.len() == want.len()
+                        && got
+                            .iter()
+                            .zip(&want)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{name} at {target} Hz"
+                );
+            }
+            // `max_samples` still counts native-rate samples.
+            let limits = |max| DecodeLimits {
+                max_samples: Some(max),
+                ..DecodeLimits::default()
+            };
+            assert!(decode_to_mono_at_limited(asset(name), 5_000, limits(native.len())).is_ok());
+            assert!(matches!(
+                decode_to_mono_at_limited(asset(name), 5_000, limits(native.len() - 1)),
+                Err(AfpError::InputTooLarge { limit, .. }) if limit == native.len() - 1
+            ));
+        }
     }
 
     #[cfg(feature = "std-wav")]
