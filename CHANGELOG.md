@@ -20,8 +20,24 @@ files at five rates), the fingerprints of 53 signals offline and streamed, 554
 index queries, the 1:1 matchers on a sample of those, and 11 816 watermark
 detections.
 
+### Fixed
+
+- **Damaged FLAC and Ogg files no longer pass as healthy.** When the checksum
+  of a FLAC block or an Ogg page fails, Symphonia drops it and only logs a
+  warning, so `integrity_mode` accepted the file, `DecodeStats` showed nothing
+  skipped, and everything after the hole was early. One damaged byte lost up to
+  9 216 samples of a FLAC file and a full second of an Ogg file this way.
+  Strict decoding now fails with a "decode integrity" error, as it does for any
+  other corrupt packet, and `packets_skipped` counts the missing packets. The
+  samples a lenient decode returns are unchanged. Checked on 531 freshly encoded
+  healthy files without a false alarm. In Ogg, damage to the last two pages or a
+  hole of at most 4 096 samples still goes unnoticed.
+
 ### Added
 
+- **`fingerprint_batch_parallel_with`** loads each item on the worker that
+  fingerprints it, so a batch of files needs one decoded buffer per thread
+  instead of all of them at once. A failed load is that item's result.
 - **`query_top_k` on `WangIndex`, `PanakoIndex` and `HaitsmaIndex`** returns
   up to `k` matching references, best first. `query` is its first entry. The
   runner-up shows whether an answer is clear or a close call.
@@ -104,6 +120,9 @@ detections.
 
 ### Internal
 
+- The benches moved to their own crate, `audiofp-benches`, so building the
+  tests no longer builds criterion. Run them with
+  `cargo bench -p audiofp-benches --bench extract`.
 - Vectors are built with `f32x8::from` instead of `f32x8::new`, which
   `wide` 1.8 deprecates; `From` works with every `wide` from the required
   1.6, so a lockfile update to `wide` 1.8 no longer fails `-D warnings`

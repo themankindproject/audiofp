@@ -1457,7 +1457,7 @@ The `rayon` feature also parallelises batch *fingerprinting* via
 `fingerprint_batch_parallel` (see
 [Async, batching, and models](#async-batching-and-models)).
 
-Benchmarks: `cargo bench --bench matching` (Criterion; Wang/Haitsma/Panako
+Benchmarks: `cargo bench -p audiofp-benches --bench matching` (Criterion; Wang/Haitsma/Panako
 1:1 and a 100-reference `WangIndex`).
 
 ---
@@ -1832,7 +1832,9 @@ Semantics:
   `AfpError::Timeout { elapsed_ms, limit_ms }`.
 - Recoverable per-packet decode errors are **skipped** (one corrupt block
   doesn't kill the file). With `integrity_mode = true` any such error is
-  fatal instead — for forensic/compliance pipelines.
+  fatal instead — for forensic/compliance pipelines. A FLAC block or Ogg page
+  whose checksum fails counts too, though the reader itself drops it without
+  an error. Not every damage shows: see `DecodeLimits::integrity_mode`.
 - A mid-stream codec-parameter change (AAC config update, track switch)
   resets the decoder and retries the packet once; only a repeated failure
   is fatal.
@@ -2599,9 +2601,35 @@ fn enroll_batch(paths: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>> {
 For process-level parallelism enable the `rayon` feature and use
 `audiofp::fingerprint_batch_parallel`, which fingerprints many buffers
 across cores (it parallelises extraction only — matching stays sequential
-by design; use the indexes for large 1:N). To decouple parallel extraction
-from single-writer storage/indexing, cache each result to a `.afp` file
-([Cache files](#cache-files-afp)) and ingest the directory serially.
+by design; use the indexes for large 1:N). It takes every buffer up front. For
+a directory of files use `fingerprint_batch_parallel_with`, which decodes each
+file on the worker that fingerprints it and keeps one buffer per thread:
+
+```rust
+use std::path::PathBuf;
+
+use audiofp::classical::Wang;
+use audiofp::io::decode_to_mono_at;
+use audiofp::{SampleRate, fingerprint_batch_parallel_with};
+
+fn fingerprint_all(paths: Vec<PathBuf>) {
+    let load = |path: &PathBuf| Ok((decode_to_mono_at(path, 8_000)?, SampleRate::HZ_8000));
+    for (path, result) in fingerprint_batch_parallel_with(paths, Wang::default, load) {
+        match result {
+            Ok(fp) => println!("{} → {} hashes", path.display(), fp.hashes.len()),
+            Err(e) => eprintln!("{}: {e}", path.display()),
+        }
+    }
+}
+
+fn main() {
+    fingerprint_all(Vec::new());
+}
+```
+
+To decouple parallel extraction from single-writer storage/indexing, cache each
+result to a `.afp` file ([Cache files](#cache-files-afp)) and ingest the
+directory serially.
 
 #### Enrolling a directory: skip corrupt, abort on resource pressure
 
