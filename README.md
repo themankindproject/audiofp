@@ -210,17 +210,17 @@ Offline extract (`cargo bench -p audiofp-benches --bench extract`, 30 s of synth
 
 | Algorithm  | 30 s of audio | Realtime factor |
 | ---------- | ------------- | --------------- |
-| `Wang`     |  79 ms        | 380×            |
-| `Panako`   |  81 ms        | 370×            |
-| `Haitsma`  |  42 ms        | 714×            |
+| `Wang`     | 5.3 ms        | 5 700×          |
+| `Panako`   | 6.1 ms        | 5 000×          |
+| `Haitsma`  | 5.8 ms        | 5 200×          |
 
 Streaming push (`cargo bench -p audiofp-benches --bench streaming`, 10 s of synthetic audio):
 
 | Streaming type      | Small chunks (256 samples) | Large chunks (1 s) | `latency_ms()` |
 | ------------------- | -------------------------: | ------------------:| --------------- |
-| `StreamingWang`     | 10.5 ms                    | 10.6 ms            | 2 256 ms        |
-| `StreamingPanako`   | 11.6 ms                    | 11.4 ms            | 2 784 ms        |
-| `StreamingHaitsma`  |  6.3 ms                    |  6.7 ms            | 409 ms          |
+| `StreamingWang`     | 1.9 ms                     | 0.8 ms             | 2 256 ms        |
+| `StreamingPanako`   | 1.9 ms                     | 0.9 ms             | 2 784 ms        |
+| `StreamingHaitsma`  | 1.7 ms                     | 0.9 ms             | 409 ms          |
 
 Neural front-end (`cargo bench -p audiofp-benches --features neural --bench neural_frontend`):
 
@@ -234,18 +234,19 @@ Matching (`cargo bench -p audiofp-benches --bench matching`, 5 s synthetic finge
 
 | Path                           | Time       | Notes                                      |
 |--------------------------------|:----------:|--------------------------------------------|
-| `WangMatcher` 1:1 self-match  | ~111 µs    | Offset-histogram voting + prominence       |
-| `HaitsmaMatcher` 1:1 exact    | ~18 µs     | Exhaustive BER at best alignment           |
-| `PanakoMatcher` 1:1           | ~264 µs    | 2-D Hough + RANSAC line-fitting            |
-| `WangIndex` N=100 query       | ~102 µs    | Inverted index + sliding-window peak       |
+| `WangMatcher` 1:1 self-match  | ~28 µs     | Offset-histogram voting + prominence       |
+| `HaitsmaMatcher` 1:1 exact    | ~56 µs     | Exhaustive BER at best alignment           |
+| `PanakoMatcher` 1:1           | ~37 µs     | 2-D Hough + RANSAC line-fitting            |
+| `WangIndex` N=100 query       | ~20 µs     | Inverted index + sliding-window peak       |
 
-Latency budget (per query, default configs, Intel i5-1135G7):
+Latency budget (per 10 s query against 30 s synthetic tracks, default configs,
+one core of an Intel i5-1135G7):
 
 | Catalog size | `WangIndex` query | Throughput  |
 |:------------:|:-----------------:|:-----------:|
-| 100 tracks   | ~102 µs           | ~9 800 q/s  |
-| 1 000 tracks | ~1 ms (est.)      | ~1 000 q/s  |
-| 10 000 tracks| ~10 ms (est.)     | ~100 q/s    |
+| 100 tracks   | ~25 µs            | ~40 000 q/s |
+| 1 500 tracks | ~140 µs           | ~7 100 q/s  |
+| 4 000 tracks | ~290 µs           | ~3 400 q/s  |
 
 > Index query scales approximately linearly with catalog size (one
 > candidate-scoring pass per reference with hash hits). For catalogs
