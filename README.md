@@ -24,7 +24,7 @@ Audio fingerprinting library for Rust with **classical landmark and band-power a
 | **Watermark** (deprecated) | AudioSeal detection (BYO ONNX) | 16 kHz | (per model) | Detection + 16-bit message |
 | **Classical watermark** | Keyed embed + blind detect (no model) | 16 kHz | — | Payload + CRC-32 |
 
-[^tempo]: The time ratio in each hash does not depend on tempo and the matcher searches for a scale, but frequency differences are hashed exactly. The two real tracks in the test suite do not match themselves when played 2 % faster, pitch included. See [#160](https://github.com/themankindproject/audiofp/issues/160).
+[^tempo]: The time ratio in each hash does not depend on tempo and the matcher searches for a scale, but frequency differences are hashed exactly. In the test suite, 10 s clips of 15 or 16 of the 17 tracks are found with the tempo changed by 2 or 5 % and the pitch kept, and none when the pitch moves too. See [#160](https://github.com/themankindproject/audiofp/issues/160).
 
 Perfect for:
 - Music identification ("what is this song?")

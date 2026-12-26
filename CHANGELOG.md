@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Internal
+
+- `tests/speed.rs` pins how many of 17 real tracks each matcher finds from a
+  10 s clip played 2 or 5 % slower or faster, with and without the pitch
+  moving, and checks 2 448 pairs of different tracks per matcher for false
+  matches. Panako finds 15 or 16 with the pitch kept and none when it moves.
+  `ROBUSTNESS.md` has the table.
+
 ## [0.4.9] - 2026-12-27
 
 No hash layout, wire format, frame rate, default threshold, error message or

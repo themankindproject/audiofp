@@ -143,6 +143,35 @@ fails them (pinned by `*_defaults_separate_all_pairs` in the same file).
 Score margins are ≥ 0.35 in all three matchers, so the defaults are not
 tuned to the corpus edge — they sit a wide margin from the first FP/FN.
 
+### Speed and tempo changes
+
+[`tests/speed.rs`](tests/speed.rs) plays a 10 s clip of each of the 17 catalog
+tracks slower and faster and matches it against the full track, with the default
+settings. *Speed* moves the pitch along, as on a record; *tempo* keeps it. The
+table gives how many of the 17 clips are found, at the right place:
+
+| Matcher | unchanged | speed −2 % | +2 % | −5 % | +5 % | tempo −2 % | +2 % | −5 % | +5 % |
+|---------|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Wang | 17 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Panako | 17 | 0 | 0 | 0 | 0 | 16 | 16 | 16 | 15 |
+| Haitsma | 17 | 14 | 1 | 0 | 0 | 17 | 17 | 2 | 5 |
+
+Panako copes with another tempo but not with another pitch, because its hash
+holds exact frequency differences. Haitsma copes with small changes, and with
+slower playback better than faster: its bands are a semitone wide, and in music
+tuned to A440 the notes lie nearer to the upper edge of theirs.
+[#160](https://github.com/themankindproject/audiofp/issues/160) has the plans
+for both.
+
+Every clip is also matched against the 16 other tracks. None of those 2 448
+pairs per matcher matches. The highest scores among them are 0.011 (Wang), 0.004
+(Panako) and 0.555 (Haitsma), against thresholds of 0.15, 0.15 and 0.65. The
+pairs come from 17 recordings, so they are not 2 448 independent trials.
+
+```bash
+cargo test --features all-codecs --test speed -- --nocapture --test-threads 1
+```
+
 ### Calibrated confidence (issue #136)
 
 Raw scores live in incompatible units per algorithm (landmark contrib
@@ -229,6 +258,7 @@ cargo test --test codec_roundtrip --test codec_extended --test real_audio_e2e --
 | `tests/codec_roundtrip.rs` | `codec_roundtrip` | Wang/Panako/Haitsma vs FLAC reference per codec |
 | `tests/codec_extended.rs` | `codec_extended` | AIFF, two-track ID, stereo, sample-rate ladder |
 | `tests/real_audio_e2e.rs` | `real_audio_e2e` | Segment matching, gain invariance, determinism, time-stretch, decoder edge cases |
+| `tests/speed.rs` | `speed` | Speed and tempo changes of 2 and 5 %, and rejection of other tracks, on the real-audio catalog |
 | `tests/robustness.rs` | `robustness` | Synthetic degradation (noise, fade, offset) without real codecs |
 
 ## Interpreting Results

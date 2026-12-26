@@ -1,10 +1,11 @@
 //! Signal degradations and fingerprint-overlap measures shared by the
-//! robustness tests (`real_audio`, `robustness`).
+//! robustness tests (`real_audio`, `robustness`, `speed`).
 #![allow(dead_code)]
 
 use std::collections::HashSet;
 
 use audiofp::classical::{Haitsma, Panako, Wang};
+use audiofp::dsp::resample::SincResampler;
 use audiofp::{Fingerprinter, SampleRate};
 
 /// Add uniform noise at the requested signal-to-noise ratio (dB).
@@ -44,6 +45,52 @@ pub fn lowpass(samples: &[f32], cutoff_normalised: f32) -> Vec<f32> {
             y
         })
         .collect()
+}
+
+/// Play `samples` `speed` times as fast, pitch moving along like a record,
+/// and resample from `sr` to `out_sr` in the same step.
+pub fn change_speed(samples: &[f32], sr: u32, speed: f64, out_sr: u32) -> Vec<f32> {
+    let played_at = (f64::from(sr) * speed).round() as u32;
+    SincResampler::new(played_at, out_sr).process(samples)
+}
+
+/// Make `samples` `tempo` times as fast and keep the pitch: overlap-add of
+/// 60 ms pieces, each moved by up to 12 ms to where it continues the last one
+/// best (WSOLA). No trigonometry, so it is the same on every platform.
+pub fn change_tempo(samples: &[f32], sr: u32, tempo: f64) -> Vec<f32> {
+    let hop = sr as usize * 30 / 1_000;
+    let reach = sr as usize * 12 / 1_000;
+    let mut out = Vec::with_capacity((samples.len() as f64 / tempo) as usize + hop);
+    // Where the last piece goes on in the input.
+    let mut next = 0;
+    for piece in 0.. {
+        let wanted = ((piece * hop) as f64 * tempo).round() as usize;
+        if wanted + reach + 2 * hop > samples.len() || next + hop > samples.len() {
+            break;
+        }
+        let goes_on = &samples[next..next + hop];
+        let mismatch = |start: usize| -> f32 {
+            let candidate = &samples[start..start + hop];
+            let diffs = goes_on.iter().zip(candidate).step_by(8);
+            diffs.map(|(a, b)| (a - b) * (a - b)).sum()
+        };
+        let best = |starts: &mut dyn Iterator<Item = usize>| {
+            starts
+                .map(|start| (mismatch(start), start))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .expect("the range is not empty")
+                .1
+        };
+        // Every fourth start, then the ones around the best of those.
+        let coarse = best(&mut (wanted.saturating_sub(reach)..=wanted + reach).step_by(4));
+        let start = best(&mut (coarse.saturating_sub(3)..=coarse + 3));
+        for (i, (old, new)) in goes_on.iter().zip(&samples[start..start + hop]).enumerate() {
+            let w = (i as f32 + 0.5) / hop as f32;
+            out.push(old * (1.0 - w) + new * w);
+        }
+        next = start + hop;
+    }
+    out
 }
 
 pub fn jaccard<T: std::hash::Hash + Eq>(a: &HashSet<T>, b: &HashSet<T>) -> f32 {
