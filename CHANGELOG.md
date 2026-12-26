@@ -150,6 +150,8 @@ peaks, 3.1 million hashes, offline and streamed, and marked audio).
 
 ### Internal
 
+- `rolling_max_2d_pooled`, deprecated and unused by the crate, lost its special
+  path for a half-width of 15. Its results are the same.
 - CI runs 15 jobs instead of 24 for the same checks: the goldens and the tests
   without default features moved into the test matrix, the three rustdoc jobs
   became one, and the separate MSRV job went, since every job builds with that
