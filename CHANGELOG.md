@@ -20,6 +20,11 @@ files at five rates), the fingerprints of 53 signals offline and streamed, 554
 index queries, the 1:1 matchers on a sample of those, and 11 816 watermark
 detections.
 
+The first two performance entries, on the crate's own FFT and the peak picker,
+were measured last, against the tree with all the other changes, in the same
+kind of binary. It gave the same bits for 588 synthetic signals (1.1 million
+peaks, 3.1 million hashes, offline and streamed, and marked audio).
+
 ### Fixed
 
 - **Damaged FLAC and Ogg files no longer pass as healthy.** When the checksum
@@ -35,6 +40,9 @@ detections.
 
 ### Added
 
+- **Bare-metal targets compile.** `--no-default-features`, with or without
+  `classical-watermark`, no longer needs a target that has `std`; CI checks
+  `thumbv7em-none-eabihf`. Nothing has been run on such a board yet.
 - **`fingerprint_batch_parallel_with`** loads each item on the worker that
   fingerprints it, so a batch of files needs one decoded buffer per thread
   instead of all of them at once. A failed load is that item's result.
@@ -47,8 +55,26 @@ detections.
   same peaks, so one analysis serves both, and peaks (at most 360 bytes per
   second) can be stored instead of hashes and rebuilt at any `fan_out`.
 
+### Changed
+
+- **`rustfft` is no longer a dependency** of the fingerprinters, the `dsp`
+  primitives or the classical watermark. The crate has its own power-of-two
+  FFT, which takes the steps of rustfft's scalar plan in the same order; tests
+  compare the two bit for bit at every length from 1 to 8 192. A build without
+  default features has 12 dependencies instead of 17, one with all codecs 35
+  instead of 40. (`neural` and `watermark` still bring rustfft in through
+  tract.)
+
 ### Performance
 
+- **Peaks are picked on power, and only peaks are converted to dB.** The picker
+  follows the few cells that lead their own row instead of computing the maximum
+  around every cell. Two powers so close that they could share a dB value are
+  still compared in dB. Together with the FFT below, Wang is 15 % faster
+  offline and 27 % faster streaming (32 % in pushes of 128 samples).
+- **The crate's own FFT works on eight butterflies at once for a single frame
+  too.** One-frame transforms take 27 % less time, embedding a QIM watermark
+  31 % less, a LogHost one 37 % less, and a Haitsma extract 9 % less.
 - **QIM watermark detection finishes early on a clear mark.** When a clip lies
   on one block grid throughout, it is decoded there without completing the
   alignment search: a 30 s clip that was never trimmed takes 8.6 ms instead of
@@ -93,6 +119,10 @@ detections.
 
 ### Memory
 
+- **A Wang or Panako extractor or stream holds about 68 KB less**: it keeps
+  one small set of row maxima instead of a window of the spectrogram and two
+  sets of maxima. Offline Wang goes from 179 to 112 KB, a stream from 215 to
+  146 KB.
 - **The indexes are smaller.** A hash that occurs once costs one table slot
   and nothing else, and longer posting lists share one allocation. On 4 000
   synthetic tracks of 30 s with a stop limit of 100: `WangIndex` 400 → 260 MB,
@@ -120,6 +150,13 @@ detections.
 
 ### Internal
 
+- CI runs 15 jobs instead of 24 for the same checks: the goldens and the tests
+  without default features moved into the test matrix, the three rustdoc jobs
+  became one, and the separate MSRV job went, since every job builds with that
+  version.
+- Tests that Wang and Panako had in two copies are written once, the WAV files
+  of the decoder tests come from one writer, and `tests/matching.rs`, which
+  repeated `tests/pipeline.rs`, is gone.
 - The benches moved to their own crate, `audiofp-benches`, so building the
   tests no longer builds criterion. Run them with
   `cargo bench -p audiofp-benches --bench extract`.

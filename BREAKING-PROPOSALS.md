@@ -24,23 +24,14 @@ newer one on the affected inputs.
 
 ### 1.1 A vectorised FFT
 
-Done without breaking anything: `dsp::lane_fft` runs rustfft's scalar plan on
-eight frames at once, so every value keeps its bits.
+Done without breaking anything: `dsp::fft` takes the steps of rustfft's scalar
+plan on eight frames at once, so every value keeps its bits.
 
 ### 1.2 Decibels only for peak candidates
 
-- **Now.** Every cell of the spectrogram is converted to dB, then the peak
-  picker compares dB values. The conversion is about a sixth of a Wang
-  extract.
-- **Change.** Pick peaks on power, which orders the same way, and convert
-  only the cells that survive.
-- **Breaks.** `log2` is monotonic but not injective in `f32`: two different
-  powers can round to the same dB value. Today those are a plateau, and every
-  cell of a plateau is a peak candidate; on power only the largest would be.
-  The peak set changes on inputs with such near-ties. An exact variant
-  (re-check near-ties in dB) is possible but complicated enough that it was
-  not attempted.
-- **Worth.** 10 to 15 % of extraction.
+Done without breaking anything: the picker compares powers and looks at the dB
+values only when two powers are within a few units in the last place, so cells
+that tie in dB still count as a plateau.
 
 ### 1.3 One dB path for the last cells of an offline extract
 

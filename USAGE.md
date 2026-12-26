@@ -438,8 +438,8 @@ Haitsma consumes band energies straight from the power spectrum (no dB step).
 
 Peaks are local maxima of the dB spectrogram under a
 `(2·15+1) × (2·15+1)` = **31×31** box (15 frames × 15 bins half-width),
-computed exactly as a 2-D rolling max (Lemire monotonic deque along each
-axis). A cell `(t, f)` survives iff:
+found exactly. (The code compares powers, which order the same way, and
+converts only the peaks to dB.) A cell `(t, f)` survives iff:
 
 ```text
 db[t][f] >  -50.0                    (min_anchor_mag_db)
@@ -1556,7 +1556,7 @@ fn mic_loop<S: ZeroAllocStreaming>(s: &mut S, chunks: &[Vec<f32>]) {
 
 Per-algorithm notes:
 
-- **Wang / Panako** share one `StreamCore` pipeline (rolling spectrogram +
+- **Wang / Panako** share one `StreamCore` pipeline (incremental peak picker +
   per-second buckets + per-anchor target lists). Warmup covers buffer growth
   plus pooled target/bucket buffers and Panako's pooled triplet heap.
 - **Haitsma** is a separate, simpler pipeline (STFT frame → band energies →
@@ -2428,8 +2428,8 @@ fn main() {
 - `target_per_sec > 0` keeps the top-K peaks per 1-second bucket
   (bucket = `floor(t_frame / frames_per_sec)`), ranked by magnitude
   descending then `(t, f)` ascending — deterministic. The cap is applied
-  while rows are processed, so memory is bounded by one row of candidates
-  plus `K` per second even on a flat plateau (every cell a candidate); the
+  while rows are processed, so memory is bounded by `neighborhood_t` rows of
+  candidates plus `K` per second even on a flat plateau (every cell a candidate); the
   result is identical to capping the complete candidate list.
 - Output sorted by `(t_frame, f_bin)`. The picker is `&mut self` and pools
   all scratch — reuse one instance per producing thread or put it behind a
@@ -2909,15 +2909,15 @@ fn fingerprint_here(samples: &[f32]) -> audiofp::Result<audiofp::classical::Wang
 
 | Module                | no_std status                                                       |
 | --------------------- | ------------------------------------------------------------------- |
-| `audiofp::dsp` / `classical` / `matching` / `serial` | host-only no_std (rustfft transitively reaches std; your crate itself is `#![no_std]`) |
+| `audiofp::dsp` / `classical` / `matching` / `serial` | `no_std + alloc`                                     |
 | `audiofp::io`         | requires a `std-*` codec feature or `all-codecs`                    |
 | `audiofp::neural` / `watermark` | require `std`                                              |
 | `audiofp::watermark::classical` | `classical-watermark` — FFT + `alloc` only, no `std` requirement |
 
-> **Bare-metal caveat.** `rustfft` (the STFT backend) transitively pulls
-> `num-traits` with `std`, so the no_std build runs on hosted targets where
-> dependencies may reach std even though *your* crate is `no_std`. True
-> Cortex-M support needs a `microfft`-backed FFT swap (on the roadmap).
+> **Bare metal.** No dependency of a `--no-default-features` build links
+> `std`, and CI compiles the crate for `thumbv7em-none-eabihf`. You supply the
+> global allocator. Nothing has been run or timed on such a board yet; a Wang
+> extractor keeps about 110 KB of tables and buffers on the heap.
 
 ---
 
@@ -2930,9 +2930,8 @@ fn fingerprint_here(samples: &[f32]) -> audiofp::Result<audiofp::classical::Wang
 - **Independent of CPU, OS, and build flags.** The DSP uses only
   correctly rounded float operations in a fixed order: no fused
   multiply-add, horizontal sums in a fixed lane order, math functions from
-  `libm` rather than the platform C library, and an FFT backend that is
-  fixed at compile time (rustfft's scalar planner — enabling rustfft's
-  SIMD features elsewhere in your dependency graph does not change it).
+  `libm` rather than the platform C library, and an FFT of the
+  crate's own that takes the same steps on every CPU.
   Verified bit-identical on x86_64 (SSE2 baseline, `x86-64-v3` with FMA
   and AVX2, and AVX-512), aarch64, and 32-bit ARM; CI re-checks x86_64
   with and without FMA, and aarch64, on every change. This covers the
