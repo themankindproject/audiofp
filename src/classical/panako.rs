@@ -812,70 +812,44 @@ impl crate::ZeroAllocStreaming for StreamingPanako {}
 mod tests {
     use super::*;
     use crate::SampleRate;
-    use crate::classical::testing::{chunk_sizes, landmark_shared_tests, synthetic_audio};
+    use crate::classical::testing::{chunk_sizes, frames, landmark_shared_tests, synthetic_audio};
     use alloc::vec;
 
     landmark_shared_tests!(Panako, StreamingPanako, PanakoConfig);
 
-    #[test]
-    fn nan_peak_floor_falls_back_to_the_default_floor() {
-        let audio = synthetic_audio(7, 40_000);
-        let nan = PanakoConfig {
-            min_anchor_mag_db: f32::NAN,
-            ..Default::default()
+    /// Targets lie 0 to 95 frames after their anchor.
+    const LAST_ZONE_FRAME: u32 = 95;
+    /// About a second and a half of anchors, at 30 a second.
+    const MAX_WAITING_ANCHORS: usize = 60;
+
+    fn sorted(mut hashes: Vec<PanakoHash>) -> Vec<PanakoHash> {
+        hashes.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
+        hashes
+    }
+
+    fn anchor(t_frame: u32, f_bin: u16) -> stream::PendingAnchor {
+        let peak = |t_frame, f_bin, mag| Peak {
+            t_frame,
+            f_bin,
+            _pad: 0,
+            mag,
         };
-        let expected = Panako::default()
-            .extract(&audio, SampleRate::HZ_8000)
-            .unwrap();
-        assert!(!expected.hashes.is_empty(), "fixture must produce hashes");
-        let actual = Panako::new(nan.clone())
-            .extract(&audio, SampleRate::HZ_8000)
-            .unwrap();
-        assert_eq!(actual.hashes, expected.hashes);
-
-        let mut default_stream = StreamingPanako::default();
-        let mut nan_stream = StreamingPanako::new(nan);
-        let mut a = default_stream.push(&audio).unwrap();
-        a.extend(default_stream.flush_complete().unwrap());
-        let mut b = nan_stream.push(&audio).unwrap();
-        b.extend(nan_stream.flush_complete().unwrap());
-        assert!(!a.is_empty());
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn rejects_wrong_sample_rate() {
-        let mut fp = Panako::default();
-        let samples = vec![0.0_f32; 16_000];
-
-        match fp.extract(&samples, SampleRate::HZ_16000) {
-            Err(AfpError::UnsupportedSampleRate(16_000)) => {}
-            other => panic!("expected UnsupportedSampleRate, got {other:?}"),
+        // A triplet takes two targets.
+        stream::PendingAnchor {
+            peak: peak(t_frame, f_bin, 1.0),
+            targets: vec![
+                peak(t_frame + 10, f_bin + 2, 0.9),
+                peak(t_frame + 11, f_bin + 3, 0.8),
+            ],
         }
     }
 
-    #[test]
-    fn rejects_short_audio() {
-        let mut fp = Panako::default();
-        let samples = vec![0.0_f32; 8_000];
-
-        match fp.extract(&samples, SampleRate::HZ_8000) {
-            Err(AfpError::AudioTooShort {
-                needed: 16_000,
-                got: 8_000,
-            }) => {}
-            other => panic!("expected AudioTooShort, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn silence_gives_empty_fingerprint() {
-        let mut fp = Panako::default();
-        let samples = vec![0.0_f32; 8_000 * 3];
-
-        let fpr = fp.extract(&samples, SampleRate::HZ_8000).unwrap();
-        assert_eq!(fpr.frames_per_sec, 62.5);
-        assert!(fpr.hashes.is_empty());
+    fn emit_finalized(s: &mut StreamingPanako) {
+        s.core.emitted.clear();
+        s.core.emit_finalized_anchors(s.peak_cfg(), |a, c, o| {
+            let (heap, scratch) = (&mut s.emit_heap, &mut s.emit_scratch);
+            StreamingPanako::emit_anchor(a, c, o, heap, scratch)
+        });
     }
 
     #[test]
@@ -901,30 +875,6 @@ mod tests {
         for w in fpr.hashes.windows(2) {
             assert!((w[0].t_anchor, w[0].t_b, w[0].t_c) <= (w[1].t_anchor, w[1].t_b, w[1].t_c));
         }
-    }
-
-    #[test]
-    fn extraction_is_deterministic() {
-        let samples = synthetic_audio(0xDEAD, 8_000 * 4);
-
-        let mut fp1 = Panako::default();
-        let f1 = fp1.extract(&samples, SampleRate::HZ_8000).unwrap();
-
-        let mut fp2 = Panako::default();
-        let f2 = fp2.extract(&samples, SampleRate::HZ_8000).unwrap();
-
-        assert_eq!(f1.hashes, f2.hashes);
-    }
-
-    #[test]
-    fn different_signals_diverge() {
-        let a = synthetic_audio(0x1111, 8_000 * 3);
-        let b = synthetic_audio(0x2222, 8_000 * 3);
-
-        let mut fp = Panako::default();
-        let fa = fp.extract(&a, SampleRate::HZ_8000).unwrap();
-        let fb = fp.extract(&b, SampleRate::HZ_8000).unwrap();
-        assert_ne!(fa.hashes, fb.hashes);
     }
 
     #[test]
@@ -995,40 +945,6 @@ mod tests {
         let dbc = ((h >> 7) & 0xFF) as u8 as i8;
         assert_eq!(dab as i32, 127); // clamped
         assert_eq!(dbc as i32, -127); // clamped
-    }
-
-    #[test]
-    fn streaming_latency_matches_lookahead() {
-        let s = StreamingPanako::default();
-        // (96 + 15 + 63) frames * 128 / 8000 * 1000 = 2784 ms.
-        assert_eq!(s.latency_ms(), 2_784);
-    }
-
-    #[test]
-    fn streaming_silence_emits_nothing() {
-        let mut s = StreamingPanako::default();
-        let zeros = vec![0.0_f32; 8_000 * 4];
-        assert!(s.push(&zeros).unwrap().is_empty());
-        assert!(s.flush().unwrap().is_empty());
-    }
-
-    #[test]
-    fn streaming_flush_is_idempotent() {
-        // `StreamingFingerprinter::flush` lifecycle contract: a second
-        // flush after the stream is drained returns nothing. Pins the
-        // `IncrementalPeakDetector` emitted-row cursor at the Panako
-        // public API (shared StreamCore with Wang).
-        let mut s = StreamingPanako::default();
-        let samples = synthetic_audio(0x2D2D, 8_000 * 3);
-        let _ = s.push(&samples).unwrap();
-        let first = s.flush().unwrap();
-        let second = s.flush().unwrap();
-        assert!(
-            second.is_empty(),
-            "second flush returned {} frames after {} in the first",
-            second.len(),
-            first.len(),
-        );
     }
 
     #[test]
@@ -1194,211 +1110,6 @@ mod tests {
         assert!(beta <= 1, "beta should saturate near 0, got {beta}");
     }
 
-    #[test]
-    fn streaming_offline_equivalence() {
-        let samples = synthetic_audio(0xBEEF, 8_000 * 6);
-
-        let mut offline = Panako::default();
-        let off = offline.extract(&samples, SampleRate::HZ_8000).unwrap();
-
-        let mut streaming = StreamingPanako::default();
-        let mut online: Vec<PanakoHash> = Vec::new();
-        let mut cursor = 0;
-        for n in chunk_sizes(0xCAFE, samples.len(), 4_000) {
-            let end = cursor + n;
-            online.extend(
-                streaming
-                    .push(&samples[cursor..end])
-                    .unwrap()
-                    .into_iter()
-                    .map(|(_, h)| h),
-            );
-            cursor = end;
-        }
-        online.extend(streaming.flush().unwrap().into_iter().map(|(_, h)| h));
-
-        let mut a = off.hashes;
-        let mut b = online;
-        a.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
-        b.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
-        assert_eq!(a.len(), b.len(), "hash count mismatch");
-        assert_eq!(a, b, "hash sequences differ");
-    }
-
-    #[test]
-    fn streaming_state_stays_bounded_under_long_input() {
-        // Same shape as the Wang invariant test: 30 s of audio in
-        // 256-sample chunks, peak-tracked ceilings on every buffer.
-        let secs = 30usize;
-        let samples = synthetic_audio(11, SR as usize * secs);
-        let chunk = 256usize;
-
-        let mut s = StreamingPanako::default();
-        // One waiting candidate per box of the picker, across the spectrum.
-        let max_waiting = (N_FFT / 2 + 1).div_ceil(PEAK_NEIGHBOURHOOD + 1);
-
-        let mut peak_carry = 0usize;
-        let mut peak_waiting = 0usize;
-        let mut peak_bucket_pending = 0usize;
-        let mut peak_anchors = 0usize;
-
-        let mut start = 0usize;
-        while start < samples.len() {
-            let end = (start + chunk).min(samples.len());
-            let _ = s.push(&samples[start..end]).unwrap();
-            peak_carry = peak_carry.max(s.core.sample_carry.len());
-            peak_waiting = peak_waiting.max(s.core.scan.n_waiting());
-            peak_bucket_pending = peak_bucket_pending.max(s.core.bucket_pending.len());
-            peak_anchors = peak_anchors.max(s.core.pending_anchors.len());
-
-            assert!(s.core.sample_carry.len() < N_FFT);
-            assert!(s.core.scan.n_waiting() <= max_waiting);
-            start = end;
-        }
-
-        // target_zone_t=96 frames ≈ 1.54 s of bucket coverage at 62.5
-        // fps; peaks_per_sec=30 → ~46 anchors at peak.
-        assert!(peak_waiting > 0, "no candidate ever waited");
-        assert!(peak_carry < N_FFT, "peak_carry {peak_carry}");
-        assert!(
-            peak_bucket_pending <= 3,
-            "bucket_pending peaked at {peak_bucket_pending} (steady state should be ≤ 2)",
-        );
-        assert!(
-            peak_anchors <= 60,
-            "pending_anchors peaked at {peak_anchors} (expected ≤ 60)",
-        );
-
-        let _ = s.flush().unwrap();
-        assert_eq!(s.core.bucket_pending.len(), 0);
-        assert_eq!(s.core.pending_anchors.len(), 0);
-    }
-
-    // Direct unit tests for `emit_finalized_anchors`.
-    //
-    // Same re-queue invariant as the wang.rs counterpart. See the
-    // comment block there for motivation; this is the Panako
-    // mirror. Panako's `last_target_frame = t + (target_zone_t - 1)`
-    // (strict `dt < target_zone_t`).
-
-    fn panako_anchor_with_target(
-        t_frame: u32,
-        f_bin: u16,
-        target_t: u32,
-        target_f: u16,
-    ) -> stream::PendingAnchor {
-        // Two targets so that the triplet emission (which iterates over
-        // `(b, c)` pairs) produces at least one hash.
-        stream::PendingAnchor {
-            peak: Peak {
-                t_frame,
-                f_bin,
-                _pad: 0,
-                mag: 1.0,
-            },
-            targets: vec![
-                Peak {
-                    t_frame: target_t,
-                    f_bin: target_f,
-                    _pad: 0,
-                    mag: 0.9,
-                },
-                Peak {
-                    t_frame: target_t + 1,
-                    f_bin: target_f + 1,
-                    _pad: 0,
-                    mag: 0.8,
-                },
-            ],
-        }
-    }
-
-    /// Bucket index for a frame at the Panako default rate
-    /// (`FRAMES_PER_SEC = 62.5`).
-    fn panako_bucket_of(t_frame: u32) -> i64 {
-        (t_frame as f32 / FRAMES_PER_SEC) as i64
-    }
-
-    #[test]
-    fn panako_emit_finalized_anchors_emits_all_when_zones_covered() {
-        // Three anchors, all of whose target zones are covered.
-        // Panako default `target_zone_t = 96` → last_target_frame
-        // = t_frame + 95.
-        let mut s = StreamingPanako::default();
-        // t=0 → last target frame 95 → bucket 1
-        s.core
-            .pending_anchors
-            .push_back(panako_anchor_with_target(0, 10, 10, 12));
-        // t=5 → last target frame 100 → bucket 1
-        s.core
-            .pending_anchors
-            .push_back(panako_anchor_with_target(5, 20, 15, 22));
-        // t=100 → last target frame 195 → bucket 3
-        s.core
-            .pending_anchors
-            .push_back(panako_anchor_with_target(100, 30, 110, 32));
-        s.core.last_finalized_bucket = panako_bucket_of(195);
-
-        s.core.emitted.clear();
-        s.core.emit_finalized_anchors(s.peak_cfg(), |a, c, o| {
-            let (heap, scratch) = (&mut s.emit_heap, &mut s.emit_scratch);
-            StreamingPanako::emit_anchor(a, c, o, heap, scratch)
-        });
-        assert_eq!(s.core.emitted.len(), 3);
-        assert!(s.core.pending_anchors.is_empty());
-    }
-
-    #[test]
-    fn panako_emit_finalized_anchors_re_queues_unfinalised() {
-        // Two anchors; only the first is covered. The second must
-        // remain in `pending_anchors` after the emit.
-        let mut s = StreamingPanako::default();
-        s.core
-            .pending_anchors
-            .push_back(panako_anchor_with_target(0, 10, 10, 12));
-        s.core
-            .pending_anchors
-            .push_back(panako_anchor_with_target(100, 30, 110, 32));
-        // Only cover bucket 1 (last target frame ≤ 95).
-        s.core.last_finalized_bucket = 1;
-
-        s.core.emitted.clear();
-        s.core.emit_finalized_anchors(s.peak_cfg(), |a, c, o| {
-            let (heap, scratch) = (&mut s.emit_heap, &mut s.emit_scratch);
-            StreamingPanako::emit_anchor(a, c, o, heap, scratch)
-        });
-        assert_eq!(s.core.emitted.len(), 1);
-        assert_eq!(s.core.pending_anchors.len(), 1);
-        assert_eq!(s.core.pending_anchors.front().unwrap().peak.t_frame, 100);
-    }
-
-    #[test]
-    fn panako_emit_finalized_anchors_idempotent_under_repeated_calls() {
-        // With one anchor covered, two consecutive calls must emit
-        // the same hashes (no double-emit, no lost anchor).
-        let mut s = StreamingPanako::default();
-        s.core
-            .pending_anchors
-            .push_back(panako_anchor_with_target(0, 10, 10, 12));
-        s.core.last_finalized_bucket = panako_bucket_of(95);
-
-        s.core.emitted.clear();
-        s.core.emit_finalized_anchors(s.peak_cfg(), |a, c, o| {
-            let (heap, scratch) = (&mut s.emit_heap, &mut s.emit_scratch);
-            StreamingPanako::emit_anchor(a, c, o, heap, scratch)
-        });
-        let first_len = s.core.emitted.len();
-        s.core.emitted.clear();
-        s.core.emit_finalized_anchors(s.peak_cfg(), |a, c, o| {
-            let (heap, scratch) = (&mut s.emit_heap, &mut s.emit_scratch);
-            StreamingPanako::emit_anchor(a, c, o, heap, scratch)
-        });
-        let second_len = s.core.emitted.len();
-        assert_eq!(first_len, 1);
-        assert_eq!(second_len, 0);
-        assert!(s.core.pending_anchors.is_empty());
-    }
-
     // Public API contract pins. See wang.rs for motivation.
 
     #[test]
@@ -1407,98 +1118,13 @@ mod tests {
         assert_eq!(fp.name(), "panako-v2");
         assert_eq!(fp.required_sample_rate(), SampleRate::HZ_8000);
         assert_eq!(fp.min_samples(), 16_000);
-
-        let s = StreamingPanako::default();
-        assert_eq!(s.latency_ms(), 2_784);
-    }
-
-    // ── Backward-compat (& forward-safe) constructor clamping tests ──
-
-    #[test]
-    fn default_config_is_unchanged_by_guard_clamps() {
-        let fp = Panako::default();
         assert_eq!(fp.config().fan_out, 5);
         assert_eq!(fp.config().target_zone_t, 96);
         assert_eq!(fp.config().peaks_per_sec, 30);
-    }
 
-    #[test]
-    fn zero_target_zone_is_clamped_to_one_not_underflow() {
-        let cfg = PanakoConfig {
-            target_zone_t: 0,
-            fan_out: 0,
-            ..PanakoConfig::default()
-        };
-        let fp = Panako::new(cfg);
-        assert_eq!(fp.config().target_zone_t, 1);
-        assert_eq!(fp.config().fan_out, 1);
-    }
-
-    #[test]
-    fn streaming_default_config_is_unchanged_by_guard_clamps() {
+        // (96 target zone + 15 picker + 63 bucket) frames of 128 / 8000 s.
         let s = StreamingPanako::default();
-        let cfg = s.config();
-        assert_eq!(cfg.fan_out, 5);
-        assert_eq!(cfg.target_zone_t, 96);
-        assert_eq!(cfg.peaks_per_sec, 30);
-    }
-
-    #[test]
-    fn streaming_reset_clears_all_state() {
-        let mut s = StreamingPanako::default();
-        let samples = synthetic_audio(0xFEED, 8_000 * 5);
-        let before = s.push(&samples).unwrap();
-        assert!(!before.is_empty(), "should produce hashes");
-
-        s.reset();
-        assert!(s.push(&[]).unwrap().is_empty(), "reset should clear state");
-        let after_reset = s.push(&samples).unwrap();
-        assert!(!after_reset.is_empty());
-        assert_eq!(
-            before, after_reset,
-            "reset+replay must produce identical hashes"
-        );
-    }
-
-    // ── Performance regression: zero-alloc push_with contract ──
-
-    #[test]
-    fn push_with_matches_push_output_count() {
-        let mut a = StreamingPanako::default();
-        let mut b = StreamingPanako::default();
-        let samples = synthetic_audio(0xABCD, 8_000 * 5);
-
-        let via_push = a.push(&samples).unwrap();
-        let mut via_cb: Vec<(TimestampMs, PanakoHash)> = Vec::new();
-        let n = b.push_with(&samples, |t, f| via_cb.push((t, *f))).unwrap();
-        let via_flush = b.flush().unwrap();
-        let flush_len = via_flush.len();
-        via_cb.extend(via_flush);
-
-        let mut all_via_push = via_push;
-        all_via_push.extend(a.flush().unwrap());
-
-        assert_eq!(n + flush_len, all_via_push.len());
-        assert_eq!(
-            via_cb, all_via_push,
-            "push_with must emit exactly what push+flush emits"
-        );
-    }
-
-    #[test]
-    fn flush_with_matches_flush_output() {
-        let mut a = StreamingPanako::default();
-        let mut b = StreamingPanako::default();
-        let samples = synthetic_audio(0xF00D, 8_000 * 5);
-        let _ = a.push(&samples).unwrap();
-        let _ = b.push(&samples).unwrap();
-
-        let via_flush = a.flush().unwrap();
-        let mut via_cb: Vec<(TimestampMs, PanakoHash)> = Vec::new();
-        let n = b.flush_with(|t, f| via_cb.push((t, *f))).unwrap();
-
-        assert_eq!(n, via_flush.len());
-        assert_eq!(via_cb, via_flush);
+        assert_eq!(s.latency_ms(), 2_784);
     }
 
     #[test]
@@ -1529,68 +1155,5 @@ mod tests {
             actual.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
             assert_eq!(actual, expected, "chunk={chunk}");
         }
-    }
-
-    // ── OOM protection: max_input_samples enforcement ──
-
-    #[test]
-    fn input_larger_than_max_is_rejected() {
-        let cfg = PanakoConfig {
-            max_input_samples: Some(1_000),
-            ..PanakoConfig::default()
-        };
-        let mut fp = Panako::new(cfg);
-        let samples = vec![0.0_f32; 2_000];
-
-        let err = fp.extract(&samples, SampleRate::HZ_8000).unwrap_err();
-        assert!(matches!(err, AfpError::InputTooLarge { .. }));
-    }
-
-    // ── Progress callback tests ──
-
-    #[test]
-    fn legacy_flush_fewer_hashes_than_offline_at_18000_samples() {
-        let samples = synthetic_audio(0xF01, 18_000);
-        let mut offline = Panako::default();
-        let off = offline.extract(&samples, SampleRate::HZ_8000).unwrap();
-
-        let mut streaming = StreamingPanako::default();
-        let mut legacy: Vec<PanakoHash> = streaming
-            .push(&samples)
-            .unwrap()
-            .into_iter()
-            .map(|(_, h)| h)
-            .collect();
-        legacy.extend(streaming.flush().unwrap().into_iter().map(|(_, h)| h));
-
-        assert!(legacy.len() < off.hashes.len());
-    }
-
-    #[test]
-    fn flush_complete_matches_offline_at_18000_samples() {
-        let samples = synthetic_audio(0xF01, 18_000);
-        let mut offline = Panako::default();
-        let off = offline.extract(&samples, SampleRate::HZ_8000).unwrap();
-
-        let mut streaming = StreamingPanako::default();
-        let mut online: Vec<PanakoHash> = streaming
-            .push(&samples)
-            .unwrap()
-            .into_iter()
-            .map(|(_, h)| h)
-            .collect();
-        online.extend(
-            streaming
-                .flush_complete()
-                .unwrap()
-                .into_iter()
-                .map(|(_, h)| h),
-        );
-
-        let mut a = off.hashes;
-        let mut b = online;
-        a.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
-        b.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
-        assert_eq!(a, b);
     }
 }

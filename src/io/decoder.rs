@@ -1155,43 +1155,68 @@ mod tests {
         }
     }
 
+    /// A path for a temporary file that no other test uses.
+    #[cfg(any(
+        feature = "std-wav",
+        feature = "std-mp3",
+        feature = "std-flac",
+        feature = "std-ogg"
+    ))]
+    fn temp_path(ext: &str) -> std::path::PathBuf {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("audiofp-decoder-{}-{n}.{ext}", std::process::id()))
+    }
+
     #[cfg(feature = "std-wav")]
     mod wav_tests {
         use super::*;
         use core::f32::consts::PI;
 
-        fn write_test_wav(channels: u16, sr: u32, len: usize) -> std::path::PathBuf {
-            // Counter ensures each test gets a unique path so parallel runs
-            // don't clobber each other.
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "audiofp-decoder-test-{}-{}-{}-{}-{}.wav",
-                std::process::id(),
-                channels,
-                sr,
-                len,
-                n,
-            ));
-            let spec = hound::WavSpec {
-                channels,
-                sample_rate: sr,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            };
+        /// Write a WAV file of interleaved `samples`.
+        fn write_wav<S: hound::Sample>(
+            spec: hound::WavSpec,
+            samples: impl IntoIterator<Item = S>,
+        ) -> std::path::PathBuf {
+            let path = temp_path("wav");
             let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-            let amp = (i16::MAX as f32) * 0.5;
-            for i in 0..len {
-                // 440 Hz tone on every channel (mono on every channel for
-                // multichannel files = identical channels, downmix is identity).
-                let s = libm::sinf(2.0 * PI * 440.0 * i as f32 / sr as f32) * amp;
-                for _c in 0..channels {
-                    writer.write_sample(s as i16).unwrap();
-                }
+            for sample in samples {
+                writer.write_sample(sample).unwrap();
             }
             writer.finalize().unwrap();
             path
+        }
+
+        fn int_spec(channels: u16, sample_rate: u32, bits_per_sample: u16) -> hound::WavSpec {
+            hound::WavSpec {
+                channels,
+                sample_rate,
+                bits_per_sample,
+                sample_format: hound::SampleFormat::Int,
+            }
+        }
+
+        fn float_spec(channels: u16, sample_rate: u32) -> hound::WavSpec {
+            hound::WavSpec {
+                sample_format: hound::SampleFormat::Float,
+                ..int_spec(channels, sample_rate, 32)
+            }
+        }
+
+        /// `len` frames of a full-scale 440 Hz tone, the same on every channel
+        /// so that the downmix changes nothing.
+        fn tone(channels: u16, sr: u32, len: usize) -> impl Iterator<Item = f32> {
+            (0..len).flat_map(move |i| {
+                let s = libm::sinf(2.0 * PI * 440.0 * i as f32 / sr as f32);
+                (0..channels).map(move |_| s)
+            })
+        }
+
+        fn write_test_wav(channels: u16, sr: u32, len: usize) -> std::path::PathBuf {
+            let amp = (i16::MAX as f32) * 0.5;
+            let samples = tone(channels, sr, len).map(|s| (s * amp) as i16);
+            write_wav(int_spec(channels, sr, 16), samples)
         }
 
         /// A WAV read through a FIFO must decode to what the file itself
@@ -1347,31 +1372,10 @@ mod tests {
         }
 
         fn write_test_wav_float(channels: u16, sr: u32, len: usize) -> std::path::PathBuf {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "audiofp-decoder-float-{}-{}-{}-{}.wav",
-                std::process::id(),
-                channels,
-                sr,
-                n,
-            ));
-            let spec = hound::WavSpec {
-                channels,
-                sample_rate: sr,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            };
-            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-            for i in 0..len {
-                let s = libm::sinf(2.0 * PI * 440.0 * i as f32 / sr as f32) * 0.5;
-                for _c in 0..channels {
-                    writer.write_sample(s).unwrap();
-                }
-            }
-            writer.finalize().unwrap();
-            path
+            write_wav(
+                float_spec(channels, sr),
+                tone(channels, sr, len).map(|s| s * 0.5),
+            )
         }
 
         #[test]
@@ -1470,38 +1474,11 @@ mod tests {
         /// WAV header is 44 bytes for standard PCM; corrupting bytes well
         /// past that ensures we hit the data region, not the header.
         fn write_corrupt_wav(sr: u32, len: usize) -> std::path::PathBuf {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "audiofp-decoder-corrupt-{}-{}-{}.wav",
-                std::process::id(),
-                sr,
-                n,
-            ));
-            let spec = hound::WavSpec {
-                channels: 1,
-                sample_rate: sr,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            };
-            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-            let amp = (i16::MAX as f32) * 0.5;
-            for i in 0..len {
-                let s = libm::sinf(2.0 * PI * 440.0 * i as f32 / sr as f32) * amp;
-                writer.write_sample(s as i16).unwrap();
-            }
-            writer.finalize().unwrap();
-
-            // Corrupt a few bytes in the middle of the data section.
-            // For a 16-bit mono WAV, data starts at byte 44. Corrupt a
-            // chunk in the middle of the file.
-            let file_len = std::fs::metadata(&path).unwrap().len() as usize;
+            let path = write_test_wav(1, sr, len);
+            // The data of a 16-bit mono WAV starts at byte 44.
             let mut bytes = std::fs::read(&path).unwrap();
-            let mid = file_len / 2;
-            for i in 0..core::cmp::min(64, file_len - mid) {
-                bytes[mid + i] = 0xFF;
-            }
+            let mid = bytes.len() / 2;
+            bytes[mid..].iter_mut().take(64).for_each(|b| *b = 0xFF);
             std::fs::write(&path, &bytes).unwrap();
             path
         }
@@ -1853,26 +1830,7 @@ mod tests {
         }
 
         fn write_truncated_wav() -> std::path::PathBuf {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "audiofp-decoder-truncated-{}-{}.wav",
-                std::process::id(),
-                n,
-            ));
-            let spec = hound::WavSpec {
-                channels: 1,
-                sample_rate: 8_000,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            };
-            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-            for i in 0..1152 {
-                let s = libm::sinf(2.0 * PI * 440.0 * i as f32 / 8_000.0) * 0.5;
-                writer.write_sample((s * i16::MAX as f32) as i16).unwrap();
-            }
-            writer.finalize().unwrap();
+            let path = write_test_wav(1, 8_000, 1152);
             let mut bytes = std::fs::read(&path).unwrap();
             let declared_data = 8000u32;
             bytes[40..44].copy_from_slice(&declared_data.to_le_bytes());
@@ -1883,25 +1841,7 @@ mod tests {
         }
 
         fn write_float_max_stereo_wav() -> std::path::PathBuf {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "audiofp-decoder-floatmax-{}-{}.wav",
-                std::process::id(),
-                n,
-            ));
-            let spec = hound::WavSpec {
-                channels: 2,
-                sample_rate: 8_000,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            };
-            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
-            writer.write_sample(f32::MAX).unwrap();
-            writer.write_sample(f32::MAX).unwrap();
-            writer.finalize().unwrap();
-            path
+            write_wav(float_spec(2, 8_000), [f32::MAX, f32::MAX])
         }
 
         fn write_test_wav_bits(
@@ -1910,34 +1850,9 @@ mod tests {
             len: usize,
             bits: u16,
         ) -> std::path::PathBuf {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "audiofp-decoder-bits-{}-{}-{}-{}-{}.wav",
-                std::process::id(),
-                channels,
-                sr,
-                bits,
-                n,
-            ));
-            let spec = hound::WavSpec {
-                channels,
-                sample_rate: sr,
-                bits_per_sample: bits,
-                sample_format: hound::SampleFormat::Int,
-            };
-            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
             let max = (1_i64 << (bits - 1)) - 1;
-            for i in 0..len {
-                let s = libm::sinf(2.0 * PI * 440.0 * i as f32 / sr as f32);
-                let sample = (s * max as f32 * 0.5) as i32;
-                for _c in 0..channels {
-                    writer.write_sample(sample).unwrap();
-                }
-            }
-            writer.finalize().unwrap();
-            path
+            let samples = tone(channels, sr, len).map(|s| (s * max as f32 * 0.5) as i32);
+            write_wav(int_spec(channels, sr, bits), samples)
         }
 
         fn write_physically_truncated_wav() -> std::path::PathBuf {
@@ -2012,14 +1927,7 @@ mod tests {
         }
 
         fn write_overflow_channel_wav_header() -> std::path::PathBuf {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "audiofp-decoder-overflow-{}-{}.wav",
-                std::process::id(),
-                n,
-            ));
+            let path = temp_path("wav");
             let bytes: [u8; 44] = [
                 b'R', b'I', b'F', b'F', 36, 0, 0, 0, b'W', b'A', b'V', b'E', b'f', b'm', b't',
                 b' ', 16, 0, 0, 0, 1, 0, 0xFF, 0xFF, 0x40, 0x1F, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0,
@@ -2036,14 +1944,7 @@ mod tests {
     /// killing the decode. Only used by the `std-mp3`-gated test below.
     #[cfg(feature = "std-mp3")]
     fn write_corrupt_mp3() -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "audiofp-decoder-corrupt-mp3-{}-{}.mp3",
-            std::process::id(),
-            n,
-        ));
+        let path = temp_path("mp3");
         let bytes = std::fs::read("tests/assets/freak.mp3").unwrap();
         let mut damaged = bytes.clone();
         // Middle of the file: past ID3/tags, inside audio frames. Fill
@@ -2109,10 +2010,7 @@ mod tests {
     /// Decode `bytes` leniently and strictly.
     #[cfg(any(feature = "std-flac", feature = "std-ogg"))]
     fn decode_bytes(bytes: &[u8], ext: &str) -> (DecodeReport, Result<(Vec<f32>, u32)>) {
-        static COUNTER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let mut path = std::env::temp_dir();
-        path.push(format!("audiofp-damaged-{}-{n}.{ext}", std::process::id()));
+        let path = temp_path(ext);
         std::fs::write(&path, bytes).unwrap();
         let report = decode_to_mono_report(&path, DecodeLimits::default());
         let strict = decode_to_mono_limited(&path, DecodeLimits::default().strict());

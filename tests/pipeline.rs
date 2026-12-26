@@ -63,7 +63,8 @@ fn pipeline_self_match_haitsma() {
     let pcm = audio_gen::resample_48k_to_5k(&audio);
     let mut h = Haitsma::default();
     let fp = h.extract(&pcm, SampleRate::HZ_5000).unwrap();
-    assert!(!fp.frames.is_empty(), "must have frames");
+    // More than 512 frames, so the matcher takes its lookup-table path.
+    assert!(fp.frames.len() > 512, "only {} frames", fp.frames.len());
 
     let matcher = HaitsmaMatcher::new(HaitsmaMatchConfig {
         min_overlap_frames: 64,
@@ -90,6 +91,7 @@ fn pipeline_self_match_panako() {
     let matcher = PanakoMatcher::new(PanakoMatchConfig::default());
     let res = matcher.match_one(&fp, &fp);
     assert!(res.is_match, "Panako self-match must be positive: {res:?}");
+    assert!(res.score > 0.3, "score too low: {}", res.score);
     assert_eq!(res.offset.frames, 0);
     assert!(
         (res.time_scale - 1.0).abs() < 0.2,
@@ -122,6 +124,27 @@ fn pipeline_offset_recovery_wang() {
         res.offset.frames
     );
     assert_eq!(res.offset.ms, 4_000);
+}
+
+/// A query that starts before the reference has a negative offset.
+#[test]
+fn pipeline_offset_recovery_wang_with_lead_in() {
+    let audio = audio_gen::percussion(123, 8.0);
+    let pcm = audio_gen::resample_48k_to_8k(&audio);
+    let mut w = Wang::default();
+    let reference = w.extract(&pcm, SampleRate::HZ_8000).unwrap();
+
+    // Two seconds of silence are exactly 125 frames, so the one-second
+    // buckets of the peak picker stay aligned.
+    let mut shifted = vec![0.0_f32; 2 * 8_000];
+    shifted.extend_from_slice(&pcm);
+    let query = w.extract(&shifted, SampleRate::HZ_8000).unwrap();
+
+    let matcher = WangMatcher::new(WangMatchConfig::default());
+    let res = matcher.match_one(&query, &reference);
+    assert!(res.is_match, "offset match must be positive: {res:?}");
+    assert_eq!(res.offset.frames, -125);
+    assert_eq!(res.offset.ms, -2_000);
 }
 
 #[test]

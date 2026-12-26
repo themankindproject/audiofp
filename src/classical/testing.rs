@@ -3,28 +3,21 @@
 use alloc::vec::Vec;
 use core::f32::consts::PI;
 
+use crate::TimestampMs;
+
 /// Two-tone (880 Hz + 1320 Hz at 8 kHz) with low-amplitude xorshift32
 /// noise: stable across runs, rich enough to produce many peaks.
 pub(crate) fn synthetic_audio(seed: u32, len: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(len);
-    let mut x: u32 = seed.max(1);
-    for n in 0..len {
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        let noise = ((x as i32 as f32) / (i32::MAX as f32)) * 0.05;
-        let t = n as f32 / 8_000.0;
-        let s = 0.5 * libm::sinf(2.0 * PI * 880.0 * t)
-            + 0.3 * libm::sinf(2.0 * PI * 1320.0 * t)
-            + noise;
-        out.push(s);
-    }
-    out
+    two_tones(seed, len, 8_000.0, [880.0, 1320.0])
 }
 
 /// Haitsma's 5 kHz variant: 600 Hz + 1200 Hz tones (inside the 300-2000 Hz
 /// band range) with the same noise generator.
 pub(crate) fn synthetic_audio_5k(seed: u32, len: usize) -> Vec<f32> {
+    two_tones(seed, len, 5_000.0, [600.0, 1200.0])
+}
+
+fn two_tones(seed: u32, len: usize, rate: f32, [low, high]: [f32; 2]) -> Vec<f32> {
     let mut out = Vec::with_capacity(len);
     let mut x: u32 = seed.max(1);
     for n in 0..len {
@@ -32,13 +25,17 @@ pub(crate) fn synthetic_audio_5k(seed: u32, len: usize) -> Vec<f32> {
         x ^= x >> 17;
         x ^= x << 5;
         let noise = ((x as i32 as f32) / (i32::MAX as f32)) * 0.05;
-        let t = n as f32 / 5_000.0;
-        let s = 0.5 * libm::sinf(2.0 * PI * 600.0 * t)
-            + 0.3 * libm::sinf(2.0 * PI * 1200.0 * t)
-            + noise;
+        let t = n as f32 / rate;
+        let s =
+            0.5 * libm::sinf(2.0 * PI * low * t) + 0.3 * libm::sinf(2.0 * PI * high * t) + noise;
         out.push(s);
     }
     out
+}
+
+/// The fingerprint frames a `push` or a flush returned, without their times.
+pub(crate) fn frames<T>(emitted: crate::Result<Vec<(TimestampMs, T)>>) -> impl Iterator<Item = T> {
+    emitted.unwrap().into_iter().map(|(_, frame)| frame)
 }
 
 /// xorshift32 → split into deterministic pseudo-random chunk sizes.
@@ -57,10 +54,18 @@ pub(crate) fn chunk_sizes(seed: u32, total: usize, max_chunk: usize) -> Vec<usiz
     out
 }
 
-/// Tests that are textually identical for the Wang and Panako landmark
-/// extractors once the types are substituted. Invoke inside a `tests`
-/// module that has `super::*`, `SampleRate`, `alloc::vec` and
-/// `synthetic_audio` in scope.
+/// Tests that the Wang and Panako landmark extractors share. Invoke inside a
+/// `tests` module that has `super::*`, `SampleRate`, `alloc::vec` and
+/// `synthetic_audio` in scope, and defines what differs:
+///
+/// - `fn sorted(Vec<Hash>) -> Vec<Hash>`, in the order of the offline output;
+/// - `fn anchor(t_frame, f_bin) -> stream::PendingAnchor`, with just enough
+///   targets for one hash;
+/// - `fn emit_finalized(&mut Streaming)`, which clears `core.emitted` and
+///   calls `core.emit_finalized_anchors`;
+/// - `const LAST_ZONE_FRAME: u32`, the last frame in the default target zone
+///   of an anchor at frame 0;
+/// - `const MAX_WAITING_ANCHORS: usize`, for a stream with default settings.
 macro_rules! landmark_shared_tests {
     ($fp:ident, $stream:ident, $cfg:ident) => {
         #[test]
@@ -144,6 +149,295 @@ macro_rules! landmark_shared_tests {
             ] {
                 assert!(matches!(build(&bad), Err(crate::AfpError::Config(_))));
             }
+        }
+
+        #[test]
+        fn nan_peak_floor_falls_back_to_the_default_floor() {
+            // `f32::clamp` leaves NaN alone and `x >= NaN` is false, so a NaN
+            // floor used to drop every peak and still return `Ok`.
+            let audio = synthetic_audio(7, 40_000);
+            let nan = $cfg {
+                min_anchor_mag_db: f32::NAN,
+                ..Default::default()
+            };
+            let expected = $fp::default().extract(&audio, SampleRate::HZ_8000).unwrap();
+            assert!(!expected.hashes.is_empty(), "fixture must produce hashes");
+            let actual = $fp::new(nan.clone())
+                .extract(&audio, SampleRate::HZ_8000)
+                .unwrap();
+            assert_eq!(actual.hashes, expected.hashes);
+
+            // The streaming extractor shares the sanitiser.
+            let mut default_stream = $stream::default();
+            let mut nan_stream = $stream::new(nan);
+            let mut a = default_stream.push(&audio).unwrap();
+            a.extend(default_stream.flush_complete().unwrap());
+            let mut b = nan_stream.push(&audio).unwrap();
+            b.extend(nan_stream.flush_complete().unwrap());
+            assert!(!a.is_empty());
+            assert_eq!(a, b);
+        }
+
+        #[test]
+        fn rejects_wrong_sample_rate() {
+            let mut fp = $fp::default();
+            let samples = vec![0.0_f32; 16_000];
+
+            match fp.extract(&samples, SampleRate::HZ_16000) {
+                Err(AfpError::UnsupportedSampleRate(16_000)) => {}
+                other => panic!("expected UnsupportedSampleRate, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn rejects_short_audio() {
+            let mut fp = $fp::default();
+            let samples = vec![0.0_f32; 8_000]; // 1 second, need 2
+
+            match fp.extract(&samples, SampleRate::HZ_8000) {
+                Err(AfpError::AudioTooShort {
+                    needed: 16_000,
+                    got: 8_000,
+                }) => {}
+                other => panic!("expected AudioTooShort, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn silence_gives_empty_fingerprint() {
+            let mut fp = $fp::default();
+            let samples = vec![0.0_f32; 8_000 * 3];
+
+            let fpr = fp.extract(&samples, SampleRate::HZ_8000).unwrap();
+            assert_eq!(fpr.frames_per_sec, 62.5);
+            assert!(fpr.hashes.is_empty());
+        }
+
+        #[test]
+        fn different_signals_diverge() {
+            let mut fp = $fp::default();
+            let mut extract = |seed| {
+                fp.extract(&synthetic_audio(seed, 8_000 * 3), SampleRate::HZ_8000)
+                    .unwrap()
+            };
+            assert_ne!(extract(0x1111).hashes, extract(0x2222).hashes);
+        }
+
+        #[test]
+        fn streaming_flush_is_idempotent() {
+            let mut s = $stream::default();
+            let samples = synthetic_audio(0x1D1D, 8_000 * 3);
+            let _ = s.push(&samples).unwrap();
+            let first = s.flush().unwrap();
+            let second = s.flush().unwrap();
+            assert!(
+                second.is_empty(),
+                "second flush returned {} frames after {} in the first",
+                second.len(),
+                first.len(),
+            );
+        }
+
+        #[test]
+        fn streaming_silence_emits_nothing() {
+            let mut s = $stream::default();
+            let zeros = vec![0.0_f32; 8_000 * 4];
+            assert!(s.push(&zeros).unwrap().is_empty());
+            assert!(s.flush().unwrap().is_empty());
+        }
+
+        #[test]
+        fn streaming_offline_equivalence() {
+            let samples = synthetic_audio(0xBEEF, 8_000 * 6);
+            let offline = $fp::default()
+                .extract(&samples, SampleRate::HZ_8000)
+                .unwrap();
+
+            let mut s = $stream::default();
+            let mut online = Vec::new();
+            let mut rest = &samples[..];
+            for n in chunk_sizes(0xCAFE, samples.len(), 4_000) {
+                let (chunk, after) = rest.split_at(n);
+                online.extend(frames(s.push(chunk)));
+                rest = after;
+            }
+            online.extend(frames(s.flush()));
+            assert_eq!(sorted(offline.hashes), sorted(online));
+        }
+
+        /// 30 s of audio in 256-sample chunks: no buffer of a stream with
+        /// default settings may grow past its steady state.
+        #[test]
+        fn streaming_state_stays_bounded_under_long_input() {
+            let samples = synthetic_audio(7, SR as usize * 30);
+            let mut s = $stream::default();
+            // One waiting candidate per box of the picker, across the spectrum.
+            let max_waiting = (N_FFT / 2 + 1).div_ceil(PEAK_NEIGHBOURHOOD + 1);
+            let (mut waiting, mut buckets, mut anchors) = (0, 0, 0);
+            for chunk in samples.chunks(256) {
+                let _ = s.push(chunk).unwrap();
+                assert!(s.core.sample_carry.len() < N_FFT);
+                waiting = waiting.max(s.core.scan.n_waiting());
+                buckets = buckets.max(s.core.bucket_pending.len());
+                anchors = anchors.max(s.core.pending_anchors.len());
+            }
+            assert!((1..=max_waiting).contains(&waiting), "{waiting} waiting");
+            assert!((1..=3).contains(&buckets), "{buckets} pending buckets");
+            assert!(
+                (1..=MAX_WAITING_ANCHORS).contains(&anchors),
+                "{anchors} pending anchors"
+            );
+
+            let _ = s.flush().unwrap();
+            assert_eq!(s.core.bucket_pending.len(), 0);
+            assert_eq!(s.core.pending_anchors.len(), 0);
+        }
+
+        // Direct unit tests for `emit_finalized_anchors`: an anchor whose
+        // target zone is not finalised yet must return to the front of the
+        // queue intact. `streaming_offline_equivalence` would show the lost
+        // hashes, these show the cause.
+
+        /// Bucket of a frame at the default rate.
+        fn bucket_of(t_frame: u32) -> i64 {
+            (t_frame as f32 / FRAMES_PER_SEC) as i64
+        }
+
+        #[test]
+        fn emit_finalized_anchors_emits_all_when_zones_covered() {
+            let mut s = $stream::default();
+            for (t_frame, f_bin) in [(0, 10), (5, 20), (100, 30)] {
+                s.core.pending_anchors.push_back(anchor(t_frame, f_bin));
+            }
+            s.core.last_finalized_bucket = bucket_of(100 + LAST_ZONE_FRAME);
+            emit_finalized(&mut s);
+            assert_eq!(s.core.emitted.len(), 3);
+            assert!(s.core.pending_anchors.is_empty());
+        }
+
+        #[test]
+        fn emit_finalized_anchors_re_queues_unfinalised() {
+            let mut s = $stream::default();
+            s.core.pending_anchors.push_back(anchor(0, 10));
+            s.core.pending_anchors.push_back(anchor(100, 30));
+            // The zone of the second anchor ends in a later bucket.
+            s.core.last_finalized_bucket = bucket_of(LAST_ZONE_FRAME);
+            assert!(bucket_of(100 + LAST_ZONE_FRAME) > s.core.last_finalized_bucket);
+            emit_finalized(&mut s);
+            assert_eq!(s.core.emitted.len(), 1);
+            assert_eq!(s.core.pending_anchors.len(), 1);
+            assert_eq!(s.core.pending_anchors.front().unwrap().peak.t_frame, 100);
+        }
+
+        #[test]
+        fn emit_finalized_anchors_emits_an_anchor_once() {
+            let mut s = $stream::default();
+            s.core.pending_anchors.push_back(anchor(0, 10));
+            s.core.last_finalized_bucket = bucket_of(LAST_ZONE_FRAME);
+            emit_finalized(&mut s);
+            assert_eq!(s.core.emitted.len(), 1);
+            emit_finalized(&mut s);
+            assert_eq!(s.core.emitted.len(), 0);
+            assert!(s.core.pending_anchors.is_empty());
+        }
+
+        #[test]
+        fn guard_clamps_leave_the_default_config_alone() {
+            let want = alloc::format!("{:?}", $cfg::default());
+            assert_eq!(alloc::format!("{:?}", $fp::default().config()), want);
+            assert_eq!(alloc::format!("{:?}", $stream::default().config()), want);
+        }
+
+        #[test]
+        fn zero_zone_and_fan_out_are_clamped_to_one_not_underflow() {
+            let cfg = $cfg {
+                target_zone_t: 0,
+                fan_out: 0,
+                ..$cfg::default()
+            };
+            let fp = $fp::new(cfg);
+            assert_eq!(fp.config().target_zone_t, 1);
+            assert_eq!(fp.config().fan_out, 1);
+        }
+
+        #[test]
+        fn streaming_reset_clears_all_state() {
+            let mut s = $stream::default();
+            // Push audio to build up state.
+            let samples = synthetic_audio(0xFEED, 8_000 * 4);
+            let before = s.push(&samples).unwrap();
+            assert!(!before.is_empty(), "should produce hashes");
+
+            s.reset();
+            assert!(s.push(&[]).unwrap().is_empty(), "reset should clear state");
+            // Fresh push of same audio should produce identical hashes.
+            let after_reset = s.push(&samples).unwrap();
+            assert!(!after_reset.is_empty());
+            assert_eq!(
+                before, after_reset,
+                "reset+replay must produce identical hashes"
+            );
+        }
+
+        #[test]
+        fn callbacks_receive_what_push_and_flush_return() {
+            let samples = synthetic_audio(0xABCD, 8_000 * 5);
+            let mut a = $stream::default();
+            let mut b = $stream::default();
+
+            let pushed = a.push(&samples).unwrap();
+            let mut seen = Vec::new();
+            let n = b.push_with(&samples, |t, h| seen.push((t, *h))).unwrap();
+            assert!(n > 0);
+            assert_eq!(n, pushed.len());
+            assert_eq!(seen, pushed);
+
+            let flushed = a.flush().unwrap();
+            seen.clear();
+            let n = b.flush_with(|t, h| seen.push((t, *h))).unwrap();
+            assert!(n > 0);
+            assert_eq!(n, flushed.len());
+            assert_eq!(seen, flushed);
+        }
+
+        #[test]
+        fn input_larger_than_max_is_rejected() {
+            let cfg = $cfg {
+                max_input_samples: Some(1_000),
+                ..$cfg::default()
+            };
+            let mut fp = $fp::new(cfg);
+            let samples = vec![0.0_f32; 2_000];
+
+            let err = fp.extract(&samples, SampleRate::HZ_8000).unwrap_err();
+            match err {
+                AfpError::InputTooLarge { limit, provided } => {
+                    assert_eq!(limit, 1_000);
+                    assert_eq!(provided, 2_000);
+                }
+                other => panic!("expected InputTooLarge, got {other:?}"),
+            }
+        }
+
+        /// `flush` loses hashes when the clip does not end on a whole second;
+        /// `flush_complete` gives all that the offline extractor finds.
+        #[test]
+        fn flush_complete_restores_what_flush_loses_at_18000_samples() {
+            let samples = synthetic_audio(0xF01, 18_000);
+            let offline = $fp::default()
+                .extract(&samples, SampleRate::HZ_8000)
+                .unwrap()
+                .hashes;
+
+            let mut s = $stream::default();
+            let mut online: Vec<_> = frames(s.push(&samples)).collect();
+            online.extend(frames(s.flush()));
+            assert!(online.len() < offline.len());
+
+            s.reset();
+            let mut online: Vec<_> = frames(s.push(&samples)).collect();
+            online.extend(frames(s.flush_complete()));
+            assert_eq!(sorted(offline), sorted(online));
         }
 
         #[test]

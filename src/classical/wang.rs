@@ -657,38 +657,38 @@ mod tests {
     use super::*;
     use crate::SampleRate;
     use crate::classical::landmark_common::PROGRESS_INTERVAL;
-    use crate::classical::testing::{chunk_sizes, landmark_shared_tests, synthetic_audio};
+    use crate::classical::testing::{chunk_sizes, frames, landmark_shared_tests, synthetic_audio};
     use alloc::vec;
 
     landmark_shared_tests!(Wang, StreamingWang, WangConfig);
 
-    #[test]
-    fn nan_peak_floor_falls_back_to_the_default_floor() {
-        // `f32::clamp` leaves NaN alone and `x >= NaN` is false, so a NaN
-        // floor used to drop every peak and still return `Ok`.
-        let audio = synthetic_audio(7, 40_000);
-        let nan = WangConfig {
-            min_anchor_mag_db: f32::NAN,
-            ..Default::default()
-        };
-        let expected = Wang::default()
-            .extract(&audio, SampleRate::HZ_8000)
-            .unwrap();
-        assert!(!expected.hashes.is_empty(), "fixture must produce hashes");
-        let actual = Wang::new(nan.clone())
-            .extract(&audio, SampleRate::HZ_8000)
-            .unwrap();
-        assert_eq!(actual.hashes, expected.hashes);
+    /// Targets lie 1 to 63 frames after their anchor.
+    const LAST_ZONE_FRAME: u32 = 63;
+    /// About a second of anchors, at 30 a second.
+    const MAX_WAITING_ANCHORS: usize = 40;
 
-        // The streaming extractor shares the sanitiser.
-        let mut default_stream = StreamingWang::default();
-        let mut nan_stream = StreamingWang::new(nan);
-        let mut a = default_stream.push(&audio).unwrap();
-        a.extend(default_stream.flush_complete().unwrap());
-        let mut b = nan_stream.push(&audio).unwrap();
-        b.extend(nan_stream.flush_complete().unwrap());
-        assert!(!a.is_empty());
-        assert_eq!(a, b);
+    fn sorted(mut hashes: Vec<WangHash>) -> Vec<WangHash> {
+        hashes.sort_unstable_by_key(|h| (h.t_anchor, h.hash));
+        hashes
+    }
+
+    fn anchor(t_frame: u32, f_bin: u16) -> stream::PendingAnchor {
+        let peak = |t_frame, f_bin, mag| Peak {
+            t_frame,
+            f_bin,
+            _pad: 0,
+            mag,
+        };
+        stream::PendingAnchor {
+            peak: peak(t_frame, f_bin, 1.0),
+            targets: vec![peak(t_frame + 10, f_bin + 2, 0.9)],
+        }
+    }
+
+    fn emit_finalized(s: &mut StreamingWang) {
+        s.core.emitted.clear();
+        s.core
+            .emit_finalized_anchors(s.peak_cfg(), StreamingWang::emit_anchor);
     }
 
     #[test]
@@ -715,41 +715,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_sample_rate() {
-        let mut fp = Wang::default();
-        let samples = vec![0.0_f32; 16_000];
-
-        match fp.extract(&samples, SampleRate::HZ_16000) {
-            Err(AfpError::UnsupportedSampleRate(16_000)) => {}
-            other => panic!("expected UnsupportedSampleRate, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_short_audio() {
-        let mut fp = Wang::default();
-        let samples = vec![0.0_f32; 8_000]; // 1 second, need 2
-
-        match fp.extract(&samples, SampleRate::HZ_8000) {
-            Err(AfpError::AudioTooShort {
-                needed: 16_000,
-                got: 8_000,
-            }) => {}
-            other => panic!("expected AudioTooShort, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn silence_gives_empty_fingerprint() {
-        let mut fp = Wang::default();
-        let samples = vec![0.0_f32; 8_000 * 3];
-
-        let fpr = fp.extract(&samples, SampleRate::HZ_8000).unwrap();
-        assert_eq!(fpr.frames_per_sec, 62.5);
-        assert!(fpr.hashes.is_empty());
-    }
-
-    #[test]
     fn synthetic_signal_produces_hashes() {
         let mut fp = Wang::default();
         let samples = synthetic_audio(0xC0FFEE, 8_000 * 5);
@@ -772,36 +737,6 @@ mod tests {
         for w in fpr.hashes.windows(2) {
             assert!((w[0].t_anchor, w[0].hash) <= (w[1].t_anchor, w[1].hash));
         }
-    }
-
-    #[test]
-    fn extraction_is_deterministic() {
-        let samples = synthetic_audio(0xDEAD, 8_000 * 4);
-
-        let mut fp1 = Wang::default();
-
-        let f1 = fp1.extract(&samples, SampleRate::HZ_8000).unwrap();
-
-        let mut fp2 = Wang::default();
-
-        let f2 = fp2.extract(&samples, SampleRate::HZ_8000).unwrap();
-
-        assert_eq!(f1.hashes.len(), f2.hashes.len());
-        for (a, b) in f1.hashes.iter().zip(f2.hashes.iter()) {
-            assert_eq!(a, b);
-        }
-    }
-
-    #[test]
-    fn different_signals_diverge() {
-        let samples_a = synthetic_audio(0x1111, 8_000 * 3);
-        let samples_b = synthetic_audio(0x2222, 8_000 * 3);
-
-        let mut fp = Wang::default();
-        let fa = fp.extract(&samples_a, SampleRate::HZ_8000).unwrap();
-        let fb = fp.extract(&samples_b, SampleRate::HZ_8000).unwrap();
-        // Different noise streams must yield non-identical hash sequences.
-        assert_ne!(fa.hashes, fb.hashes);
     }
 
     #[test]
@@ -869,35 +804,10 @@ mod tests {
     }
 
     #[test]
-    fn streaming_latency_matches_lookahead() {
-        let s = StreamingWang::default();
-        // (63 target_zone + 15 picker + 63 adaptive bucket) * 128 / 8000 ≈ 2256 ms.
-        assert_eq!(s.latency_ms(), 2_256);
-    }
-
-    #[test]
     fn streaming_empty_push_is_empty() {
         let mut s = StreamingWang::default();
         assert!(s.push(&[]).unwrap().is_empty());
         assert!(s.flush().unwrap().is_empty());
-    }
-
-    // ── flush lifecycle contract (fp.rs): idempotent flush, valid
-    //    push-after-flush without duplicate hashes ──
-
-    #[test]
-    fn streaming_flush_is_idempotent() {
-        let mut s = StreamingWang::default();
-        let samples = synthetic_audio(0x1D1D, 8_000 * 3);
-        let _ = s.push(&samples).unwrap();
-        let first = s.flush().unwrap();
-        let second = s.flush().unwrap();
-        assert!(
-            second.is_empty(),
-            "second flush returned {} frames after {} in the first",
-            second.len(),
-            first.len(),
-        );
     }
 
     #[test]
@@ -928,14 +838,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn streaming_silence_emits_nothing() {
-        let mut s = StreamingWang::default();
-        let zeros = vec![0.0_f32; 8_000 * 4];
-        assert!(s.push(&zeros).unwrap().is_empty());
-        assert!(s.flush().unwrap().is_empty());
-    }
-
     /// Sanity check that the incremental impl emits the *same* hashes
     /// across a sequence of fixed-size chunks regardless of the chunk
     /// size — no spurious quadratic state, no per-push artefacts.
@@ -962,40 +864,6 @@ mod tests {
                 "chunk_size = {chunk_size} produced different hashes than 8000",
             );
         }
-    }
-
-    #[test]
-    fn streaming_offline_equivalence() {
-        let samples = synthetic_audio(0xBEEF, 8_000 * 6);
-
-        // Offline reference.
-        let mut offline = Wang::default();
-        let off = offline.extract(&samples, SampleRate::HZ_8000).unwrap();
-
-        // Streaming with random chunks.
-        let mut streaming = StreamingWang::default();
-        let mut online = Vec::new();
-        let mut cursor = 0;
-        for n in chunk_sizes(0xCAFE, samples.len(), 4_000) {
-            let end = cursor + n;
-            online.extend(
-                streaming
-                    .push(&samples[cursor..end])
-                    .unwrap()
-                    .into_iter()
-                    .map(|(_, h)| h),
-            );
-            cursor = end;
-        }
-        online.extend(streaming.flush().unwrap().into_iter().map(|(_, h)| h));
-
-        // Same multiset of hashes.
-        let mut a: Vec<WangHash> = off.hashes;
-        let mut b: Vec<WangHash> = online;
-        a.sort_unstable_by_key(|h| (h.t_anchor, h.hash));
-        b.sort_unstable_by_key(|h| (h.t_anchor, h.hash));
-        assert_eq!(a.len(), b.len(), "hash count mismatch");
-        assert_eq!(a, b, "hash sequences differ");
     }
 
     #[test]
@@ -1095,62 +963,6 @@ mod tests {
     }
 
     #[test]
-    fn streaming_state_stays_bounded_under_long_input() {
-        // Push 30 s of audio in 256-sample chunks (~940 pushes) and
-        // track peak-observed sizes for each streaming buffer. Tight
-        // ceilings document the actual steady-state and catch future
-        // regressions that would inflate any of them.
-        let secs = 30usize;
-        let samples = synthetic_audio(7, SR as usize * secs);
-        let chunk = 256usize;
-
-        let mut s = StreamingWang::default();
-        // One waiting candidate per box of the picker, across the spectrum.
-        let max_waiting = (N_FFT / 2 + 1).div_ceil(PEAK_NEIGHBOURHOOD + 1);
-
-        let mut peak_carry = 0usize;
-        let mut peak_waiting = 0usize;
-        let mut peak_bucket_pending = 0usize;
-        let mut peak_anchors = 0usize;
-
-        let mut start = 0usize;
-        while start < samples.len() {
-            let end = (start + chunk).min(samples.len());
-            let _ = s.push(&samples[start..end]).unwrap();
-            peak_carry = peak_carry.max(s.core.sample_carry.len());
-            peak_waiting = peak_waiting.max(s.core.scan.n_waiting());
-            peak_bucket_pending = peak_bucket_pending.max(s.core.bucket_pending.len());
-            peak_anchors = peak_anchors.max(s.core.pending_anchors.len());
-
-            // Hard structural invariants — must hold every push.
-            assert!(s.core.sample_carry.len() < N_FFT);
-            assert!(s.core.scan.n_waiting() <= max_waiting);
-            start = end;
-        }
-
-        // Tight ceilings on the peaks observed across the whole run at
-        // default config (peaks_per_sec=30, target_zone_t=63 frames ≈
-        // 1 s of bucket coverage, fan_out=5).
-        assert!(peak_waiting > 0, "no candidate ever waited");
-        assert!(peak_carry < N_FFT, "peak_carry {peak_carry}");
-        assert!(
-            peak_bucket_pending <= 3,
-            "bucket_pending peaked at {peak_bucket_pending} (steady state should be ≤ 2)",
-        );
-        // 1 s of finalised buckets × peaks_per_sec=30 = ~30 anchors;
-        // allow modest headroom for the boundary between adjacent buckets.
-        assert!(
-            peak_anchors <= 40,
-            "pending_anchors peaked at {peak_anchors} (expected ≤ 40)",
-        );
-
-        // Flush drains everything.
-        let _ = s.flush().unwrap();
-        assert_eq!(s.core.bucket_pending.len(), 0);
-        assert_eq!(s.core.pending_anchors.len(), 0);
-    }
-
-    #[test]
     fn target_zone_filters_far_peaks() {
         let peaks = alloc::vec![
             Peak {
@@ -1204,127 +1016,6 @@ mod tests {
         assert_eq!(ta, 0);
     }
 
-    // Direct unit tests for `emit_finalized_anchors`.
-    //
-    // These pin the re-queue invariant of the 226e0f2 refactor: when
-    // the front anchor's target zone is not yet finalised, the pop-
-    // and-push-front pattern must return it to the front of the queue
-    // intact. A forgotten `push_front` (or any other deviation) would
-    // silently drop the anchor and lose its hashes forever — the
-    // existing `streaming_offline_equivalence` test would catch the
-    // symptom at a high level, but these tests catch the cause at the
-    // site of the refactor.
-    //
-    // We populate `pending_anchors` and `last_finalized_bucket`
-    // directly (both are private; the test module sits inside the
-    // same file with `use super::*`, so it has access).
-
-    fn anchor_with_target(
-        t_frame: u32,
-        f_bin: u16,
-        target_t: u32,
-        target_f: u16,
-        target_mag: f32,
-    ) -> stream::PendingAnchor {
-        let target = Peak {
-            t_frame: target_t,
-            f_bin: target_f,
-            _pad: 0,
-            mag: target_mag,
-        };
-        let mut targets = Vec::with_capacity(4);
-        insert_top_target(&mut targets, target, 4);
-        stream::PendingAnchor {
-            peak: Peak {
-                t_frame,
-                f_bin,
-                _pad: 0,
-                mag: 1.0,
-            },
-            targets,
-        }
-    }
-
-    /// Bucket index for a frame at the Wang default rate
-    /// (`FRAMES_PER_SEC = 62.5`).
-    fn wang_bucket_of(t_frame: u32) -> i64 {
-        (t_frame as f32 / FRAMES_PER_SEC) as i64
-    }
-
-    #[test]
-    fn wang_emit_finalized_anchors_emits_all_when_zones_covered() {
-        // Three anchors, all of whose target zones are covered by
-        // `last_finalized_bucket`. All three should emit.
-        let mut s = StreamingWang::default();
-        // Anchor at frame 0: zone covers frames [1, 63], last target frame = 63
-        // → bucket 1.
-        s.core
-            .pending_anchors
-            .push_back(anchor_with_target(0, 10, 10, 12, 0.9));
-        // Anchor at frame 5: zone covers [6, 68], bucket 1.
-        s.core
-            .pending_anchors
-            .push_back(anchor_with_target(5, 20, 15, 22, 0.8));
-        // Anchor at frame 100: zone covers [101, 163], bucket 2.
-        s.core
-            .pending_anchors
-            .push_back(anchor_with_target(100, 30, 110, 32, 0.7));
-        s.core.last_finalized_bucket = wang_bucket_of(163);
-
-        s.core.emitted.clear();
-        s.core
-            .emit_finalized_anchors(s.peak_cfg(), StreamingWang::emit_anchor);
-        assert_eq!(s.core.emitted.len(), 3);
-        assert!(s.core.pending_anchors.is_empty());
-    }
-
-    #[test]
-    fn wang_emit_finalized_anchors_re_queues_unfinalised() {
-        // Two anchors; only the first is covered. The second must
-        // remain in `pending_anchors` after the emit.
-        let mut s = StreamingWang::default();
-        s.core
-            .pending_anchors
-            .push_back(anchor_with_target(0, 10, 10, 12, 0.9));
-        // Zone covers [1, 63], bucket 1.
-        s.core
-            .pending_anchors
-            .push_back(anchor_with_target(100, 30, 110, 32, 0.7));
-        // Only cover bucket 1, not bucket 2.
-        s.core.last_finalized_bucket = 1;
-
-        s.core.emitted.clear();
-        s.core
-            .emit_finalized_anchors(s.peak_cfg(), StreamingWang::emit_anchor);
-        assert_eq!(s.core.emitted.len(), 1);
-        assert_eq!(s.core.pending_anchors.len(), 1);
-        // The re-queued anchor must be the unfinalised one (frame 100).
-        assert_eq!(s.core.pending_anchors.front().unwrap().peak.t_frame, 100);
-    }
-
-    #[test]
-    fn wang_emit_finalized_anchors_idempotent_under_repeated_calls() {
-        // With one anchor covered, two consecutive calls must emit
-        // the same hashes (no double-emit, no lost anchor).
-        let mut s = StreamingWang::default();
-        s.core
-            .pending_anchors
-            .push_back(anchor_with_target(0, 10, 10, 12, 0.9));
-        s.core.last_finalized_bucket = wang_bucket_of(63);
-
-        s.core.emitted.clear();
-        s.core
-            .emit_finalized_anchors(s.peak_cfg(), StreamingWang::emit_anchor);
-        let first_len = s.core.emitted.len();
-        s.core.emitted.clear();
-        s.core
-            .emit_finalized_anchors(s.peak_cfg(), StreamingWang::emit_anchor);
-        let second_len = s.core.emitted.len();
-        assert_eq!(first_len, 1);
-        assert_eq!(second_len, 0);
-        assert!(s.core.pending_anchors.is_empty());
-    }
-
     // Public API contract pins.
     //
     // These pin the return values of the `Fingerprinter` and
@@ -1341,59 +1032,13 @@ mod tests {
         assert_eq!(fp.name(), "wang-v1");
         assert_eq!(fp.required_sample_rate(), SampleRate::HZ_8000);
         assert_eq!(fp.min_samples(), 16_000);
-
-        let s = StreamingWang::default();
-        assert_eq!(s.latency_ms(), 2_256);
-    }
-
-    // ── Backward-compat (& forward-safe) constructor clamping tests ──
-
-    #[test]
-    fn default_config_is_unchanged_by_guard_clamps() {
-        // The clamp ceilings are well above the defaults; defaults
-        // must survive construction unmodified.
-        let fp = Wang::default();
         assert_eq!(fp.config().fan_out, 10);
         assert_eq!(fp.config().target_zone_t, 63);
         assert_eq!(fp.config().peaks_per_sec, 30);
-    }
 
-    #[test]
-    fn zero_target_zone_is_clamped_to_one_not_underflow() {
-        let cfg = WangConfig {
-            target_zone_t: 0,
-            ..WangConfig::default()
-        };
-        let fp = Wang::new(cfg);
-        assert_eq!(fp.config().target_zone_t, 1);
-    }
-
-    #[test]
-    fn streaming_default_config_is_unchanged_by_guard_clamps() {
+        // (63 target zone + 15 picker + 63 bucket) frames of 128 / 8000 s.
         let s = StreamingWang::default();
-        let cfg = s.config();
-        assert_eq!(cfg.fan_out, 10);
-        assert_eq!(cfg.target_zone_t, 63);
-        assert_eq!(cfg.peaks_per_sec, 30);
-    }
-
-    #[test]
-    fn streaming_reset_clears_all_state() {
-        let mut s = StreamingWang::default();
-        // Push audio to build up state.
-        let samples = synthetic_audio(0xFEED, 8_000 * 4);
-        let before = s.push(&samples).unwrap();
-        assert!(!before.is_empty(), "should produce hashes");
-
-        s.reset();
-        assert!(s.push(&[]).unwrap().is_empty(), "reset should clear state");
-        // Fresh push of same audio should produce identical hashes.
-        let after_reset = s.push(&samples).unwrap();
-        assert!(!after_reset.is_empty());
-        assert_eq!(
-            before, after_reset,
-            "reset+replay must produce identical hashes"
-        );
+        assert_eq!(s.latency_ms(), 2_256);
     }
 
     // ── Performance regression: zero-alloc push_with contract ──
@@ -1422,72 +1067,12 @@ mod tests {
         assert!(hits1 > hits0, "second pass must pop from the pool");
     }
 
-    #[test]
-    fn push_with_matches_push_output_count() {
-        let mut a = StreamingWang::default();
-        let mut b = StreamingWang::default();
-        let samples = synthetic_audio(0xABCD, 8_000 * 4);
-
-        let via_push = a.push(&samples).unwrap();
-        let mut via_cb: Vec<(TimestampMs, WangHash)> = Vec::new();
-        let n = b.push_with(&samples, |t, f| via_cb.push((t, *f))).unwrap();
-        let via_flush = b.flush().unwrap();
-        let flush_len = via_flush.len();
-        via_cb.extend(via_flush);
-
-        // push() returns flush-drainable output; collect the same.
-        let mut all_via_push = via_push;
-        all_via_push.extend(a.flush().unwrap());
-
-        assert_eq!(n + flush_len, all_via_push.len());
-        assert_eq!(
-            via_cb, all_via_push,
-            "push_with must emit exactly what push+flush emits"
-        );
-    }
-
-    #[test]
-    fn flush_with_matches_flush_output() {
-        let mut a = StreamingWang::default();
-        let mut b = StreamingWang::default();
-        // Push nothing; just drain at end of hypothetical stream.
-        let samples = synthetic_audio(0xF00D, 8_000 * 4);
-        let _ = a.push(&samples).unwrap();
-        let _ = b.push(&samples).unwrap();
-
-        let via_flush = a.flush().unwrap();
-        let mut via_cb: Vec<(TimestampMs, WangHash)> = Vec::new();
-        let n = b.flush_with(|t, f| via_cb.push((t, *f))).unwrap();
-
-        assert_eq!(n, via_flush.len());
-        assert_eq!(via_cb, via_flush);
-    }
-
     // ── OOM protection: max_input_samples enforcement ──
 
     #[test]
     fn default_max_input_samples_is_set() {
         let fp = Wang::default();
         assert!(fp.config().max_input_samples.is_some());
-    }
-
-    #[test]
-    fn input_larger_than_max_is_rejected() {
-        let cfg = WangConfig {
-            max_input_samples: Some(1_000),
-            ..WangConfig::default()
-        };
-        let mut fp = Wang::new(cfg);
-        let samples = vec![0.0_f32; 2_000];
-
-        let err = fp.extract(&samples, SampleRate::HZ_8000).unwrap_err();
-        match err {
-            AfpError::InputTooLarge { limit, provided } => {
-                assert_eq!(limit, 1_000);
-                assert_eq!(provided, 2_000);
-            }
-            other => panic!("expected InputTooLarge, got {other:?}"),
-        }
     }
 
     #[test]
@@ -1560,59 +1145,6 @@ mod tests {
         };
         let s = StreamingWang::new(cfg);
         assert_eq!(s.config().max_push_samples, Some(1));
-    }
-
-    // F01: legacy flush loses hashes at fractional clip lengths; corrected
-    // flush_complete restores offline parity (18_000 samples @ 8 kHz).
-    #[test]
-    fn legacy_flush_fewer_hashes_than_offline_at_18000_samples() {
-        let samples = synthetic_audio(0xF01, 18_000);
-        let mut offline = Wang::default();
-        let off = offline.extract(&samples, SampleRate::HZ_8000).unwrap();
-
-        let mut streaming = StreamingWang::default();
-        let mut legacy: Vec<WangHash> = streaming
-            .push(&samples)
-            .unwrap()
-            .into_iter()
-            .map(|(_, h)| h)
-            .collect();
-        legacy.extend(streaming.flush().unwrap().into_iter().map(|(_, h)| h));
-
-        assert!(
-            legacy.len() < off.hashes.len(),
-            "legacy flush should reproduce audit loss: offline={} legacy={}",
-            off.hashes.len(),
-            legacy.len(),
-        );
-    }
-
-    #[test]
-    fn flush_complete_matches_offline_at_18000_samples() {
-        let samples = synthetic_audio(0xF01, 18_000);
-        let mut offline = Wang::default();
-        let off = offline.extract(&samples, SampleRate::HZ_8000).unwrap();
-
-        let mut streaming = StreamingWang::default();
-        let mut online: Vec<WangHash> = streaming
-            .push(&samples)
-            .unwrap()
-            .into_iter()
-            .map(|(_, h)| h)
-            .collect();
-        online.extend(
-            streaming
-                .flush_complete()
-                .unwrap()
-                .into_iter()
-                .map(|(_, h)| h),
-        );
-
-        let mut a = off.hashes;
-        let mut b = online;
-        a.sort_unstable_by_key(|h| (h.t_anchor, h.hash));
-        b.sort_unstable_by_key(|h| (h.t_anchor, h.hash));
-        assert_eq!(a, b);
     }
 
     #[test]

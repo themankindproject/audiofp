@@ -783,16 +783,6 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_signal_is_deterministic() {
-        let samples = synthetic_audio(0xBEEF, 5_000 * 3);
-        let mut a = Haitsma::default();
-        let mut b = Haitsma::default();
-        let fa = a.extract(&samples, SampleRate::HZ_5000).unwrap();
-        let fb = b.extract(&samples, SampleRate::HZ_5000).unwrap();
-        assert_eq!(fa.frames, fb.frames);
-    }
-
-    #[test]
     fn extraction_is_deterministic() {
         let samples = synthetic_audio(0xDEAD, 5_000 * 3);
 
@@ -840,13 +830,6 @@ mod tests {
         let h = pack_frame_bits(&curr, &prev);
         // Band 31 → bit 0.
         assert_eq!(h, 1);
-    }
-
-    #[test]
-    fn streaming_latency_matches_n_fft() {
-        let s = StreamingHaitsma::default();
-        // 2048 samples / 5000 sr * 1000 = 409 ms (integer).
-        assert_eq!(s.latency_ms(), 409);
     }
 
     #[test]
@@ -1061,6 +1044,7 @@ mod tests {
         assert_eq!(fp.required_sample_rate(), SampleRate::HZ_5000);
         assert_eq!(fp.min_samples(), 10_000);
 
+        // 2048 samples at 5 kHz, in whole milliseconds.
         let s = StreamingHaitsma::default();
         assert_eq!(s.latency_ms(), 409);
     }
