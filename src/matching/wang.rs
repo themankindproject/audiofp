@@ -23,7 +23,7 @@
 //!
 //! - Time: `O(R + Q + range)` — sub-millisecond for song-length inputs.
 //! - Memory: dense histogram ≈ 4 bytes/frame → ~60 KB for 4 min @ 62.5 fps.
-//! - Index: sorted flat arrays with binary search
+//! - Index: flat arrays grouped by hash, with a slot table in front
 //!   ([`SortedPostings`](super::maps::SortedPostings)).
 
 extern crate alloc;
@@ -71,12 +71,12 @@ impl Default for WangMatchConfig {
 /// Prebuilt single-reference index for [`WangMatcher`].
 ///
 /// [`WangMatcher::match_one`] rebuilds the reference's inverted index on
-/// **every call** (`SortedPostings::build` is O(R log R) per match —
+/// **every call** (`SortedPostings`, one O(R) pass per match —
 /// audit C1). When the same reference is matched repeatedly (batch 1:1,
 /// query loops against a fixed catalog, streaming identification), build
 /// the [`WangRefIndex`] once and call
 /// [`WangMatcher::match_one_prebuilt`]; the per-query cost then drops to
-/// the pure O(Q log U + range) voting pass, and the index applies the
+/// the pure O(Q + range) voting pass, and the index applies the
 /// same stop-hash filter the 1:1 path would.
 ///
 /// The two entry points are guaranteed to agree: `match_one` runs

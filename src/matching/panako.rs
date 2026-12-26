@@ -270,32 +270,28 @@ impl PanakoMatcher {
         // `max_postings_per_hash`.
         let grid = ScaleGrid::new(cfg);
         let tol = cfg.offset_tolerance_frames as i64;
-        // Every vote, with the `(t_query, t_ref)` anchor pair that cast it.
-        // Walked once to find the peak and, for a match worth refining, once
-        // more to collect the pairs: three parallel lists of them cost 48
-        // bytes per vote, and most calls never got to read two of the three.
-        let cast_votes = || {
-            let grid = &grid;
-            query
-                .hashes
-                .iter()
-                .flat_map(move |h| {
-                    let q_times = (h.t_anchor, h.t_c);
-                    postings.get(h.hash).iter().filter_map(move |&r_times| {
-                        let vote = grid.vote(q_times, r_times)?;
-                        Some(((q_times.0, r_times.0), vote))
-                    })
-                })
-                .take(MAX_VOTES_PER_QUERY)
-        };
 
         // Votes as a flat `(scale_bin, offset_bin)` list, counted after one
         // sort below — cheaper than a map entry per vote (≈ 4× on a
         // 100k-vote accumulator with the no_std `BTreeMap`), and the sort
         // yields the key order consolidation needs anyway.
         let mut votes: Vec<(u32, i64)> = Vec::new();
-        for (_, vote) in cast_votes() {
-            push_capped(&mut votes, vote, MAX_VOTES_PER_QUERY);
+        // The query hash and the posting behind each vote, for the refinement:
+        // 8 bytes a vote, and no second round of lookups.
+        let mut cast_by: Vec<(u32, u32)> = Vec::new();
+        'voting: for (q, h) in query.hashes.iter().enumerate() {
+            let range = postings.range(h.hash);
+            for (r, &r_times) in range.clone().zip(&postings.all()[range]) {
+                let Some(vote) = grid.vote((h.t_anchor, h.t_c), r_times) else {
+                    continue;
+                };
+                if !push_capped(&mut votes, vote, MAX_VOTES_PER_QUERY) {
+                    break 'voting;
+                }
+                if cfg.ransac_refine {
+                    cast_by.push((q as u32, r as u32));
+                }
+            }
         }
 
         if votes.is_empty() {
@@ -320,7 +316,6 @@ impl PanakoMatcher {
         votes.sort_unstable();
         let mut acc_vec: Vec<((u32, i64), u32)> = Vec::new();
         super::consolidate::count_sorted(&votes, &mut acc_vec);
-        let n_votes = votes.len();
         drop(votes);
 
         let mut scratch = super::consolidate::HoughScratch::default();
@@ -360,22 +355,30 @@ impl PanakoMatcher {
         ) as f64;
 
         // --- 5. RANSAC refinement ---
-        // Works on the (t_q, t_r) pairs behind the votes. Candidate lines are fitted only from pairs
-        // that voted into the peak's consolidation neighbourhood (±1 scale
-        // bin, ±tol offset): sampling from *all* pairs let a line through
-        // two noise pairs replace a strong Hough peak whenever true pairs
-        // were a small fraction of the votes, reporting a wrong offset and
-        // scale. Inliers are still counted over all pairs, so a true line
-        // whose votes straddle bins is not undercounted. When RANSAC finds
-        // no inliers (degenerate input), fall back to the coarse Hough
-        // result.
+        // Works on the (t_q, t_r) pairs behind the votes. Candidate lines are
+        // fitted only from pairs that voted into the peak's consolidation
+        // neighbourhood (±1 scale bin, ±tol offset): sampling from *all* pairs
+        // let a line through two noise pairs replace a strong Hough peak
+        // whenever true pairs were a small fraction of the votes, reporting a
+        // wrong offset and scale. Inliers are still counted over all pairs, so
+        // a true line whose votes straddle bins is not undercounted. When
+        // RANSAC finds no inliers (degenerate input), fall back to the coarse
+        // Hough result.
         let (final_scale, final_offset, votes) = if cfg.ransac_refine {
-            let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(n_votes);
+            let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(cast_by.len());
             let mut peak_pairs: Vec<(f64, f64)> = Vec::new();
-            for ((t_query, t_ref), (s_bin, off_key)) in cast_votes() {
-                let pair = (f64::from(t_query), f64::from(t_ref));
+            for &(q, r) in &cast_by {
+                let h = &query.hashes[q as usize];
+                let r_times = postings.all()[r as usize];
+                let pair = (f64::from(h.t_anchor), f64::from(r_times.0));
                 pairs.push(pair);
-                if s_bin.abs_diff(peak_s_bin) <= 1 && (off_key - peak_off_key).abs() <= tol_i64 {
+                let near_peak =
+                    grid.vote((h.t_anchor, h.t_c), r_times)
+                        .is_some_and(|(s_bin, off_key)| {
+                            s_bin.abs_diff(peak_s_bin) <= 1
+                                && (off_key - peak_off_key).abs() <= tol_i64
+                        });
+                if near_peak {
                     peak_pairs.push(pair);
                 }
             }

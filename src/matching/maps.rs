@@ -8,9 +8,9 @@
 //! so the matching module stays `no_std + alloc` capable.
 //!
 //! [`SortedPostings`] provides an alternative to `HashMap<u32, Vec<u32>>`
-//! for the inverted-index step: a flat sorted array with binary-search
-//! lookup per hash. Eliminates per-unique-hash allocations and improves
-//! cache locality (contiguous memory vs pointer-chasing hash nodes).
+//! for the inverted-index step: flat sorted arrays with a slot table in
+//! front. Eliminates per-unique-hash allocations and improves cache
+//! locality (contiguous memory vs pointer-chasing hash nodes).
 
 extern crate alloc;
 
@@ -56,6 +56,13 @@ pub(crate) fn hashmap_with_capacity<K: Ord, V>(_cap: usize) -> HashMap<K, V> {
 
 use alloc::vec::Vec;
 
+/// Spreads `key` over all 32 bits, for slots taken from the top ones. The
+/// multiplier is odd, so distinct keys stay distinct.
+#[inline]
+fn mix(key: u32) -> u32 {
+    key.wrapping_mul(0x9E37_79B1)
+}
+
 /// One-bit-per-slot membership filter over `u32` keys.
 ///
 /// [`KeyFilter::may_contain`] is `true` for every key the filter was built
@@ -75,6 +82,11 @@ impl KeyFilter {
     /// Build a filter with `slots_per_key` slots per key, rounded up to a
     /// power of two between 64 and 2^24 slots (2 MiB).
     pub(crate) fn new(keys: impl ExactSizeIterator<Item = u32>, slots_per_key: usize) -> Self {
+        Self::of_mixed(keys.map(mix), slots_per_key)
+    }
+
+    /// [`new`](Self::new) for keys that went through [`mix`].
+    fn of_mixed(keys: impl ExactSizeIterator<Item = u32>, slots_per_key: usize) -> Self {
         let slots = keys
             .len()
             .saturating_mul(slots_per_key)
@@ -85,22 +97,22 @@ impl KeyFilter {
             shift: 32 - slots.trailing_zeros(),
         };
         for key in keys {
-            let slot = filter.slot(key);
+            let slot = (key >> filter.shift) as usize;
             filter.words[slot / 64] |= 1 << (slot % 64);
         }
         filter
-    }
-
-    #[inline]
-    fn slot(&self, key: u32) -> usize {
-        (key.wrapping_mul(0x9E37_79B1) >> self.shift) as usize
     }
 
     /// `false` only if `key` is not one of the keys the filter was built
     /// from.
     #[inline]
     pub(crate) fn may_contain(&self, key: u32) -> bool {
-        let slot = self.slot(key);
+        self.may_contain_mixed(mix(key))
+    }
+
+    #[inline]
+    fn may_contain_mixed(&self, key: u32) -> bool {
+        let slot = (key >> self.shift) as usize;
         self.words[slot / 64] & (1 << (slot % 64)) != 0
     }
 }
@@ -108,24 +120,24 @@ impl KeyFilter {
 /// A sorted inverted index over one reference's `(hash, posting)` pairs. A
 /// posting is `t_anchor` for Wang and `(t_anchor, t_c)` for Panako.
 ///
-/// Replaces `HashMap<hash, Vec<posting>>` with a single sort + three
-/// flat arrays (`hashes`, `starts`, `postings`). Lookup is binary search
-/// on `hashes` followed by a contiguous slice on `postings`.
-///
-/// # Performance vs HashMap
-///
-/// - Build: O(N log N), single sort + 3 compact arrays (vs N+1 allocs).
-/// - Lookup: binary search O(log U) per query hash (U = unique hashes).
-///   A song-length fingerprint has tens of thousands, so log₂U ≈ 15.
-/// - Cache: flat contiguous arrays beat pointer-chasing hash-table probes.
+/// Replaces `HashMap<hash, Vec<posting>>` with flat arrays ordered by the
+/// mixed hash (see [`mix`]). The top bits of a mixed hash pick a slot, and
+/// `slots` says which hashes are in it, about one. Hashes crafted to share a
+/// slot are still found by binary search.
 #[derive(Clone, Debug)]
 pub(crate) struct SortedPostings<P> {
-    /// Unique hashes in ascending order.
+    /// Unique mixed hashes in ascending order.
     hashes: Vec<u32>,
+    /// Answers most lookups of an absent hash with one predictable branch.
+    filter: KeyFilter,
+    /// The hashes of slot `s` are `hashes[slots[s]..slots[s + 1]]`.
+    slots: Vec<u32>,
+    /// `32 − log2(number of slots)`.
+    shift: u32,
     /// `starts[i]` is the first index into `postings` for `hashes[i]`.
     /// `starts[i+1]` is one-past-last (so `starts.len() == hashes.len() + 1`).
     starts: Vec<u32>,
-    /// Postings, grouped by hash, in the order the pairs were in.
+    /// Postings, grouped by hash.
     postings: Vec<P>,
 }
 
@@ -136,9 +148,8 @@ impl SortedPostings<u32> {
     /// positions (stop-hash removal). Returns `None` if nothing remains.
     #[cfg(test)]
     pub(crate) fn build(pairs: &[(u32, u32)], max_postings: u32) -> Option<Self> {
-        let mut sorted = pairs.to_vec();
-        sorted.sort_unstable();
-        Self::from_sorted(&sorted, max_postings)
+        let pairs = pairs.iter().map(|&(hash, t)| (mix(hash), t)).collect();
+        Self::from_pairs(pairs, max_postings, |slot| slot.sort_unstable())
     }
 
     /// Build from [`WangHash`] anchors without an intermediate projection
@@ -153,10 +164,9 @@ impl SortedPostings<u32> {
         max_postings: u32,
         wanted: Option<&KeyFilter>,
     ) -> Option<Self> {
-        let mut pairs = wanted_pairs(hashes, |h| (h.hash, h.t_anchor), wanted);
+        let pairs = wanted_pairs(hashes, |h| (h.hash, h.t_anchor), wanted);
         // By anchor within a hash.
-        pairs.sort_unstable();
-        Self::from_sorted(&pairs, max_postings)
+        Self::from_pairs(pairs, max_postings, |slot| slot.sort_unstable())
     }
 }
 
@@ -171,33 +181,81 @@ impl SortedPostings<(u32, u32)> {
         max_postings: u32,
         wanted: Option<&KeyFilter>,
     ) -> Option<Self> {
-        let mut pairs = wanted_pairs(hashes, |h| (h.hash, (h.t_anchor, h.t_c)), wanted);
+        let pairs = wanted_pairs(hashes, |h| (h.hash, (h.t_anchor, h.t_c)), wanted);
         // Stable: see above.
-        pairs.sort_by_key(|&(hash, _)| hash);
-        Self::from_sorted(&pairs, max_postings)
+        Self::from_pairs(pairs, max_postings, |slot| {
+            slot.sort_by_key(|&(hash, _)| hash)
+        })
     }
 }
 
-/// `pair` of every hash whose key `wanted` may contain, or of all of them.
+/// `pair` of every hash whose key `wanted` may contain, or of all of them,
+/// with the hash mixed.
 fn wanted_pairs<H, P>(
     hashes: &[H],
     pair: impl Fn(&H) -> (u32, P),
     wanted: Option<&KeyFilter>,
 ) -> Vec<(u32, P)> {
+    let mixed = |(hash, posting)| (mix(hash), posting);
     match wanted {
-        None => hashes.iter().map(pair).collect(),
+        None => hashes.iter().map(pair).map(mixed).collect(),
         Some(wanted) => hashes
             .iter()
             .map(pair)
             .filter(|&(hash, _)| wanted.may_contain(hash))
+            .map(mixed)
             .collect(),
     }
 }
 
 impl<P: Copy> SortedPostings<P> {
-    /// Build from pairs sorted by hash. A hash with more than `max_postings`
-    /// of them is left out; `None` if that leaves nothing.
-    fn from_sorted(sorted: &[(u32, P)], max_postings: u32) -> Option<Self> {
+    /// Build from `(mixed hash, posting)` pairs. `sort_slot` gets the pairs
+    /// of one slot, in the order they came in, and sorts them by hash. A hash
+    /// with more than `max_postings` of them is left out; `None` if that
+    /// leaves nothing.
+    fn from_pairs(
+        mut pairs: Vec<(u32, P)>,
+        max_postings: u32,
+        sort_slot: impl Fn(&mut [(u32, P)]),
+    ) -> Option<Self> {
+        /// Up to this many pairs are sorted directly.
+        const FEW: usize = 32;
+
+        if pairs.is_empty() {
+            return None;
+        }
+        let n_slots = pairs.len().clamp(16, 1 << 24).next_power_of_two();
+        let shift = 32 - n_slots.trailing_zeros();
+        let slot = |hash: u32| (hash >> shift) as usize;
+
+        let mut slots = alloc::vec![0u32; n_slots + 1];
+        let sorted = if pairs.len() <= FEW {
+            // Sorted by hash is sorted by slot too.
+            sort_slot(&mut pairs);
+            pairs
+        } else {
+            // A counting sort by slot, then the few pairs of each by hash.
+            for &(hash, _) in &pairs {
+                slots[slot(hash) + 1] += 1;
+            }
+            for s in 0..n_slots {
+                slots[s + 1] += slots[s];
+            }
+            let mut sorted = pairs.clone();
+            for &pair in &pairs {
+                let next = &mut slots[slot(pair.0)];
+                sorted[*next as usize] = pair;
+                *next += 1;
+            }
+            slots.fill(0);
+            for of_slot in sorted.chunk_by_mut(|a, b| slot(a.0) == slot(b.0)) {
+                if of_slot.len() > 1 {
+                    sort_slot(of_slot);
+                }
+            }
+            sorted
+        };
+
         // One run per hash; a run longer than `max_postings` is a stop-hash.
         let kept_runs = || {
             sorted
@@ -222,8 +280,18 @@ impl<P: Copy> SortedPostings<P> {
         }
         starts.push(postings.len() as u32); // sentinel
 
+        for &hash in &hashes {
+            slots[slot(hash) + 1] += 1;
+        }
+        for s in 0..n_slots {
+            slots[s + 1] += slots[s];
+        }
+
         Some(Self {
+            filter: KeyFilter::of_mixed(hashes.iter().copied(), 16),
             hashes,
+            slots,
+            shift,
             starts,
             postings,
         })
@@ -233,14 +301,28 @@ impl<P: Copy> SortedPostings<P> {
     /// in ascending order.
     #[inline]
     pub(crate) fn get(&self, hash: u32) -> &[P] {
-        match self.hashes.binary_search(&hash) {
-            Ok(idx) => {
-                let lo = self.starts[idx] as usize;
-                let hi = self.starts[idx + 1] as usize;
-                &self.postings[lo..hi]
-            }
-            Err(_) => &[],
+        &self.postings[self.range(hash)]
+    }
+
+    /// Where the postings of `hash` are in [`all`](Self::all).
+    #[inline]
+    pub(crate) fn range(&self, hash: u32) -> core::ops::Range<usize> {
+        let hash = mix(hash);
+        if !self.filter.may_contain_mixed(hash) {
+            return 0..0;
         }
+        let slot = (hash >> self.shift) as usize;
+        let first = self.slots[slot] as usize;
+        match self.hashes[first..self.slots[slot + 1] as usize].binary_search(&hash) {
+            Ok(i) => self.starts[first + i] as usize..self.starts[first + i + 1] as usize,
+            Err(_) => 0..0,
+        }
+    }
+
+    /// Every posting, grouped by hash.
+    #[inline]
+    pub(crate) fn all(&self) -> &[P] {
+        &self.postings
     }
 
     /// Total number of postings.
@@ -325,6 +407,36 @@ mod tests {
         assert_eq!(sp.hashes.capacity(), 50);
         assert_eq!(sp.starts.capacity(), 51);
         assert_eq!(sp.postings.capacity(), 500);
+    }
+
+    /// Hashes that all fall in one slot are told apart, and Panako's postings
+    /// keep the order of the fingerprint.
+    #[test]
+    fn colliding_hashes_keep_their_postings_in_order() {
+        use crate::classical::PanakoHash;
+
+        let colliding: Vec<u32> = (0..u32::MAX)
+            .filter(|&hash| mix(hash) >> 20 == 0)
+            .take(40)
+            .collect();
+        let reference: Vec<PanakoHash> = (0..200_u32)
+            .map(|i| PanakoHash {
+                hash: colliding[(i * 7 % 40) as usize],
+                t_anchor: 1_000 - i,
+                t_b: 1_001,
+                t_c: 1_002 + i,
+            })
+            .collect();
+        let index = SortedPostings::build_from_panako(&reference, 100, None).unwrap();
+        assert_eq!(index.num_hashes(), 40);
+        for &hash in &colliding {
+            let expected: Vec<(u32, u32)> = reference
+                .iter()
+                .filter(|h| h.hash == hash)
+                .map(|h| (h.t_anchor, h.t_c))
+                .collect();
+            assert_eq!(index.get(hash), expected);
+        }
     }
 
     #[test]

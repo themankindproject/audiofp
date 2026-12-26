@@ -727,9 +727,8 @@ true match spikes at one.
 **Algorithm, step by step (defaults in parentheses):**
 
 1. **Index the reference** — `hash → [t_anchor]`, dropping hashes whose
-   posting list exceeds `max_postings_per_hash` (100). Internally a sorted
-   flat array with binary search (`SortedPostings`) — one allocation, no
-   per-hash `Vec`s.
+   posting list exceeds `max_postings_per_hash` (100). Internally a few flat
+   arrays with a slot table in front (`SortedPostings`), no per-hash `Vec`s.
 2. **Vote** — for each query hash that hits the index, compute
    `δ = t_ref − t_query` and bump a dense histogram bin. The histogram spans
    `[−q_max, r_max]`, capped at 10 000 000 bins (≈4 min × 62.5 fps is ~18 K
@@ -776,11 +775,11 @@ fn main() {
 #### Prebuilt index for repeated 1:1 matches
 
 `matcher.match_one` rebuilds the reference's inverted index on **every
-call** (`SortedPostings` is sorted per match — O(R log R)). When the same
+call** (`SortedPostings`, one O(R) pass per match). When the same
 reference is matched against many queries (batch 1:1, query loops against a
 fixed catalog, streaming identification), build a [`WangRefIndex`] once and
 reuse it via [`WangMatcher::match_one_prebuilt`]; the per-query cost drops
-to the pure O(Q log U + range) voting pass. Both entry points agree by
+to the pure O(Q + range) voting pass. Both entry points agree by
 construction — `match_one` is exactly build-then-`match_one_prebuilt`.
 
 ```rust
