@@ -4,17 +4,18 @@
 //! (2·neighborhood_f+1)` box around each cell, filters by magnitude floor,
 //! and applies a per-second target count so dense regions don't dominate.
 //!
-//! The 2-D rolling max is separable. The horizontal (frequency) pass uses
-//! doubling over a NaN-padded row — `log2(window)` contiguous SIMD max
-//! passes — and the vertical (time) pass streams rows through a van Herk /
-//! Gil-Werman block max (about three vector max ops per row for any window
-//! size). Both are exact, so results are identical to a brute-force
-//! window max, and only `O(neighborhood_t · n_bins)` scratch is held.
+//! The maximum over frequency uses doubling over a padded row:
+//! `log2(window)` contiguous SIMD max passes. Over time, only the few cells
+//! that lead their own row are followed, and compared with the row maxima
+//! before and after them. Results are identical to a brute-force window max,
+//! and only `O(neighborhood_t · n_bins)` scratch is held.
 
 use alloc::collections::{BinaryHeap, VecDeque};
 #[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
+
+use super::peak_scan::{PeakScan, Plain, PowerDb};
 
 /// One peak emitted by [`PeakPicker`].
 ///
@@ -114,41 +115,33 @@ impl Default for PeakPickerConfig {
 /// ```
 pub struct PeakPicker {
     cfg: PeakPickerConfig,
-    /// NaN-padded horizontal scratch (`n_bins + 2·neighborhood_f`).
-    hpad: Vec<f32>,
-    /// Streaming vertical max over the horizontal-max rows.
-    vert: VertMax,
-    /// Ring of the last `neighborhood_t + 1` raw rows: a row's candidates
-    /// are tested once its full vertical window has been seen.
-    raw_ring: Vec<f32>,
-    /// 2-D max row of the centre currently being emitted.
-    vmax_row: Vec<f32>,
-    /// Geometry of the in-progress `begin` … `finish` pass.
-    n_bins: usize,
-    rows_pushed: usize,
-    /// Pooled candidate buffer — avoids a per-call heap allocation. With a
-    /// per-second cap this holds only the survivors of *finished* buckets.
-    candidates: Vec<Peak>,
-    /// Candidates of the row being emitted (at most `n_bins`); only used
-    /// when the per-second cap is active.
-    row_candidates: Vec<Peak>,
-    /// Best `target_per_sec` peaks of the one-second bucket in progress,
-    /// worst on top. Candidates arrive in `(t_frame, f_bin)` order, so
-    /// buckets are contiguous and only one is ever open.
+    scan: PeakScan,
+    chosen: Selection,
+}
+
+/// The peaks kept so far, at most `target` per one-second bucket.
+#[derive(Default)]
+struct Selection {
+    /// Per-second cap, `None` when there is none.
+    target: Option<usize>,
+    /// Bucket width in frames.
+    bucket_rate: f32,
+    /// With a cap this holds only the survivors of *finished* buckets.
+    peaks: Vec<Peak>,
+    /// Best `target` peaks of the one-second bucket in progress, worst on
+    /// top. Peaks arrive in `(t_frame, f_bin)` order, so buckets are
+    /// contiguous and only one is ever open.
     bucket_heap: BinaryHeap<BucketPeak>,
     /// Bucket the heap currently belongs to.
     bucket_id: Option<u32>,
-    /// `frames_per_sec` of the in-progress pass (bucket width in frames).
-    bucket_rate: f32,
 }
 
 impl core::fmt::Debug for PeakPicker {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PeakPicker")
             .field("config", &self.cfg)
-            .field("n_bins", &self.n_bins)
-            .field("rows_pushed", &self.rows_pushed)
-            .field("bucket_id", &self.bucket_id)
+            .field("rows_pushed", &self.scan.n_rows())
+            .field("bucket_id", &self.chosen.bucket_id)
             .finish_non_exhaustive()
     }
 }
@@ -177,9 +170,9 @@ impl PartialOrd for BucketPeak {
 
 impl Ord for BucketPeak {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        // Candidate magnitudes are never NaN (`emit_candidates` requires
-        // `mag > floor`), so `partial_cmp` is total here; the fallback
-        // mirrors `adaptive_per_second`.
+        // Magnitudes of peaks are never NaN (they are above the floor), so
+        // `partial_cmp` is total here; the fallback mirrors
+        // `adaptive_per_second`.
         other
             .0
             .mag
@@ -194,18 +187,9 @@ impl PeakPicker {
     #[must_use]
     pub fn new(cfg: PeakPickerConfig) -> Self {
         Self {
+            scan: PeakScan::new(cfg.neighborhood_t, cfg.neighborhood_f),
             cfg,
-            hpad: Vec::new(),
-            vert: VertMax::default(),
-            raw_ring: Vec::new(),
-            vmax_row: Vec::new(),
-            n_bins: 0,
-            rows_pushed: 0,
-            candidates: Vec::new(),
-            row_candidates: Vec::new(),
-            bucket_heap: BinaryHeap::new(),
-            bucket_id: None,
-            bucket_rate: 0.0,
+            chosen: Selection::default(),
         }
     }
 
@@ -249,20 +233,24 @@ impl PeakPicker {
         }
         assert_eq!(spec.len(), n_frames * n_bins, "spec length mismatch");
         self.begin(n_frames, n_bins, frames_per_sec);
+        // A cell must exceed both floors, and exceeds none that is a NaN.
+        let min = match self.cfg.min_magnitude_linear {
+            Some(linear) if linear.is_nan() || linear > self.cfg.min_magnitude_db => linear,
+            _ => self.cfg.min_magnitude_db,
+        };
         for row in spec.chunks_exact(n_bins) {
-            self.push_row(row);
+            self.scan
+                .push(Plain, row, min, |peak| self.chosen.accept(peak));
         }
         self.finish()
     }
 
-    /// Start a row-streaming pick over an `(n_frames, n_bins)`
-    /// spectrogram. Feed exactly `n_frames` rows with
-    /// [`push_row`](Self::push_row), then call [`finish`](Self::finish).
+    /// Start a row-streaming pick over an `(n_frames, n_bins)` spectrogram.
+    /// Feed exactly `n_frames` rows with [`push_power`](Self::push_power),
+    /// then call [`finish`](Self::finish).
     ///
-    /// Produces the same peaks as [`pick`](Self::pick) on the same rows
-    /// (`pick` is implemented on top of it) while holding only
-    /// `O((neighborhood_t + 1) · n_bins)` floats of scratch instead of the
-    /// whole spectrogram, so front-ends can compute rows on the fly.
+    /// Holds `O((neighborhood_t + 1) · n_bins)` floats of scratch instead of
+    /// the whole spectrogram, so front-ends can compute rows on the fly.
     pub(crate) fn begin(&mut self, n_frames: usize, n_bins: usize, frames_per_sec: f32) {
         // `Peak::f_bin` is a u16; a larger spectrogram would wrap the bin
         // index. Unreachable for any realistic n_fft (see "Bin-index range").
@@ -270,25 +258,7 @@ impl PeakPicker {
             n_bins <= u16::MAX as usize + 1,
             "n_bins {n_bins} exceeds u16 range of Peak::f_bin"
         );
-        let kt = self.cfg.neighborhood_t;
-        let kf = self.cfg.neighborhood_f;
-        self.n_bins = n_bins;
-        self.rows_pushed = 0;
-        self.bucket_heap.clear();
-        self.bucket_id = None;
-        self.bucket_rate = frames_per_sec;
-        resize_scratch(&mut self.hpad, n_bins + 2 * kf);
-        resize_scratch(&mut self.raw_ring, (kt + 1) * n_bins);
-        resize_scratch(&mut self.vmax_row, n_bins);
-        self.vert.reset(2 * kt + 1, n_bins);
-        // Leading edge: the window of row 0 is clamped at the start. A
-        // `-inf` row never wins a max, so `kt` of them reproduce the clamp
-        // exactly (and cannot complete a window yet: kt < 2·kt + 1).
-        for _ in 0..kt {
-            self.vert.next_slot().fill(f32::NEG_INFINITY);
-            self.vert.commit(true, None);
-        }
-
+        self.scan.begin(n_bins);
         let target_per_sec = self.cfg.target_per_sec;
         // Upper bound on candidate peaks (fps × target/s), doubled as
         // headroom, floored at 64 so the reserve is non-trivial even when
@@ -312,120 +282,68 @@ impl PeakPicker {
         } else {
             64
         };
-        self.candidates.clear();
-        // `self.candidates` is moved out of `self` by the `mem::take` in
-        // `finish` (the caller owns the returned peaks), so its capacity is
-        // NOT retained across passes — this reserve runs once per pass.
-        // That is amortised over the whole spectrogram, so per-call
-        // allocation is not on the hot path.
-        if self.candidates.capacity() < upper {
-            self.candidates.reserve(upper - self.candidates.capacity());
-        }
+        // `finish` moves the peaks out of `self` (the caller owns them), so
+        // their capacity is not retained across passes and this reserve runs
+        // once per pass. That is amortised over the whole spectrogram.
+        let mut peaks = core::mem::take(&mut self.chosen.peaks);
+        peaks.clear();
+        peaks.reserve(upper);
+        self.chosen.start(target_per_sec, frames_per_sec, peaks);
     }
 
-    /// Feed the next spectrogram row (length `n_bins` from
-    /// [`begin`](Self::begin)).
-    pub(crate) fn push_row(&mut self, row: &[f32]) {
-        let n_bins = self.n_bins;
-        debug_assert_eq!(row.len(), n_bins);
-        let ring_rows = self.cfg.neighborhood_t + 1;
-        let slot = self.rows_pushed % ring_rows;
-        self.raw_ring[slot * n_bins..(slot + 1) * n_bins].copy_from_slice(row);
-        self.rows_pushed += 1;
-        let nan_free = hmax_row(
-            row,
-            self.cfg.neighborhood_f,
-            &mut self.hpad,
-            self.vert.next_slot(),
-        );
-        self.commit_and_emit(nan_free);
+    /// Feed the next row, as power, of a spectrogram whose peaks are picked
+    /// in dB. `min_magnitude_linear` does not apply.
+    pub(crate) fn push_power(&mut self, scale: PowerDb, row: &[f32]) {
+        self.scan
+            .push(scale, row, self.cfg.min_magnitude_db, |peak| {
+                self.chosen.accept(peak);
+            });
     }
 
-    /// Drain the trailing edge and return the peaks sorted by
-    /// `(t_frame, f_bin)`.
+    /// Feed the last row of such a spectrogram, already converted to dB.
+    pub(crate) fn push_last_db(&mut self, scale: PowerDb, row: &[f32]) {
+        self.scan
+            .push_last(scale, row, self.cfg.min_magnitude_db, |peak| {
+                self.chosen.accept(peak);
+            });
+    }
+
+    /// Return the peaks, sorted by `(t_frame, f_bin)`.
     pub(crate) fn finish(&mut self) -> Vec<Peak> {
-        // Trailing edge: `-inf` rows reproduce the end-of-spectrogram clamp.
-        for _ in 0..self.cfg.neighborhood_t {
-            self.vert.next_slot().fill(f32::NEG_INFINITY);
-            self.commit_and_emit(true);
-        }
-        // The last bucket is still open.
-        self.flush_bucket();
+        self.scan.finish(|peak| self.chosen.accept(peak));
+        self.chosen.finish()
+    }
+}
+
+impl Selection {
+    fn start(&mut self, target_per_sec: usize, bucket_rate: f32, peaks: Vec<Peak>) {
+        self.target = (target_per_sec > 0 && bucket_rate > 0.0).then_some(target_per_sec);
+        self.bucket_rate = bucket_rate;
+        self.peaks = peaks;
+        self.bucket_heap.clear();
         self.bucket_id = None;
-
-        self.candidates
-            .sort_unstable_by_key(|p| (p.t_frame, p.f_bin));
-        core::mem::take(&mut self.candidates)
     }
 
-    /// Commit the row just written into the vertical engine's slot
-    /// (`row_nan_free`: it is known to hold no NaN); when a centre row's
-    /// full window is complete, test its cells.
+    /// Offer one peak to its one-second bucket, keeping the best `target` by
+    /// (magnitude desc, position asc). A dense row (every cell of a flat
+    /// plateau is a peak) thus never accumulates across the whole clip.
     #[inline]
-    fn commit_and_emit(&mut self, row_nan_free: bool) {
-        let w = self.vert.w;
-        let pos = self.vert.pos;
-        if pos + 1 < w {
-            self.vert.commit(row_nan_free, None);
+    fn accept(&mut self, peak: Peak) {
+        let Some(target) = self.target else {
+            self.peaks.push(peak);
             return;
-        }
-        self.vert.commit(row_nan_free, Some(&mut self.vmax_row));
-        // Padded row `pos` completed the window of padded row
-        // `pos + 1 - w`, which is original row `pos + 1 - w` (the `kt`
-        // leading pads shift both window ends equally).
-        let t = pos + 1 - w;
-        let n_bins = self.n_bins;
-        let slot = t % (self.cfg.neighborhood_t + 1);
-        if self.caps_per_second() {
-            // Bounded path: never let a dense row (a flat plateau makes
-            // every cell a candidate) accumulate across the whole clip.
-            self.row_candidates.clear();
-            emit_candidates(
-                &self.raw_ring[slot * n_bins..(slot + 1) * n_bins],
-                &self.vmax_row,
-                t as u32,
-                self.cfg.min_magnitude_db,
-                self.cfg.min_magnitude_linear,
-                &mut self.row_candidates,
-            );
-            for i in 0..self.row_candidates.len() {
-                let peak = self.row_candidates[i];
-                self.accept_bucket_peak(peak);
-            }
-        } else {
-            emit_candidates(
-                &self.raw_ring[slot * n_bins..(slot + 1) * n_bins],
-                &self.vmax_row,
-                t as u32,
-                self.cfg.min_magnitude_db,
-                self.cfg.min_magnitude_linear,
-                &mut self.candidates,
-            );
-        }
-    }
-
-    /// Whether the per-second cap applies to this pass (same condition the
-    /// old end-of-pass `adaptive_per_second` call used).
-    #[inline]
-    fn caps_per_second(&self) -> bool {
-        self.cfg.target_per_sec > 0 && self.bucket_rate > 0.0
-    }
-
-    /// Offer one candidate to its one-second bucket, keeping the best
-    /// `target_per_sec` by (magnitude desc, position asc).
-    #[inline]
-    fn accept_bucket_peak(&mut self, peak: Peak) {
+        };
         // Same expression `adaptive_per_second` buckets with.
         let bucket = (peak.t_frame as f32 / self.bucket_rate) as u32;
         if self.bucket_id != Some(bucket) {
-            // Candidates arrive in increasing t_frame, and the bucket map
-            // is monotone in t_frame, so a finished bucket never reopens.
+            // Peaks arrive in increasing t_frame, and the bucket map is
+            // monotone in t_frame, so a finished bucket never reopens.
             debug_assert!(self.bucket_id.is_none_or(|b| bucket > b));
             self.flush_bucket();
             self.bucket_id = Some(bucket);
         }
         let entry = BucketPeak(peak);
-        if self.bucket_heap.len() < self.cfg.target_per_sec {
+        if self.bucket_heap.len() < target {
             self.bucket_heap.push(entry);
         } else if self.bucket_heap.peek().is_some_and(|worst| entry < *worst) {
             self.bucket_heap.pop();
@@ -433,11 +351,19 @@ impl PeakPicker {
         }
     }
 
-    /// Move the open bucket's survivors into `candidates` (unordered —
-    /// `finish` sorts by position).
+    /// Move the open bucket's survivors into `peaks` (unordered — `finish`
+    /// sorts by position).
     fn flush_bucket(&mut self) {
-        self.candidates
+        self.peaks
             .extend(self.bucket_heap.drain().map(|entry| entry.0));
+    }
+
+    fn finish(&mut self) -> Vec<Peak> {
+        // The last bucket is still open.
+        self.flush_bucket();
+        self.bucket_id = None;
+        self.peaks.sort_unstable_by_key(|p| (p.t_frame, p.f_bin));
+        core::mem::take(&mut self.peaks)
     }
 }
 
@@ -477,7 +403,7 @@ fn lane_max<const NAN_FREE: bool>(a: wide::f32x8, b: wide::f32x8) -> wide::f32x8
 
 /// Whether `row` holds a NaN anywhere.
 #[inline]
-fn has_nan(row: &[f32]) -> bool {
+pub(super) fn has_nan(row: &[f32]) -> bool {
     let (chunks, tail) = row.as_chunks::<8>();
     let mut unordered = wide::f32x8::ZERO;
     for &chunk in chunks {
@@ -590,6 +516,14 @@ fn hmax_row_with<const NAN_FREE: bool>(row: &[f32], k: usize, pad: &mut [f32], o
     pad[..k].fill(edge);
     pad[k..k + n].copy_from_slice(row);
     pad[k + n..].fill(edge);
+    hmax_padded::<NAN_FREE>(k, pad, out);
+}
+
+/// The max passes of [`hmax_row`], on a row already in `pad` between `k`
+/// cells of padding on either side.
+#[inline]
+pub(super) fn hmax_padded<const NAN_FREE: bool>(k: usize, pad: &mut [f32], out: &mut [f32]) {
+    let n = out.len();
     let w = 2 * k + 1;
     let p = 1usize << (usize::BITS - 1 - w.leading_zeros());
     let len = pad.len();
@@ -731,60 +665,6 @@ impl VertMax {
             // so slot `a % w > j_last` still holds that block's suffix.
             debug_assert!(j_last < w - 1 && a % w > j_last);
             max_pair_into::<NAN_FREE>(&self.rows[row(a % w)], &self.g, out);
-        }
-    }
-}
-
-/// Push every cell of row `t` that clears the floors and equals its
-/// neighbourhood max (`>=`, so plateau cells all count), in ascending
-/// bin order.
-///
-/// Branch-free 8-wide compare + bitmask: peaks are sparse, so most
-/// chunks are rejected with one mask test. Lane-for-lane the predicate is
-/// the scalar one — ordered comparisons are `false` for NaN in both.
-#[inline]
-fn emit_candidates(
-    raw: &[f32],
-    vmax: &[f32],
-    t: u32,
-    min_mag: f32,
-    min_mag_linear: Option<f32>,
-    out: &mut Vec<Peak>,
-) {
-    use crate::dsp::simd::load8;
-    use wide::f32x8;
-
-    debug_assert_eq!(raw.len(), vmax.len());
-    let n = raw.len();
-    let floor = f32x8::splat(min_mag);
-    let lin = min_mag_linear.map(f32x8::splat);
-    let mut push = |f: usize| {
-        out.push(Peak {
-            t_frame: t,
-            f_bin: f as u16,
-            _pad: 0,
-            mag: raw[f],
-        });
-    };
-    let mut off = 0;
-    while off + 8 <= n {
-        let v = load8(raw, off);
-        let mut m = v.simd_gt(floor) & v.simd_ge(load8(vmax, off));
-        if let Some(lin) = lin {
-            m &= v.simd_gt(lin);
-        }
-        let mut bits = m.to_bitmask();
-        while bits != 0 {
-            push(off + bits.trailing_zeros() as usize);
-            bits &= bits - 1;
-        }
-        off += 8;
-    }
-    for f in off..n {
-        let v = raw[f];
-        let above_floor = v > min_mag && min_mag_linear.is_none_or(|lin| v > lin);
-        if above_floor && v >= vmax[f] {
-            push(f);
         }
     }
 }
@@ -1992,11 +1872,12 @@ mod tests {
         let row = [1.0_f32; 64];
         picker.begin(n_frames, n_bins, fps);
         for t in 0..n_frames {
-            picker.push_row(&row);
+            picker.scan.push(Plain, &row, 0.0, |peak| {
+                picker.chosen.accept(peak);
+            });
             let finished_buckets = t / 100 + 1;
-            assert!(picker.candidates.len() <= finished_buckets * k, "t={t}");
-            assert!(picker.bucket_heap.len() <= k, "t={t}");
-            assert!(picker.row_candidates.len() <= n_bins, "t={t}");
+            assert!(picker.chosen.peaks.len() <= finished_buckets * k, "t={t}");
+            assert!(picker.chosen.bucket_heap.len() <= k, "t={t}");
         }
         let peaks = picker.finish();
         assert_eq!(peaks.len(), 10 * k);

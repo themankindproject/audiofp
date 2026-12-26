@@ -428,8 +428,7 @@ fn quantise_freq(bin: u16) -> u32 {
 
 /// Streaming Wang fingerprinter — fully incremental.
 ///
-/// Maintains a rolling spectrogram window (`2·neighborhood_t + 1` rows),
-/// detects peaks frame-by-frame as they ripen, accumulates per-second
+/// Detects peaks frame by frame as they ripen, accumulates per-second
 /// candidate buckets, finalises buckets via the per-second adaptive
 /// threshold, and grows per-anchor target heaps until each anchor's
 /// target zone is fully observed. Per-push CPU cost is proportional to
@@ -1106,10 +1105,11 @@ mod tests {
         let chunk = 256usize;
 
         let mut s = StreamingWang::default();
-        let max_spec_rows = PEAK_NEIGHBOURHOOD + 1;
+        // One waiting candidate per box of the picker, across the spectrum.
+        let max_waiting = (N_FFT / 2 + 1).div_ceil(PEAK_NEIGHBOURHOOD + 1);
 
         let mut peak_carry = 0usize;
-        let mut peak_spec_rows = 0usize;
+        let mut peak_waiting = 0usize;
         let mut peak_bucket_pending = 0usize;
         let mut peak_anchors = 0usize;
 
@@ -1118,23 +1118,20 @@ mod tests {
             let end = (start + chunk).min(samples.len());
             let _ = s.push(&samples[start..end]).unwrap();
             peak_carry = peak_carry.max(s.core.sample_carry.len());
-            peak_spec_rows = peak_spec_rows.max(s.core.spec_n_rows);
+            peak_waiting = peak_waiting.max(s.core.scan.n_waiting());
             peak_bucket_pending = peak_bucket_pending.max(s.core.bucket_pending.len());
             peak_anchors = peak_anchors.max(s.core.pending_anchors.len());
 
             // Hard structural invariants — must hold every push.
             assert!(s.core.sample_carry.len() < N_FFT);
-            assert!(s.core.spec_n_rows <= max_spec_rows);
+            assert!(s.core.scan.n_waiting() <= max_waiting);
             start = end;
         }
 
         // Tight ceilings on the peaks observed across the whole run at
         // default config (peaks_per_sec=30, target_zone_t=63 frames ≈
         // 1 s of bucket coverage, fan_out=5).
-        assert_eq!(
-            peak_spec_rows, max_spec_rows,
-            "spec window should fill once the stream is long enough",
-        );
+        assert!(peak_waiting > 0, "no candidate ever waited");
         assert!(peak_carry < N_FFT, "peak_carry {peak_carry}");
         assert!(
             peak_bucket_pending <= 3,

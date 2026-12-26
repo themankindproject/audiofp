@@ -1234,10 +1234,11 @@ mod tests {
         let chunk = 256usize;
 
         let mut s = StreamingPanako::default();
-        let max_spec_rows = PEAK_NEIGHBOURHOOD + 1;
+        // One waiting candidate per box of the picker, across the spectrum.
+        let max_waiting = (N_FFT / 2 + 1).div_ceil(PEAK_NEIGHBOURHOOD + 1);
 
         let mut peak_carry = 0usize;
-        let mut peak_spec_rows = 0usize;
+        let mut peak_waiting = 0usize;
         let mut peak_bucket_pending = 0usize;
         let mut peak_anchors = 0usize;
 
@@ -1246,18 +1247,18 @@ mod tests {
             let end = (start + chunk).min(samples.len());
             let _ = s.push(&samples[start..end]).unwrap();
             peak_carry = peak_carry.max(s.core.sample_carry.len());
-            peak_spec_rows = peak_spec_rows.max(s.core.spec_n_rows);
+            peak_waiting = peak_waiting.max(s.core.scan.n_waiting());
             peak_bucket_pending = peak_bucket_pending.max(s.core.bucket_pending.len());
             peak_anchors = peak_anchors.max(s.core.pending_anchors.len());
 
             assert!(s.core.sample_carry.len() < N_FFT);
-            assert!(s.core.spec_n_rows <= max_spec_rows);
+            assert!(s.core.scan.n_waiting() <= max_waiting);
             start = end;
         }
 
         // target_zone_t=96 frames ≈ 1.54 s of bucket coverage at 62.5
         // fps; peaks_per_sec=30 → ~46 anchors at peak.
-        assert_eq!(peak_spec_rows, max_spec_rows);
+        assert!(peak_waiting > 0, "no candidate ever waited");
         assert!(peak_carry < N_FFT, "peak_carry {peak_carry}");
         assert!(
             peak_bucket_pending <= 3,

@@ -9,7 +9,7 @@
 //! | [`windows`]           | Tapered Hann / Hamming / Blackman generators             |
 //! | [`stft`]              | Pre-planned real-input STFT with reusable scratch        |
 //! | [`mel`]               | Triangular mel filterbank (HTK + Slaney scales)          |
-//! | [`peaks`]             | 2-D peak picker (streaming separable rolling max)        |
+//! | [`peaks`]             | 2-D peak picker                                          |
 //! | [`resample`]          | Linear and windowed-sinc Kaiser resamplers               |
 //!
 //! All modules compile under `no_std + alloc`, bare-metal targets included.
@@ -17,6 +17,7 @@
 pub(crate) mod fft;
 pub(crate) mod lane_fft;
 pub mod mel;
+pub(crate) mod peak_scan;
 pub mod peaks;
 pub mod resample;
 pub(crate) mod simd;

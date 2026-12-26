@@ -1,7 +1,7 @@
 //! Shared streaming-extraction engine for the classical fingerprinters.
 //!
 //! `StreamingWang` and `StreamingPanako` run the same pipeline — STFT
-//! front-end, rolling log-power spectrogram, incremental peak detection,
+//! front-end, incremental peak detection,
 //! per-second adaptive bucket finalisation, deferred anchor emission —
 //! and differ only in three knobs:
 //!
@@ -36,9 +36,8 @@
 //! | Haitsma       | 78.125 fps   | ~636 days of audio      |
 //!
 //! Past that point the `u32` frame counter wraps: debug builds panic on
-//! the overflowing add, and release builds stop emitting hashes (the
-//! incremental peak detector never reports a frame index below the last
-//! one it emitted). Long-lived capture processes (24/7 broadcast
+//! the overflowing add, and in release builds frame indices start again from
+//! zero in the middle of the stream, so its hashes no longer line up. Long-lived capture processes (24/7 broadcast
 //! monitoring) should call `reset()` on a segment boundary — e.g. hourly
 //! or daily — which is normal practice anyway, since matching operates on
 //! bounded windows rather than an unbounded stream. Re-creating the
@@ -49,7 +48,8 @@ use alloc::vec::Vec;
 
 use crate::TimestampMs;
 use crate::dsp::lane_fft::LANES;
-use crate::dsp::peaks::{IncrementalPeakDetector, Peak};
+use crate::dsp::peak_scan::{PeakScan, PowerDb};
+use crate::dsp::peaks::Peak;
 use crate::dsp::stft::{ShortTimeFFT, StftConfig};
 use crate::dsp::windows::WindowKind;
 use crate::pcm;
@@ -92,35 +92,14 @@ pub(crate) struct StreamCore<F> {
     /// [`pcm::PUSH_BLOCK`]).
     pub(crate) sample_carry: Vec<f32>,
 
-    // Rolling log-power spectrogram window (ring buffer, row-major): the
-    // newest row back to the one the peak detector reports on, which
-    // trails it by `neighborhood` rows. Nothing reads further back — the
-    // detector keeps its own running maximum of the older rows.
-    //
-    // audit C2: `append_frame_scratch_row` used to memmove the whole
-    // window down one row at every frame past capacity (~4 MB/s of
-    // `copy_within` at 62.5 fps for Wang's 31×513×4B window). The buffer
-    // is now a ring of rows: the new row overwrites the oldest, and rows
-    // are addressed logically (`spec_tail + row` mod capacity) so there
-    // is no data movement at all. Each row stays contiguous in memory,
-    // so the bin loops are unchanged apart from the base offset.
-    pub(crate) spec: Vec<f32>,
-    pub(crate) spec_n_rows: usize,
-    pub(crate) spec_n_bins: usize,
-    /// Ring index of the logical row 0 (the oldest row in `spec`).
-    pub(crate) spec_tail: usize,
-    pub(crate) spec_first_frame: u32,
-
-    /// Last frame the peak detector reported, `-1` before the first.
-    /// `i64` so the `u32` frame range never turns negative (an `i32`
-    /// went negative at 2³¹ frames and silently stopped finalisation).
+    /// Last frame whose peaks are all known, `-1` before the first. `i64` so
+    /// the `u32` frame range never turns negative (an `i32` went negative at
+    /// 2³¹ frames and silently stopped finalisation).
     pub(crate) last_pd_frame: i64,
 
-    pub(crate) peak_det: IncrementalPeakDetector,
-    pub(crate) peak_row_max: Vec<f32>,
-    pub(crate) frame_scratch: Vec<f32>,
-    /// Power rows of one eight-frame STFT batch (`LANES · n_bins`), copied
-    /// into `frame_scratch` one frame at a time.
+    pub(crate) scan: PeakScan,
+    scale: PowerDb,
+    /// Power rows of one eight-frame STFT batch (`LANES · n_bins`).
     pub(crate) batch_rows: Vec<f32>,
 
     // Per-second adaptive thresholding. Sorted Vec — bounded (≤ 3 entries
@@ -143,7 +122,6 @@ pub(crate) struct StreamCore<F> {
     pub(crate) hop: usize,
     pub(crate) frames_per_sec: f32,
     pub(crate) neighborhood: usize,
-    pub(crate) log_floor_power: f32,
     pub(crate) zone: Zone,
     /// Free-list of per-anchor target buffers. `finalize_bucket` pops (or
     /// allocates on first use); `emit_anchor` implementations return the
@@ -183,35 +161,8 @@ pub(crate) enum Step<'a> {
     FlushComplete,
 }
 
-/// Scan one detected spectrogram row and push every peak that clears
-/// `min_mag` and its neighbourhood maximum (`row_max`) into the bucket
-/// map. Shared by the steady-state scan and the flush drain so both apply
-/// the identical peak criterion.
-fn scan_row(
-    spec_row: &[f32],
-    row_max: &[f32],
-    abs_f: u32,
-    bucket: u32,
-    min_mag: f32,
-    bucket_pending: &mut Vec<(u32, Vec<Peak>)>,
-    bucket_pool: &mut Vec<Vec<Peak>>,
-) {
-    for (bin, (&v, &max)) in spec_row.iter().zip(row_max).enumerate() {
-        if v > min_mag && v >= max {
-            let peak = Peak {
-                t_frame: abs_f,
-                f_bin: bin as u16,
-                _pad: 0,
-                mag: v,
-            };
-            push_peak(bucket_pending, bucket_pool, bucket, peak);
-        }
-    }
-}
-
 /// Push `peak` into the per-second bucket map, creating the bucket entry
-/// if absent. Shared by the steady-state peak scan and the flush drain
-/// so the bucket-insertion order stays identical on both paths.
+/// if absent. Shared by the steady-state peak scan and the flush drain.
 ///
 /// New buckets pop their peak buffer from `bucket_pool` (or allocate on
 /// first use) instead of `vec![peak]` — the steady-state zero-alloc half
@@ -220,9 +171,10 @@ fn scan_row(
 fn push_peak(
     bucket_pending: &mut Vec<(u32, Vec<Peak>)>,
     bucket_pool: &mut Vec<Vec<Peak>>,
-    bucket: u32,
+    frames_per_sec: f32,
     peak: Peak,
 ) {
+    let bucket = (peak.t_frame as f32 / frames_per_sec) as u32;
     match bucket_pending.binary_search_by_key(&bucket, |e| e.0) {
         Ok(idx) => bucket_pending[idx].1.push(peak),
         Err(idx) => {
@@ -288,18 +240,17 @@ impl<F> StreamCore<F> {
             center: false,
         });
         let n_bins = stft.n_bins();
+        let mut scan = PeakScan::new(neighborhood, neighborhood);
+        scan.begin(n_bins);
         Self {
             stft,
             sample_carry: Vec::with_capacity(n_fft + pcm::PUSH_BLOCK),
-            spec: vec![0.0_f32; (neighborhood + 1) * n_bins],
-            spec_n_rows: 0,
-            spec_n_bins: n_bins,
-            spec_tail: 0,
-            spec_first_frame: 0,
             last_pd_frame: -1,
-            peak_det: IncrementalPeakDetector::new(neighborhood, neighborhood, n_bins),
-            peak_row_max: vec![0.0_f32; n_bins],
-            frame_scratch: vec![0.0_f32; n_bins],
+            scan,
+            scale: PowerDb {
+                floor: log_floor_power,
+                factor: crate::dsp::DB_LOG2_FACTOR,
+            },
             batch_rows: vec![0.0_f32; LANES * n_bins],
             bucket_pending: Vec::new(),
             last_finalized_bucket: -1,
@@ -318,17 +269,13 @@ impl<F> StreamCore<F> {
             hop,
             frames_per_sec: sample_rate as f32 / hop as f32,
             neighborhood,
-            log_floor_power,
             zone,
         }
     }
 
     pub(crate) fn reset(&mut self) {
         self.sample_carry.clear();
-        self.peak_det.reset();
-        self.spec_n_rows = 0;
-        self.spec_tail = 0;
-        self.spec_first_frame = 0;
+        self.scan.begin(self.stft.n_bins());
         self.last_pd_frame = -1;
         // Recycle in-flight buffers instead of dropping them, so the first
         // pass after a `reset()` (recommended on segment boundaries for
@@ -349,68 +296,6 @@ impl<F> StreamCore<F> {
         }
         self.to_finalize.clear();
         self.emitted.clear();
-    }
-
-    /// Capacity of the spec ring buffer, in rows: the row the peak detector
-    /// is reporting on and the `neighborhood` rows pushed since.
-    #[inline]
-    fn spec_capacity(&self) -> usize {
-        self.neighborhood + 1
-    }
-
-    /// Base offset of logical row `row` (0 = oldest) inside `spec`.
-    ///
-    /// Rows live at contiguous `n_bins`-long slots addressed by
-    /// `(spec_tail + row) % capacity`; no data movement ever occurs,
-    /// even when the ring wraps (audit C2).
-    #[inline]
-    fn spec_row_base(&self, row: usize) -> usize {
-        (self.spec_tail + row) % self.spec_capacity() * self.spec_n_bins
-    }
-
-    /// Append `self.frame_scratch` to the rolling spec ring, overwriting
-    /// the oldest row at capacity. Avoids both the per-frame `Vec::clone`
-    /// and the per-frame full-window memmove (audit C2).
-    fn append_frame_scratch_row(&mut self) {
-        let n_bins = self.spec_n_bins;
-        debug_assert_eq!(self.frame_scratch.len(), n_bins);
-        let cap = self.spec_capacity();
-        if self.spec_n_rows == cap {
-            // Drop the oldest row by advancing the ring — O(1), no
-            // `copy_within` of the (cap-1) older rows.
-            self.spec_tail = (self.spec_tail + 1) % cap;
-            self.spec_first_frame += 1;
-        } else {
-            self.spec_n_rows += 1;
-        }
-        let dst_start = self.spec_row_base(self.spec_n_rows - 1);
-        // Disjoint borrow: `self.spec` (mut) and `self.frame_scratch`
-        // (shared) are different fields of `self`, so this is sound.
-        self.spec[dst_start..dst_start + n_bins].copy_from_slice(&self.frame_scratch);
-    }
-
-    /// Peak-detect row `row` (spec-relative) and push survivors into
-    /// `bucket_pending`.
-    fn detect_row(&mut self, cfg: PeakCfg, row: usize) {
-        if row >= self.spec_n_rows {
-            return;
-        }
-        let n_bins = self.spec_n_bins;
-        let abs_f = self.spec_first_frame + row as u32;
-        let bucket = (abs_f as f32 / self.frames_per_sec) as u32;
-        // Ring addressing: logical row → slot offset (audit C2).
-        let row_start = self.spec_row_base(row);
-        // Disjoint field borrows (`spec`, `peak_row_max`, `bucket_pending`,
-        // `bucket_pool`) — no conflict.
-        scan_row(
-            &self.spec[row_start..row_start + n_bins],
-            &self.peak_row_max[..n_bins],
-            abs_f,
-            bucket,
-            cfg.min_anchor_mag_db,
-            &mut self.bucket_pending,
-            &mut self.bucket_pool,
-        );
     }
 
     /// Finalise one bucket: apply per-second adaptive threshold (top
@@ -739,7 +624,7 @@ impl<F> StreamCore<F> {
                 // Every frame ready in the carry, up to eight at a time, goes
                 // through one eight-lane transform; each row is bit-identical
                 // to transforming its frame alone.
-                let n_bins = self.frame_scratch.len();
+                let n_bins = self.stft.n_bins();
                 let batch = ((self.sample_carry.len() - off - n_fft) / hop + 1).min(LANES);
                 {
                     let carry = &self.sample_carry;
@@ -754,70 +639,40 @@ impl<F> StreamCore<F> {
                         )
                         .expect("batch_rows hold LANES rows and frames are exactly n_fft");
                 }
-                for j in 0..batch {
-                    self.frame_scratch
-                        .copy_from_slice(&self.batch_rows[j * n_bins..(j + 1) * n_bins]);
-                    // Every bin on the vector `log2` path, as the offline
-                    // `FrontEnd` converts every row but the last: converting
-                    // the row as a standalone buffer sent bin 512 down the
-                    // scalar tail, whose result can differ by 1 ULP and flip a
-                    // peak tie.
-                    crate::dsp::simd::db_into_split(
-                        &mut self.frame_scratch,
-                        self.log_floor_power,
-                        crate::dsp::DB_LOG2_FACTOR,
-                        usize::MAX,
-                    );
-                    self.append_frame_scratch_row();
-
-                    off += hop;
-
-                    if let Some(ripe_abs) = self
-                        .peak_det
-                        .push_row(&self.frame_scratch, &mut self.peak_row_max)
-                    {
-                        let row_idx = (ripe_abs - self.spec_first_frame) as usize;
-                        self.detect_row(cfg, row_idx);
-                        self.last_pd_frame = i64::from(ripe_abs);
-                    }
+                off += batch * hop;
+                for row in self.batch_rows[..batch * n_bins].chunks_exact(n_bins) {
+                    self.scan
+                        .push(self.scale, row, cfg.min_anchor_mag_db, |peak| {
+                            push_peak(
+                                &mut self.bucket_pending,
+                                &mut self.bucket_pool,
+                                self.frames_per_sec,
+                                peak,
+                            );
+                        });
                 }
             }
             self.sample_carry.drain(0..off);
         }
 
+        // The peaks of a row are known once `neighborhood` more have been seen.
+        let ripe = i64::from(self.scan.n_rows()) - 1 - self.neighborhood as i64;
+        self.last_pd_frame = self.last_pd_frame.max(ripe);
         self.finalize_buckets(cfg, &mut add_target, &mut emit_anchor);
     }
 
-    /// Drain the incremental peak detector's un-ripe tail rows into
-    /// `bucket_pending` and advance `last_pd_frame` past them. Shared by
-    /// both flush flavours.
-    fn drain_peak_detector(&mut self, min_mag: f32) {
-        let n_bins = self.spec_n_bins;
-        let spec = &self.spec;
-        let spec_tail = self.spec_tail;
-        let spec_cap = self.spec_capacity();
-        let spec_first_frame = self.spec_first_frame;
-        let bucket_pending = &mut self.bucket_pending;
-        let bucket_pool = &mut self.bucket_pool;
-        let last_pd = &mut self.last_pd_frame;
-        let frames_per_sec = self.frames_per_sec;
-
-        self.peak_det
-            .flush(&mut self.peak_row_max, |ripe_abs, max_row| {
-                let row_idx = (ripe_abs - spec_first_frame) as usize;
-                let bucket = (ripe_abs as f32 / frames_per_sec) as u32;
-                let row_start = (spec_tail + row_idx) % spec_cap * n_bins;
-                scan_row(
-                    &spec[row_start..row_start + n_bins],
-                    max_row,
-                    ripe_abs,
-                    bucket,
-                    min_mag,
-                    bucket_pending,
-                    bucket_pool,
-                );
-                *last_pd = i64::from(ripe_abs);
-            });
+    /// Take the peaks of the last rows as they are, without the rows that would
+    /// have followed. Shared by both flush flavours.
+    fn drain_scan(&mut self) {
+        self.scan.finish(|peak| {
+            push_peak(
+                &mut self.bucket_pending,
+                &mut self.bucket_pool,
+                self.frames_per_sec,
+                peak,
+            );
+        });
+        self.last_pd_frame = i64::from(self.scan.n_rows()) - 1;
     }
 
     /// Stage every pending bucket in `to_finalize` (ascending) and return
@@ -838,7 +693,7 @@ impl<F> StreamCore<F> {
         mut add_target: impl FnMut(&mut Vec<Peak>, Peak, PeakCfg),
         mut emit_anchor: impl FnMut(PendingAnchor, PeakCfg, &mut Vec<(TimestampMs, F)>) -> Vec<Peak>,
     ) {
-        self.drain_peak_detector(cfg.min_anchor_mag_db);
+        self.drain_scan();
 
         let n = self.stage_all_buckets();
         // Finalize + emit INTERLEAVED per bucket (not finalize-all then
@@ -883,7 +738,7 @@ impl<F> StreamCore<F> {
         mut add_target: impl FnMut(&mut Vec<Peak>, Peak, PeakCfg),
         mut emit_anchor: impl FnMut(PendingAnchor, PeakCfg, &mut Vec<(TimestampMs, F)>) -> Vec<Peak>,
     ) {
-        self.drain_peak_detector(cfg.min_anchor_mag_db);
+        self.drain_scan();
 
         let n = self.stage_all_buckets();
         for i in 0..n {
@@ -894,59 +749,5 @@ impl<F> StreamCore<F> {
         // One FIFO drain: at end of stream every anchor emits, ripe or not.
         self.emit_all_pending(cfg, &mut emit_anchor);
         self.to_finalize.clear();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spec_ring_overwrites_oldest_row_at_capacity() {
-        let mut core = StreamCore::<u32>::new(256, 64, 8_000, 2, -80.0, Zone::Inclusive, 8, 0);
-        assert_eq!(core.spec_capacity(), 3);
-        let n_bins = core.spec_n_bins;
-        core.frame_scratch = alloc::vec![0.0f32; n_bins];
-
-        // Push 12 rows into a 3-row ring: rows 0..9 must be gone,
-        // rows 9..12 must be readable as logical rows 0..3.
-        for f in 0..12u32 {
-            core.frame_scratch.fill(f as f32 / 10.0);
-            core.append_frame_scratch_row();
-        }
-
-        assert_eq!(core.spec_n_rows, 3, "ring stays at capacity");
-        assert_eq!(core.spec_first_frame, 9, "nine oldest frames dropped");
-        for row in 0..3usize {
-            let base = core.spec_row_base(row);
-            let expect = (9 + row) as f32 / 10.0;
-            assert!(
-                core.spec[base..base + n_bins].iter().all(|&v| v == expect),
-                "logical row {row} must hold frame data {expect}"
-            );
-        }
-    }
-
-    #[test]
-    fn spec_ring_reset_clears_tail() {
-        let mut core = StreamCore::<u32>::new(256, 64, 8_000, 2, -80.0, Zone::Inclusive, 8, 0);
-        core.frame_scratch = alloc::vec![1.0f32; core.spec_n_bins];
-        for _ in 0..12 {
-            core.append_frame_scratch_row();
-        }
-        assert_eq!(core.spec_first_frame, 9);
-        core.reset();
-        assert_eq!(core.spec_first_frame, 0);
-        assert_eq!(core.spec_n_rows, 0);
-        assert_eq!(core.spec_tail, 0, "ring tail must restart at slot 0");
-
-        // And appending after reset still lands in slot 0.
-        core.frame_scratch.fill(2.0);
-        core.append_frame_scratch_row();
-        assert_eq!(core.spec_row_base(0), 0);
-        assert!(
-            core.spec[..core.spec_n_bins].iter().all(|&v| v == 2.0),
-            "post-reset append must write the first slot"
-        );
     }
 }

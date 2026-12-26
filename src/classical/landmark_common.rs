@@ -8,6 +8,7 @@
 use alloc::vec::Vec;
 
 use crate::dsp::lane_fft::LANES;
+use crate::dsp::peak_scan::PowerDb;
 use crate::dsp::peaks::{Peak, PeakPicker, PeakPickerConfig};
 use crate::dsp::stft::{ShortTimeFFT, StftConfig};
 use crate::dsp::windows::WindowKind;
@@ -113,17 +114,16 @@ pub(crate) fn check_peaks(peaks: &[Peak]) -> Result<()> {
 /// differ only in hash emission, so construction and the
 /// STFT→dB→pick pipeline live here once.
 ///
-/// Frames are transformed, converted, and fed to the picker one at a
-/// time, so the spectrogram is never materialised: scratch is
-/// `O(neighborhood · n_bins)` (≈ 190 KB) instead of three
-/// `n_frames × n_bins` buffers (≈ 39 MB per minute of audio). The peaks
-/// are bit-identical to picking over the full dB spectrogram — see
-/// [`crate::dsp::simd::db_into_split`] for the one rounding detail that
-/// has to be reproduced.
+/// Frames are transformed and fed to the picker a few at a time, so the
+/// spectrogram is never materialised: scratch is `O(neighborhood · n_bins)`
+/// (≈ 110 KB) instead of three `n_frames × n_bins` buffers (≈ 39 MB per
+/// minute of audio). The picker compares powers and converts only the peaks
+/// to dB. They are bit-identical to those of the full dB spectrogram; see
+/// [`PowerDb`] and [`crate::dsp::simd::db_into_split`].
 pub(crate) struct FrontEnd {
     stft: ShortTimeFFT,
     picker: PeakPicker,
-    /// Pooled power / dB rows, one per frame of an eight-frame batch.
+    /// Pooled power rows, one per frame of an eight-frame batch.
     rows: Vec<f32>,
 }
 
@@ -248,16 +248,13 @@ impl FrontEnd {
         }
         let n_fft = self.stft.config().n_fft;
         let hop = self.stft.config().hop;
-        // The dB conversion used to run over the whole flat spectrogram,
-        // whose last `len % 8` cells took the scalar path. Keep exactly
-        // that split so the dB values — and therefore the peaks — are
-        // bit-identical.
-        let total = n_frames * n_bins;
-        let simd_end = total - total % 8;
+        let scale = PowerDb {
+            floor: log_floor_power,
+            factor: crate::dsp::DB_LOG2_FACTOR,
+        };
         self.picker.begin(n_frames, n_bins, frames_per_sec);
         // Up to eight frames share one eight-lane transform; the rows come
-        // back bit-identical to one frame at a time, and are then converted
-        // and pushed in frame order as before.
+        // back bit-identical to one frame at a time.
         let mut first = 0;
         while first < n_frames {
             let batch = (n_frames - first).min(LANES);
@@ -270,14 +267,16 @@ impl FrontEnd {
                 .process_frames_power(&frames[..batch], rows)
                 .expect("rows hold batch * n_bins values and every frame is exactly n_fft");
             for (f, row) in (first..).zip(rows.chunks_exact_mut(n_bins)) {
-                let scalar_from = simd_end.saturating_sub(f * n_bins);
-                crate::dsp::simd::db_into_split(
-                    row,
-                    log_floor_power,
-                    crate::dsp::DB_LOG2_FACTOR,
-                    scalar_from,
-                );
-                self.picker.push_row(row);
+                if f + 1 < n_frames {
+                    self.picker.push_power(scale, row);
+                } else {
+                    // The dB conversion once ran over the whole spectrogram
+                    // at a time, whose last `len % 8` cells took the scalar
+                    // path. Stored fingerprints depend on that rounding.
+                    let scalar_from = n_bins - n_frames * n_bins % 8;
+                    crate::dsp::simd::db_into_split(row, scale.floor, scale.factor, scalar_from);
+                    self.picker.push_last_db(scale, row);
+                }
                 let done = f + 1;
                 if done % interval == 0 && done < n_frames {
                     progress(weight * (done as f32 / n_frames as f32));
