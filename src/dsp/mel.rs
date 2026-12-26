@@ -232,10 +232,10 @@ impl MelFilterBank {
             // last_bin: largest b such that b * bin_hz < right
             //   → b < right / bin_hz → b = ceil(right / bin_hz) - 1
             //   (clamped to n_bins - 1)
-            let first_bin = ((left / bin_hz).floor() as usize)
+            let first_bin = (libm::floorf(left / bin_hz) as usize)
                 .saturating_add(1)
                 .min(n_bins);
-            let last_bin_raw = (right / bin_hz).ceil() as usize;
+            let last_bin_raw = libm::ceilf(right / bin_hz) as usize;
             let last_bin = if last_bin_raw == 0 {
                 0
             } else {

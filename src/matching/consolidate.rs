@@ -96,7 +96,7 @@ impl ScaleGrid {
         }
         let b = reference.0 as f64 - s * query.0 as f64;
         let s_bin = ((s - self.min) / self.per_bin).clamp(0.0, self.last_bin) as u32;
-        Some((s_bin, b.round() as i64))
+        Some((s_bin, libm::round(b) as i64))
     }
 
     /// The scale at the centre of `s_bin`.

@@ -303,7 +303,7 @@ impl PeakPicker {
         // absurd `target_per_sec` / `frames_per_sec` cannot reserve gigabytes.
         let cell_count = n_frames.saturating_mul(n_bins);
         let upper = if frames_per_sec.is_finite() && frames_per_sec > 0.0 {
-            let frames_per_sec = (frames_per_sec.ceil() as usize).min(n_frames);
+            let frames_per_sec = (libm::ceilf(frames_per_sec) as usize).min(n_frames);
             frames_per_sec
                 .saturating_mul(target_per_sec)
                 .saturating_mul(2)

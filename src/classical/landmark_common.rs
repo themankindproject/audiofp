@@ -38,7 +38,7 @@ pub(crate) const PROGRESS_INTERVAL: usize = 32;
 /// observed. Used only for `latency_ms` — emission timing in the
 /// incremental implementation is driven by anchor finalisation.
 pub(crate) fn lookahead_frames(target_zone_t: u16) -> u32 {
-    target_zone_t as u32 + PEAK_NEIGHBOURHOOD as u32 + FRAMES_PER_SEC.ceil() as u32
+    target_zone_t as u32 + PEAK_NEIGHBOURHOOD as u32 + libm::ceilf(FRAMES_PER_SEC) as u32
 }
 
 /// Build the shared pipeline's [`PeakCfg`](super::stream::PeakCfg) from a

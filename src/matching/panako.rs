@@ -404,7 +404,8 @@ impl PanakoMatcher {
             return MatchResult::NONE;
         }
 
-        let offset = TimeOffset::from_frames(final_offset.round() as i64, reference.frames_per_sec);
+        let offset =
+            TimeOffset::from_frames(libm::round(final_offset) as i64, reference.frames_per_sec);
 
         // The model `t_ref = s·t_query + b` yields s = ref/query frame
         // rate. The public contract on `MatchResult::time_scale` is

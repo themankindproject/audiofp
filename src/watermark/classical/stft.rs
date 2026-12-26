@@ -5,13 +5,12 @@
 //! log-host mark uses a full complex FFT, a periodic Hann window, and
 //! centred zero-padding, then weighted overlap-add on the way back.
 
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use num_complex::Complex;
-use rustfft::{Fft, FftPlannerScalar};
 
+use crate::dsp::fft::Fft;
 use crate::dsp::lane_fft::{LANES, LaneFft};
 use crate::dsp::windows::{WindowKind, make_window};
 
@@ -35,11 +34,12 @@ pub(crate) fn modulus(c: Complex<f32>) -> f32 {
 pub(crate) struct ComplexStft {
     n_fft: usize,
     hop: usize,
-    fwd: Arc<dyn Fft<f32>>,
-    inv: Arc<dyn Fft<f32>>,
+    fwd: Fft,
+    inv: Fft,
     win: Vec<f32>,
-    buf: Vec<Complex<f32>>,
-    scratch: Vec<Complex<f32>>,
+    /// What goes into a transform, and what comes out of it.
+    input: Vec<Complex<f32>>,
+    output: Vec<Complex<f32>>,
     /// Eight-frame transform for [`power_at`](Self::power_at), built on its
     /// first use.
     lanes: Option<LaneFft>,
@@ -47,20 +47,14 @@ pub(crate) struct ComplexStft {
 
 impl ComplexStft {
     pub(crate) fn new(n_fft: usize, hop: usize) -> Self {
-        let mut planner = FftPlannerScalar::new();
-        let fwd = planner.plan_fft_forward(n_fft);
-        let inv = planner.plan_fft_inverse(n_fft);
-        let scratch_len = fwd
-            .get_inplace_scratch_len()
-            .max(inv.get_inplace_scratch_len());
         Self {
             n_fft,
             hop,
-            fwd,
-            inv,
+            fwd: Fft::forward(n_fft),
+            inv: Fft::inverse(n_fft),
             win: make_window(WindowKind::Hann, n_fft),
-            buf: vec![Complex::new(0.0, 0.0); n_fft],
-            scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+            input: vec![Complex::new(0.0, 0.0); n_fft],
+            output: vec![Complex::new(0.0, 0.0); n_fft],
             lanes: None,
         }
     }
@@ -87,18 +81,17 @@ impl ComplexStft {
         let (before, inside) = self.frame_span(samples, f);
         let after = before + inside.len();
         let zero = Complex::new(0.0, 0.0);
-        self.buf[..before].fill(zero);
-        for ((cell, &s), &w) in self.buf[before..after]
+        self.input[..before].fill(zero);
+        for ((cell, &s), &w) in self.input[before..after]
             .iter_mut()
             .zip(inside)
             .zip(&self.win[before..after])
         {
             *cell = Complex::new(s * w, 0.0);
         }
-        self.buf[after..].fill(zero);
-        self.fwd
-            .process_with_scratch(&mut self.buf, &mut self.scratch);
-        &self.buf[..self.n_bins()]
+        self.input[after..].fill(zero);
+        self.fwd.process(&self.input, &mut self.output);
+        &self.output[..self.n_bins()]
     }
 
     /// The part of the clip frame `f` reads, and how many of its slots come
@@ -183,14 +176,16 @@ impl ComplexStft {
         ola: &mut OverlapAdd,
     ) {
         let nb = self.n_bins();
-        self.buf[..nb].copy_from_slice(&bins[..nb]);
+        self.input[..nb].copy_from_slice(&bins[..nb]);
         // Bin `n_fft - k` mirrors bin `k`: the upper half is bins
         // `nb - 2` down to 1, conjugated.
-        for (cell, bin) in self.buf[nb..].iter_mut().zip(bins[1..nb - 1].iter().rev()) {
+        for (cell, bin) in self.input[nb..]
+            .iter_mut()
+            .zip(bins[1..nb - 1].iter().rev())
+        {
             *cell = bin.conj();
         }
-        self.inv
-            .process_with_scratch(&mut self.buf, &mut self.scratch);
+        self.inv.process(&self.input, &mut self.output);
         let scale = f64::from(1.0 / self.n_fft as f32);
         let start = f * self.hop;
         // Positions from `total` on belong to no output sample.
@@ -199,8 +194,8 @@ impl ComplexStft {
         // at most once: one run up to the end, one from the start.
         let slot = start % self.n_fft;
         let head = len.min(self.n_fft - slot);
-        ola.add(slot, &self.buf[..head], &self.win[..head], scale);
-        ola.add(0, &self.buf[head..len], &self.win[head..len], scale);
+        ola.add(slot, &self.output[..head], &self.win[..head], scale);
+        ola.add(0, &self.output[head..len], &self.win[head..len], scale);
         ola.covered = (start + self.n_fft).min(ola.total);
         // No later frame starts before `start + hop`.
         ola.finalize_until((start + self.hop).min(ola.total));
@@ -299,7 +294,7 @@ mod tests {
         f: usize,
     ) -> Vec<Complex<f32>> {
         let start = (f * stft.hop) as isize - (stft.n_fft / 2) as isize;
-        let mut buf: Vec<Complex<f32>> = (0..stft.n_fft)
+        let buf: Vec<Complex<f32>> = (0..stft.n_fft)
             .map(|k| {
                 let idx = start + k as isize;
                 let s = if idx < 0 || idx >= samples.len() as isize {
@@ -310,9 +305,10 @@ mod tests {
                 Complex::new(s * stft.win[k], 0.0)
             })
             .collect();
-        stft.fwd.process_with_scratch(&mut buf, &mut stft.scratch);
-        buf.truncate(stft.n_bins());
-        buf
+        let mut spectrum = buf.clone();
+        stft.fwd.process(&buf, &mut spectrum);
+        spectrum.truncate(stft.n_bins());
+        spectrum
     }
 
     #[test]
@@ -416,7 +412,8 @@ mod tests {
                     }
                 })
                 .collect();
-            stft.inv.process_with_scratch(&mut buf, &mut stft.scratch);
+            let input = buf.clone();
+            stft.inv.process(&input, &mut buf);
             for (k, (bin, &w)) in buf.iter().zip(&stft.win).enumerate() {
                 let p = f * stft.hop + k;
                 if p < total {

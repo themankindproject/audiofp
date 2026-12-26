@@ -31,8 +31,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use num_complex::Complex;
-use rustfft::FftPlannerScalar;
 
+use crate::dsp::fft::Fft;
 use crate::dsp::lane_fft::{LANES, LaneFft};
 use crate::dsp::stft::RealFft;
 
@@ -99,23 +99,18 @@ pub(crate) fn fits(n_bits: usize) -> bool {
 pub(crate) fn embed(samples: &[f32], bits: &[u8], key: &[u8]) -> Vec<f32> {
     let n_bits = bits.len().max(1);
     let order = qim_bins(key, n_bits);
-    let mut planner = FftPlannerScalar::<f32>::new();
-    let fwd = planner.plan_fft_forward(N_FFT);
-    let inv = planner.plan_fft_inverse(N_FFT);
-    let scratch_len = fwd
-        .get_inplace_scratch_len()
-        .max(inv.get_inplace_scratch_len());
-    let mut scratch = vec![Complex::new(0.0, 0.0); scratch_len];
-    let mut buf = vec![Complex::new(0.0, 0.0); N_FFT];
+    let (fwd, inv) = (Fft::forward(N_FFT), Fft::inverse(N_FFT));
+    let mut time = vec![Complex::new(0.0, 0.0); N_FFT];
+    let mut spec = time.clone();
     let mut lattice = LatticeMagnitudes::new();
     let scale = 1.0 / N_FFT as f32;
     // Samples past the last whole block stay as they are.
     let mut y = samples.to_vec();
     for block in y.chunks_exact_mut(N_FFT) {
-        for (cell, &s) in buf.iter_mut().zip(&*block) {
+        for (cell, &s) in time.iter_mut().zip(&*block) {
             *cell = Complex::new(s, 0.0);
         }
-        fwd.process_with_scratch(&mut buf, &mut scratch);
+        fwd.process(&time, &mut spec);
         for (b, &bit) in bits.iter().enumerate() {
             for k in 0..BINS_PER_BIT {
                 let idx = b + k * n_bits;
@@ -123,7 +118,7 @@ pub(crate) fn embed(samples: &[f32], bits: &[u8], key: &[u8]) -> Vec<f32> {
                     break;
                 }
                 let bin = order[idx];
-                let mag = modulus(buf[bin]);
+                let mag = modulus(spec[bin]);
                 if mag < 1e-6 {
                     continue;
                 }
@@ -133,11 +128,11 @@ pub(crate) fn embed(samples: &[f32], bits: &[u8], key: &[u8]) -> Vec<f32> {
                     new_mag >= 1e-7,
                     "quantised magnitude underflowed: {new_mag}"
                 );
-                scale_herm(&mut buf, bin, new_mag / mag);
+                scale_herm(&mut spec, bin, new_mag / mag);
             }
         }
-        inv.process_with_scratch(&mut buf, &mut scratch);
-        for (s, cell) in block.iter_mut().zip(&buf) {
+        inv.process(&spec, &mut time);
+        for (s, cell) in block.iter_mut().zip(&time) {
             *s = cell.re * scale;
         }
     }
@@ -622,7 +617,7 @@ impl<'a> Search<'a> {
 
 /// `x` wrapped into `[-1.5, 1.5]`: the distance to the nearest multiple of 3.
 fn wrap_lattice(x: f64) -> f64 {
-    x - LATTICE_DB * (x / LATTICE_DB).round()
+    x - LATTICE_DB * libm::round(x / LATTICE_DB)
 }
 
 /// Rows of carrier levels [`Search::decode`] holds: a block's own, and
@@ -729,12 +724,12 @@ fn qim_bins(key: &[u8], n_bits: usize) -> Vec<usize> {
 
 fn lattice_dist(db: f64, offset: f64, q: f64) -> f64 {
     let x = (db - offset) / q;
-    (x - x.round()).abs()
+    (x - libm::round(x)).abs()
 }
 
 /// Which point of the lattice `target + step * q` is nearest `db`.
 fn lattice_step(db: f32, target: f32, q: f32) -> f32 {
-    ((db - target) / q).round()
+    libm::roundf((db - target) / q)
 }
 
 fn quantize_db(db: f32, target: f32, q: f32) -> f32 {
@@ -893,8 +888,7 @@ mod tests {
     /// move a lattice vote.
     #[test]
     fn real_fft_matches_complex_fft_in_carrier_band() {
-        let fwd = FftPlannerScalar::<f32>::new().plan_fft_forward(N_FFT);
-        let mut scratch = vec![Complex::new(0.0, 0.0); fwd.get_inplace_scratch_len()];
+        let fwd = Fft::forward(N_FFT);
         let mut rfft = RealFft::new(N_FFT);
         let mut worst = 0.0f64;
         let mut x = 0x1234_5678u32;
@@ -905,9 +899,9 @@ mod tests {
                 *t = (x >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
             }
 
-            let mut complex: Vec<Complex<f32>> =
-                time.iter().map(|&s| Complex::new(s, 0.0)).collect();
-            fwd.process_with_scratch(&mut complex, &mut scratch);
+            let input: Vec<Complex<f32>> = time.iter().map(|&s| Complex::new(s, 0.0)).collect();
+            let mut complex = input.clone();
+            fwd.process(&input, &mut complex);
 
             let mut real_time = time.clone();
             let mut real = vec![Complex::new(0.0, 0.0); N_FFT / 2 + 1];

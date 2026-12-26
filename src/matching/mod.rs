@@ -100,7 +100,7 @@ impl TimeOffset {
         if !frames_per_sec.is_finite() || frames_per_sec <= 0.0 {
             return Self { frames, ms: 0 };
         }
-        let ms = (frames as f64 * 1000.0 / frames_per_sec as f64).round() as i64;
+        let ms = libm::round(frames as f64 * 1000.0 / frames_per_sec as f64) as i64;
         Self { frames, ms }
     }
 
@@ -112,7 +112,7 @@ impl TimeOffset {
         if !frames_per_sec.is_finite() || frames_per_sec <= 0.0 {
             return None;
         }
-        let ms = (frames as f64 * 1000.0 / frames_per_sec as f64).round();
+        let ms = libm::round(frames as f64 * 1000.0 / frames_per_sec as f64);
         // Both bounds are exactly representable: -2^63 and 2^63.
         if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&ms) {
             return None;

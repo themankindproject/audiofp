@@ -1519,7 +1519,7 @@ impl PanakoIndex {
                 score,
                 votes: peak_votes,
                 prominence,
-                offset: TimeOffset::from_frames(coarse_b.round() as i64, fps),
+                offset: TimeOffset::from_frames(libm::round(coarse_b) as i64, fps),
                 time_scale,
             };
 

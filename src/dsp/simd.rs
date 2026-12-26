@@ -32,7 +32,7 @@
 
 use bytemuck::cast;
 use num_complex::Complex;
-use wide::{f32x8, i32x8, u32x8};
+use wide::{f32x4, f32x8, i32x8, u32x8};
 
 /// Load 8 floats starting at `off`. The caller guarantees
 /// `off + 8 <= s.len()` (all call sites iterate `n/8` complete chunks).
@@ -361,6 +361,27 @@ pub(crate) fn log2_lanes(x1: f32x8) -> f32x8 {
         res
     };
     res * f32x8::LOG2_E
+}
+
+/// Turn eight rows of eight values into eight columns, or back: value `j` of
+/// result `k` is value `k` of row `j`.
+///
+/// Built from 4×4 blocks, which are shuffles on every target with 128-bit
+/// vectors; `f32x8::transpose` moves the values one by one without AVX.
+#[inline(always)]
+pub(crate) fn transpose8(rows: [f32x8; 8]) -> [f32x8; 8] {
+    let rows: [[f32x4; 2]; 8] = bytemuck::cast(rows);
+    let block =
+        |from: usize, half: usize| f32x4::transpose(core::array::from_fn(|j| rows[from + j][half]));
+    let (left, left_low) = (block(0, 0), block(4, 0));
+    let (right, right_low) = (block(0, 1), block(4, 1));
+    core::array::from_fn(|k| {
+        bytemuck::cast(if k < 4 {
+            [left[k], left_low[k]]
+        } else {
+            [right[k - 4], right_low[k - 4]]
+        })
+    })
 }
 
 /// Split 8 complex spectrum bins into their real and imaginary lanes.
@@ -759,6 +780,18 @@ mod tests {
                 }
                 let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&rows), bits(&whole), "n_bins={n_bins} n_rows={n_rows}");
+            }
+        }
+    }
+
+    #[test]
+    fn transpose8_swaps_rows_and_columns() {
+        let rows: [[f32; 8]; 8] =
+            core::array::from_fn(|j| core::array::from_fn(|k| (10 * j + k) as f32));
+        let columns = transpose8(rows.map(f32x8::from)).map(f32x8::to_array);
+        for j in 0..8 {
+            for k in 0..8 {
+                assert_eq!(columns[k][j], rows[j][k]);
             }
         }
     }

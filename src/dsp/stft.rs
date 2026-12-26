@@ -9,27 +9,24 @@
 //! matching `librosa.stft(..., center=True, pad_mode="reflect")`. (Current
 //! librosa defaults to `pad_mode="constant"`, i.e. zero padding.)
 
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Add, Mul, Sub};
 
 use num_complex::Complex;
-use rustfft::{Fft, FftPlannerScalar};
 use wide::f32x8;
 
+use crate::dsp::fft::Fft;
 use crate::dsp::lane_fft::{self, LaneFft};
 use crate::dsp::simd;
 use crate::dsp::windows::{WindowKind, make_window};
 
 /// Forward real-input FFT with a fixed, target-independent backend.
 ///
-/// The complex FFT comes from rustfft's **scalar** planner, never
-/// `FftPlanner::new()`: that one switches to AVX/SSE/NEON code whenever
-/// rustfft's SIMD features are on — and any crate in the dependency graph
-/// can turn them on — and those backends round differently, which changed
-/// fingerprints depending on the host CPU and on what else the
-/// application depended on.
+/// The complex FFT is the crate's own [`Fft`], which computes the same on
+/// every CPU. General FFT libraries pick AVX, SSE or NEON code at run time,
+/// and each of those rounds differently, which would make a fingerprint
+/// depend on the host it was taken on.
 ///
 /// The even-length packing and post-processing are the algorithm of
 /// `realfft`'s `RealToComplexEven` (the crate's previous backend), kept
@@ -42,13 +39,12 @@ use crate::dsp::windows::{WindowKind, make_window};
 pub(crate) struct RealFft {
     len: usize,
     /// Complex FFT of length `len / 2`; `None` when `len == 1`.
-    fft: Option<Arc<dyn Fft<f32>>>,
+    fft: Option<Fft>,
     /// Real and imaginary parts of `0.5 * e^{-2πik/len}` for
     /// `k in 1..ceil(len/4)`, kept as two arrays so the post-processing
     /// loop can load eight of each at a time.
     twiddle_re: Vec<f32>,
     twiddle_im: Vec<f32>,
-    scratch: Vec<Complex<f32>>,
 }
 
 impl RealFft {
@@ -63,7 +59,6 @@ impl RealFft {
                 fft: None,
                 twiddle_re: Vec::new(),
                 twiddle_im: Vec::new(),
-                scratch: Vec::new(),
             };
         }
         let twiddle_count = if len.is_multiple_of(4) {
@@ -78,14 +73,11 @@ impl RealFft {
         let twiddle_im = (1..twiddle_count)
             .map(|k| libm::sin(angle(k)) as f32 * 0.5)
             .collect();
-        let fft = FftPlannerScalar::new().plan_fft_forward(len / 2);
-        let scratch = vec![Complex::new(0.0, 0.0); fft.get_outofplace_scratch_len()];
         Self {
             len,
-            fft: Some(fft),
+            fft: Some(Fft::forward(len / 2)),
             twiddle_re,
             twiddle_im,
-            scratch,
         }
     }
 
@@ -111,8 +103,7 @@ impl RealFft {
 
         // Treat the real samples as `len / 2` interleaved complex values.
         let half = self.len / 2;
-        let packed: &mut [Complex<f32>] = bytemuck::cast_slice_mut(input);
-        fft.process_outofplace_with_scratch(packed, &mut output[..half], &mut self.scratch);
+        fft.process(bytemuck::cast_slice(input), &mut output[..half]);
 
         let (left, right) = output.split_at_mut(output.len() / 2);
         let (Some(first), Some(last)) = (left.first_mut(), right.last_mut()) else {
@@ -756,6 +747,7 @@ mod tests {
     use crate::dsp::assert_relative_eq;
     use alloc::string::ToString;
     use core::f32::consts::PI;
+    use rustfft::FftPlannerScalar;
 
     /// The real FFT as it was before the post-processing ran eight pairs
     /// at a time: the same packing and complex FFT, then one bin and its

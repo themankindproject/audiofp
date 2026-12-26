@@ -12,11 +12,9 @@
 //! | [`peaks`]             | 2-D peak picker (streaming separable rolling max)        |
 //! | [`resample`]          | Linear and windowed-sinc Kaiser resamplers               |
 //!
-//! All modules compile under `no_std + alloc` so they can be reused on
-//! hosted targets without `std`. Bare-metal embedded support is on the
-//! roadmap (currently blocked by `rustfft` transitively requiring
-//! `num-traits/std`).
+//! All modules compile under `no_std + alloc`, bare-metal targets included.
 
+pub(crate) mod fft;
 pub(crate) mod lane_fft;
 pub mod mel;
 pub mod peaks;

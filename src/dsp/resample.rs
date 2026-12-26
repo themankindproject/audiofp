@@ -56,8 +56,9 @@ pub fn linear(input: &[f32], from_sr: u32, to_sr: u32) -> Vec<f32> {
     let mut out = Vec::with_capacity(n_out);
     for n in 0..n_out {
         let pos = n as f64 * ratio;
-        let i = pos.floor() as usize;
-        let frac = (pos - pos.floor()) as f32;
+        let whole = libm::floor(pos);
+        let i = whole as usize;
+        let frac = (pos - whole) as f32;
         let a = input[i.min(n_in - 1)];
         let b = input[(i + 1).min(n_in - 1)];
         out.push(a * (1.0 - frac) + b * frac);
@@ -454,7 +455,7 @@ impl SincResampler {
     /// of iterations.
     pub(crate) fn safe_start(&self, ratio: f64) -> usize {
         let half = self.quality.half_taps;
-        let mut n = ((half as f64) / ratio).ceil() as usize;
+        let mut n = libm::ceil((half as f64) / ratio) as usize;
         while self.phase(n, ratio).0 < half {
             n += 1;
         }
@@ -465,7 +466,7 @@ impl SincResampler {
     /// `n_in` samples. Never shrinks as `n_in` grows.
     pub(crate) fn safe_end(&self, n_in: usize, ratio: f64) -> usize {
         let half = self.quality.half_taps;
-        (((n_in.saturating_sub(1 + half)) as f64) / ratio).floor() as usize + 1
+        libm::floor((n_in.saturating_sub(1 + half)) as f64 / ratio) as usize + 1
     }
 
     /// Length of the output for `n_in` input samples.
