@@ -226,34 +226,28 @@ pub(crate) fn frames_per_sec_compatible(a: f32, b: f32) -> bool {
     (a - b).abs() <= FPS_REL_EPS * scale
 }
 
-/// Compare two `f32` scores, treating a NaN as equal to anything.
+/// Compare two `f32` scores in ascending order, with NaN below every number.
 ///
-/// This is `partial_cmp` with `unwrap_or(Ordering::Equal)`: convenient for
-/// comparing two scores, but **not a total order** once a NaN is involved
-/// (`1.0 == NaN == 2.0` while `1.0 < 2.0`). Do not pass it to `sort_by` /
-/// `sort_unstable_by` on scores that may hold a NaN — since Rust 1.81
-/// those may panic on an inconsistent comparator. Use [`f32::total_cmp`]
-/// there, or [`match_result_compare_desc`] to rank results.
+/// A NaN score is no evidence of a match, so it ranks last when the best score
+/// comes first. Two NaNs are equal, and so are `-0.0` and `0.0`. This is a
+/// consistent order for any input, so it is safe to pass to `sort_by`; use
+/// [`match_result_compare_desc`] to rank whole results.
+///
+/// # Example
+///
+/// ```
+/// use audiofp::matching::score_compare;
+///
+/// let mut scores = [0.5, f32::NAN, 0.9, 0.1];
+/// scores.sort_by(|a, b| score_compare(*b, *a)); // best first
+/// assert_eq!(scores[..3], [0.9, 0.5, 0.1]);
+/// assert!(scores[3].is_nan());
+/// ```
 #[inline]
 #[must_use]
 pub fn score_compare(a: f32, b: f32) -> Ordering {
-    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
-}
-
-/// Total-order score comparison for internal ranking (descending).
-///
-/// Unlike [`score_compare`], non-finite values sort after all finite scores
-/// so `sort_by` / `min_by` cannot panic on custom matcher output (audit F25).
-/// Public [`score_compare`] keeps its documented NaN-equality semantics.
-#[inline]
-#[must_use]
-pub(crate) fn score_compare_desc_rank(a: f32, b: f32) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => b.partial_cmp(&a).unwrap_or(Ordering::Equal),
-    }
+    a.partial_cmp(&b)
+        .unwrap_or_else(|| b.is_nan().cmp(&a.is_nan()))
 }
 
 /// Compare two `MatchResult`s in descending order of quality.
@@ -263,10 +257,7 @@ pub(crate) fn score_compare_desc_rank(a: f32, b: f32) -> Ordering {
 #[inline]
 #[must_use]
 pub fn match_result_compare_desc(a: &MatchResult, b: &MatchResult) -> Ordering {
-    match score_compare_desc_rank(a.score, b.score) {
-        Ordering::Equal => score_compare_desc_rank(a.prominence, b.prominence),
-        other => other,
-    }
+    score_compare(b.score, a.score).then_with(|| score_compare(b.prominence, a.prominence))
 }
 
 /// Clamp a score into `[0.0, 1.0]`. `NaN` maps to `0.0` (no evidence);
@@ -429,9 +420,15 @@ mod tests {
     }
 
     #[test]
-    fn score_compare_nan_is_equal() {
-        assert_eq!(score_compare(f32::NAN, f32::NAN), Ordering::Equal);
-        assert_eq!(score_compare(f32::NAN, 1.0), Ordering::Equal);
+    fn score_compare_is_a_consistent_order_with_nan_lowest() {
+        let ascending = [f32::NAN, f32::NEG_INFINITY, -1.0, 0.0, 0.5, f32::INFINITY];
+        for (i, &a) in ascending.iter().enumerate() {
+            for (j, &b) in ascending.iter().enumerate() {
+                assert_eq!(score_compare(a, b), i.cmp(&j), "{a} vs {b}");
+            }
+        }
+        assert_eq!(score_compare(-f32::NAN, f32::NAN), Ordering::Equal);
+        assert_eq!(score_compare(-0.0, 0.0), Ordering::Equal);
     }
 
     #[test]

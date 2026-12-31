@@ -26,6 +26,10 @@ stack is gone (#157).
 - `matching::calibrated_neural` and the `NEURAL_SLOPE` constant.
 - Benches `neural_frontend` and `watermark_plans`, and examples
   `neural_embed` and `watermark_detect`.
+- `ShortTimeFFT::magnitude` (deprecated since 0.3.9): use `magnitude_flat`.
+- `dsp::peaks::rolling_max_2d_pooled` (deprecated since 0.4.6): use
+  `PeakPicker`.
+- `AfpError::BufferOverrun`, which nothing returned.
 
 Migration: `watermark` users move to `audiofp::watermark::classical`
 (feature `classical-watermark`), which embeds as well as detects and needs
@@ -45,16 +49,27 @@ no model. There is no replacement for `neural`.
   filters, and made `log_mel` panic. `n_mels()`, `n_fft()`, `sr()`, `fmin()`,
   `fmax()` and `scale()` return them.
 
+- **`ClassicalResult` is `#[non_exhaustive]`** and has a new field, `alignment`:
+  how clearly the clip lines up with a marked one, from 0 to 1, measured before
+  any bit is decoded. Whoever scans very many streams can require a minimum
+  beside the CRC-32.
+- **`fingerprint_batch_parallel` reuses a fingerprinter** for the items of one
+  unit of work instead of building one per item, as
+  `fingerprint_batch_parallel_with` does. `extract` of a fingerprinter of your
+  own must not depend on earlier calls. `F` no longer has to be `Send`.
+- **`matching::score_compare` is a consistent order**: NaN is below every number
+  and equal to itself. It was equal to everything, which made it unsafe in
+  `sort_by`.
+
 Migration: other crates can no longer write these types as struct literals, with
 or without `..Default::default()`. Start from `default()` (`StftConfig::new`
-for `StftConfig`) and assign the fields:
+for `StftConfig`) and use the new setters, one per field:
 
 ```rust
 // 0.4
 let cfg = WangConfig { fan_out: 5, ..Default::default() };
 // 0.5
-let mut cfg = WangConfig::default();
-cfg.fan_out = 5;
+let cfg = WangConfig::default().with_fan_out(5);
 ```
 
 For `DecodeLimits`, use `bytes`, `samples` or `both`, then `strict` and
@@ -62,8 +77,39 @@ For `DecodeLimits`, use `bytes`, `samples` or `both`, then `strict` and
 `CachedFingerprint` a `_` arm. With a `MelFilterBank`, write `fb.n_mels()` for
 `fb.n_mels`.
 
+### Errors (breaking, 0.5.0)
+
+- **A decode failure keeps its kind.** The `IoError` had the kind `Other`
+  whatever happened. It now has the kind of the read that failed, `Unsupported`
+  if no reader or codec fits the file, and `InvalidData` if its contents are
+  wrong. The messages are the same.
+- **A WAV or AIFF header with more than 64 channels** gives
+  `UnsupportedChannels`, as other containers do, instead of `Io`.
+- **A file in which no packet decodes is an error** (`Io`, kind `InvalidData`).
+  A lenient decode returned `Ok` with no samples, which came back later as
+  `AudioTooShort`.
+- **An `.afp` file over `MAX_CACHE_FILE_BYTES`** gives `Io` with its path and the
+  kind `FileTooLarge`. `InputTooLarge` named no file and advised raising a limit
+  that is a constant.
+- **The classical watermark rejects samples beyond 1e30** with the new
+  `SampleOutOfRange { index }`. The transform could overflow, and then `embed`
+  returned samples that were not finite.
+
+### Decoded audio (breaking, 0.5.0)
+
+- **Lost audio is replaced with silence**, so that what follows it keeps its place
+  in time: a packet that fails to decode, and a FLAC block or Ogg page that the
+  reader dropped for a wrong checksum. A lenient decode used to close the gap,
+  which made everything after it early. One lost MP3 packet is 1.6 frames,
+  more than `Wang` tolerates. The silence counts towards `max_samples`. Healthy
+  files decode to the same samples as before.
+
 ### Added
 
+- **A `with_*` setter for every field** of `WangConfig`, `PanakoConfig`,
+  `HaitsmaConfig`, `WangMatchConfig`, `PanakoMatchConfig`, `HaitsmaMatchConfig`,
+  `StftConfig`, `PeakPickerConfig`, `SincQuality` and `CacheLoadLimits`. They are
+  `const`.
 - **`io::decode_to_mono_report_detailed`** returns the `DecodeStats` beside the
   result, so the counts of skipped packets and resets survive a rejected file.
   `decode_to_mono_report` is unchanged.
@@ -71,9 +117,7 @@ For `DecodeLimits`, use `bytes`, `samples` or `both`, then `strict` and
 ### Changed
 
 - **A decode error caused by a failed read keeps that read's error.** It is the
-  `source()` of the `std::io::Error` in `AfpError::Io`, so a permission or disk
-  fault can be told from a bad file without matching on text. The kind (`Other`)
-  and the message are what they were.
+  `source()` of the `std::io::Error` in `AfpError::Io`.
 - **A decode `timeout` now covers opening a FIFO that has no writer** (Unix).
   That used to block for good, whatever the limit. A writer that connects and
   then sends nothing is still not interrupted.

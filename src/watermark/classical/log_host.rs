@@ -340,6 +340,9 @@ fn dots(frames: [&[f64]; DOTS], chips: [&[f32]; DOTS]) -> [f64; DOTS] {
 /// The bit phase with the largest total absolute correlation seen so far.
 struct Strongest {
     energy: f64,
+    /// Total absolute correlation of all phases seen, and how many they are.
+    total: f64,
+    seen: usize,
     phase: usize,
     corr: Vec<f64>,
 }
@@ -348,6 +351,8 @@ impl Strongest {
     fn new() -> Self {
         Self {
             energy: f64::NEG_INFINITY,
+            total: 0.0,
+            seen: 0,
             phase: 0,
             corr: Vec::new(),
         }
@@ -356,11 +361,25 @@ impl Strongest {
     /// Consider `corr`, one correlation per bit, as the reading under `phase`.
     fn offer(&mut self, phase: usize, corr: &[f64]) {
         let energy: f64 = corr.iter().map(|c| c.abs()).sum();
+        self.total += energy;
+        self.seen += 1;
         if energy > self.energy {
             self.energy = energy;
             self.phase = phase;
             self.corr.clear();
             self.corr.extend_from_slice(corr);
+        }
+    }
+
+    /// One minus the mean energy of the other phases over that of the winner.
+    fn alignment(&self) -> f64 {
+        let others = (self.total - self.energy) / self.seen.saturating_sub(1).max(1) as f64;
+        let alignment = 1.0 - others / self.energy;
+        // NaN when no phase has any energy, or some phase is NaN itself.
+        if alignment.is_nan() {
+            0.0
+        } else {
+            alignment.clamp(0.0, 1.0)
         }
     }
 
@@ -377,6 +396,7 @@ impl Strongest {
         Detection {
             payload: hard_bits(&self.corr).and_then(|bits| unframe(&bits, payload_len)),
             score: self.energy / self.corr.len().max(1) as f64,
+            alignment: self.alignment(),
             sync_offset: self.phase,
         }
     }

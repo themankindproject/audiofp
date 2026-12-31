@@ -325,8 +325,12 @@ pub trait ZeroAllocStreaming: StreamingFingerprinter {}
 /// Fingerprint a batch of audio buffers in parallel using rayon.
 ///
 /// Each item is `(tag, samples, rate)` where `tag` is an opaque label
-/// passed through to the result. A fresh fingerprinter is constructed
-/// for each item via `make_fingerprinter`.
+/// passed through to the result.
+///
+/// `make_fingerprinter` builds one fingerprinter per unit of work rayon hands
+/// to a thread, and it is reused for the items in it. `extract` must
+/// therefore not depend on earlier calls, which holds for every fingerprinter
+/// in this crate.
 ///
 /// Results are returned in the same order as the input items.
 ///
@@ -370,7 +374,7 @@ pub fn fingerprint_batch_parallel<F, T>(
     make_fingerprinter: impl Fn() -> F + Sync,
 ) -> Vec<(T, Result<F::Output>)>
 where
-    F: Fingerprinter + Send,
+    F: Fingerprinter,
     F::Output: Send,
     T: Send,
 {
@@ -378,8 +382,7 @@ where
 
     items
         .into_par_iter()
-        .map(|(tag, samples, rate)| {
-            let mut fp = make_fingerprinter();
+        .map_init(&make_fingerprinter, |fp, (tag, samples, rate)| {
             (tag, fp.extract(&samples, rate))
         })
         .collect()

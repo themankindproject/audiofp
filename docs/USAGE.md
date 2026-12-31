@@ -916,8 +916,7 @@ fn main() {
     assert!((m.score - 1.0).abs() < 1e-6);
 
     // Exhaustive path on a short reference:
-    let mut cfg = HaitsmaMatchConfig::default();
-    cfg.use_lut = false;
+    let cfg = HaitsmaMatchConfig::default().with_use_lut(false);
     let m2 = HaitsmaMatcher::new(cfg).match_one(&query, &fp);
     assert!(m2.is_match);
 }
@@ -1091,10 +1090,10 @@ fn fp(hashes: &[(u32, u32)]) -> WangFingerprint {
 fn main() {
     // Accept-all config: thresholds zeroed so raw score/prominence is
     // observable instead of gated into is_match.
-    let mut accept_all = WangMatchConfig::default();
-    accept_all.min_votes = 1;
-    accept_all.min_score = 0.0;
-    accept_all.min_prominence = 0.0;
+    let accept_all = WangMatchConfig::default()
+        .with_min_votes(1)
+        .with_min_score(0.0)
+        .with_min_prominence(0.0);
     let probe = WangMatcher::new(accept_all);
 
     // Two "same recording" variants (shared hashes) and one unrelated track.
@@ -1154,8 +1153,7 @@ fn main() {
     let min_score = (pos.score + neg.score) / 2.0;
     assert!((min_score - 0.417).abs() < 0.01);
 
-    let mut cfg = WangMatchConfig::default();
-    cfg.min_score = min_score;
+    let cfg = WangMatchConfig::default().with_min_score(min_score);
     let tuned = WangMatcher::new(cfg);
     assert!(tuned.match_one(&a, &b).is_match);
     assert!(!tuned.match_one(&a, &other).is_match);
@@ -1757,8 +1755,9 @@ Semantics:
 - `timeout` is checked after every packet; exceeding it returns
   `AfpError::Timeout { elapsed_ms, limit_ms }`. On Unix it also bounds the wait
   for a writer when the path is a FIFO.
-- Recoverable per-packet decode errors are **skipped** (one corrupt block
-  doesn't kill the file). With `integrity_mode = true` any such error is
+- A packet that fails to decode is replaced with **silence of the same length**
+  (one corrupt block doesn't kill the file, and what follows it stays where it
+  was in time). The silence counts towards `max_samples`. With `integrity_mode = true` any such error is
   fatal instead — for forensic/compliance pipelines. A FLAC block or Ogg page
   whose checksum fails counts too, though the reader itself drops it without
   an error. Not every damage shows: see `DecodeLimits::integrity_mode`.
@@ -1813,15 +1812,18 @@ enabled together.
 | Failure                                     | Error variant              |
 | ------------------------------------------- | -------------------------- |
 | File not found / unreadable                 | `AfpError::Io(IoError)`    |
-| Format unrecognised (probe fails)           | `AfpError::Io(IoError)`    |
-| Per-packet decode failure                   | skipped (or `Io` in strict mode) |
+| Format or codec not supported               | `AfpError::Io`, kind `Unsupported` |
+| Damaged file                                | `AfpError::Io`, kind `InvalidData` |
+| One packet fails to decode                  | silence in its place (or `Io` in strict mode) |
+| No packet decodes                           | `AfpError::Io`, kind `InvalidData` |
+| More than 64 channels                       | `AfpError::UnsupportedChannels` |
 | Mid-stream spec change, reset fails         | `AfpError::Io(IoError)`    |
 | File exceeds `max_bytes` / `max_samples`    | `AfpError::InputTooLarge`  |
 | Wall-clock `timeout` exceeded               | `AfpError::Timeout`        |
 
-A failure while decoding has the `kind` `Other`, whatever caused it. If it began
-as a failed read, that error is one step down the chain, which tells a fault of
-your own disk from a bad upload:
+A failure that began as a failed read has the `kind` of that read, and the error
+itself is one step down the chain, which tells a fault of your own disk from a
+bad upload:
 
 ```rust
 use std::error::Error;
@@ -1858,7 +1860,7 @@ policy-route instead of guessing:
 #[non_exhaustive]
 pub struct DecodeStats {
     pub packets_total: u64,    // audio-track packets inspected
-    pub packets_skipped: u64,  // recoverable failures skipped + 0-channel packets
+    pub packets_skipped: u64,  // packets lost, with silence in their place
     pub resets: u64,           // container re-syncs (ResetRequired)
 }
 
@@ -1931,7 +1933,11 @@ Mono 16 kHz only (`UnsupportedSampleRate` otherwise; resample first). The
 embedded string is `payload bytes ++ CRC-32`; `ClassicalResult::payload` is
 `Some` only when that CRC matches, and `detected()` is exactly that condition.
 `ClassicalResult::score` is **not** comparable between the two algorithms and
-is not a detection threshold. Non-finite PCM fails with `NonFiniteSample`;
+is not a detection threshold. `ClassicalResult::alignment` (0 to 1) says how
+clearly the clip lines up with a marked one, measured before any bit is decoded:
+require a minimum as well if you scan so many streams that the 2^-32 chance of
+an accidental CRC match counts. Non-finite PCM fails with `NonFiniteSample`,
+and a sample beyond 1e30 with `SampleOutOfRange`;
 input too short for the framed payload fails with `AudioTooShort`. Time-scale
 modification and pitch shift are outside the contract — the measured attack
 matrix is in `bakeoff/wm/ISSUE.md`.
@@ -2026,10 +2032,10 @@ use audiofp::dsp::stft::{ShortTimeFFT, StftConfig};
 use audiofp::dsp::windows::WindowKind;
 
 fn main() {
-    let mut cfg = StftConfig::new(2048);         // non-zero power of two
-    cfg.hop = 512;                               // 0 < hop <= n_fft
-    cfg.window = WindowKind::Hann;
-    cfg.center = true;                           // librosa-style reflect padding
+    let cfg = StftConfig::new(2048)              // non-zero power of two
+        .with_hop(512)                           // 0 < hop <= n_fft
+        .with_window(WindowKind::Hann)
+        .with_center(true);                      // librosa-style reflect padding
     let mut stft = ShortTimeFFT::new(cfg);
 
     let samples: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.01).sin()).collect();
@@ -2117,12 +2123,12 @@ fn main() {
     let mut spec = vec![0.0_f32; 64];
     spec[3 * 8 + 4] = 1.0;
 
-    let mut cfg = PeakPickerConfig::default();
-    cfg.neighborhood_t = 1;                      // half-width, frames
-    cfg.neighborhood_f = 1;                      // half-width, bins
-    cfg.min_magnitude_db = f32::NEG_INFINITY;    // dB floor (input is dB here)
-    cfg.min_magnitude_linear = Some(0.1);        // optional linear floor
-    cfg.target_per_sec = 0;                      // 0 disables the per-second cap
+    let cfg = PeakPickerConfig::default()
+        .with_neighborhood_t(1)                   // half-width, frames
+        .with_neighborhood_f(1)                   // half-width, bins
+        .with_min_magnitude_db(f32::NEG_INFINITY) // dB floor (input is dB here)
+        .with_min_magnitude_linear(Some(0.1))     // optional linear floor
+        .with_target_per_sec(0);                  // 0 disables the per-second cap
     let mut picker = PeakPicker::new(cfg);
 
     let peaks: Vec<Peak> = picker.pick(&spec, 8, 8, /* frames_per_sec */ 100.0);
@@ -2164,9 +2170,9 @@ fn main() {
     let _ = r.quality(); // &SincQuality
 
     // Higher quality (≈ -120 dB stopband).
-    let mut quality = SincQuality::default();
-    quality.half_taps = 64;
-    quality.kaiser_beta = 12.0;
+    let quality = SincQuality::default()
+        .with_half_taps(64)
+        .with_kaiser_beta(12.0);
     let hq = SincResampler::with_quality(44_100, 8_000, quality);
     let y3 = hq.process(&x);
 
@@ -2429,8 +2435,8 @@ pub enum AfpError {
     AudioTooShort { needed: usize, got: usize },
     UnsupportedSampleRate(u32),
     UnsupportedChannels(u16),
-    BufferOverrun { dropped: usize },
     NonFiniteSample { index: usize },   // first offending sample's index
+    SampleOutOfRange { index: usize },  // watermark only: |sample| > 1e30
     InputTooLarge { limit: usize, provided: usize },
     Config(String),
     Deserialize(String),

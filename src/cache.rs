@@ -248,28 +248,63 @@ fn open_cache_file_for_read(path: &Path) -> Result<File> {
 /// the read is capped to `MAX + 1` bytes so growth/substitution after
 /// open cannot force an unbounded allocation.
 fn read_bounded_from_handle(path: &Path, file: &mut File) -> Result<Vec<u8>> {
-    read_handle_with_limit(path, file, MAX_CACHE_FILE_BYTES)
+    read_handle_with_limit(path, file, MAX_CACHE_FILE_BYTES).map_err(|e| e.for_file(path))
 }
 
-fn read_handle_with_limit(path: &Path, file: &mut File, cap: u64) -> Result<Vec<u8>> {
+/// Why a cache file was not read.
+#[derive(Debug)]
+enum ReadError {
+    /// It holds this many bytes, more than the cap. (If it grew while being
+    /// read, at least this many.)
+    TooLarge(u64),
+    Failed(AfpError),
+}
+
+impl From<AfpError> for ReadError {
+    fn from(error: AfpError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl ReadError {
+    /// The error for a file at `path` that was read with no other cap than
+    /// [`MAX_CACHE_FILE_BYTES`].
+    ///
+    /// Not `InputTooLarge`: that one names no file, and tells the caller to
+    /// raise a limit which is a constant.
+    fn for_file(self, path: &Path) -> AfpError {
+        match self {
+            Self::Failed(error) => error,
+            Self::TooLarge(bytes) => AfpError::io_with_path(
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    format!(
+                        "cache file of {bytes} bytes; at most {MAX_CACHE_FILE_BYTES} are supported"
+                    ),
+                ),
+            ),
+        }
+    }
+}
+
+fn read_handle_with_limit(
+    path: &Path,
+    file: &mut File,
+    cap: u64,
+) -> core::result::Result<Vec<u8>, ReadError> {
     let meta = file
         .metadata()
         .map_err(|e| AfpError::io_with_path(path, e))?;
     let file_type = meta.file_type();
     if file_type.is_symlink() {
-        return Err(not_regular_file(path, "not a regular file (symlink)"));
+        return Err(not_regular_file(path, "not a regular file (symlink)").into());
     }
     if !file_type.is_file() {
-        return Err(not_regular_file(
-            path,
-            "not a regular file (FIFO or device)",
-        ));
+        return Err(not_regular_file(path, "not a regular file (FIFO or device)").into());
     }
     if meta.len() > cap {
-        return Err(AfpError::InputTooLarge {
-            limit: usize::try_from(cap).unwrap_or(usize::MAX),
-            provided: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-        });
+        return Err(ReadError::TooLarge(meta.len()));
     }
     // `len <= cap` here, and `cap` never exceeds `MAX_CACHE_FILE_BYTES`.
     read_limited(path, file, cap, usize::try_from(meta.len()).unwrap_or(0))
@@ -282,17 +317,19 @@ fn read_handle_with_limit(path: &Path, file: &mut File, cap: u64) -> Result<Vec<
 /// around fifteen `read` calls and ten reallocations for a 70 KB `.afp`
 /// where two reads and one allocation do. It is only a hint: the bound on
 /// what is read stays `cap + 1` bytes.
-fn read_limited(path: &Path, reader: impl Read, cap: u64, expected_len: usize) -> Result<Vec<u8>> {
+fn read_limited(
+    path: &Path,
+    reader: impl Read,
+    cap: u64,
+    expected_len: usize,
+) -> core::result::Result<Vec<u8>, ReadError> {
     let mut limited = reader.take(cap.saturating_add(1));
     let mut bytes = Vec::with_capacity(expected_len);
     limited
         .read_to_end(&mut bytes)
         .map_err(|e| AfpError::io_with_path(path, e))?;
     if bytes.len() as u64 > cap {
-        return Err(AfpError::InputTooLarge {
-            limit: usize::try_from(cap).unwrap_or(usize::MAX),
-            provided: bytes.len(),
-        });
+        return Err(ReadError::TooLarge(bytes.len() as u64));
     }
     Ok(bytes)
 }
@@ -441,8 +478,9 @@ fn cache_to_file_atomic_at<T: CacheableFingerprint>(fp: &T, path: &Path, base: u
 ///
 /// # Errors
 ///
-/// - `AfpError::Io` if the file cannot be read or is not a regular file.
-/// - `AfpError::InputTooLarge` if the file exceeds [`MAX_CACHE_FILE_BYTES`].
+/// - `AfpError::Io` if the file cannot be read, is not a regular file, or
+///   exceeds [`MAX_CACHE_FILE_BYTES`] (kind
+///   [`FileTooLarge`](std::io::ErrorKind::FileTooLarge)).
 /// - `AfpError::Deserialize` if the contents are not a valid v1 blob for `T`.
 pub fn load_from_cache<T: CacheableFingerprint>(path: &Path) -> Result<T> {
     let bytes = read_cache_file(path)?;
@@ -457,8 +495,8 @@ pub fn load_from_cache<T: CacheableFingerprint>(path: &Path) -> Result<T> {
 /// are sorted by path for deterministic ingest order. An empty directory
 /// yields `Ok(vec![])`.
 ///
-/// Files larger than [`MAX_CACHE_FILE_BYTES`] are rejected
-/// ([`AfpError::InputTooLarge`]).
+/// Files larger than [`MAX_CACHE_FILE_BYTES`] are rejected ([`AfpError::Io`]
+/// of kind [`FileTooLarge`](std::io::ErrorKind::FileTooLarge)).
 ///
 /// **Fails on the first invalid `.afp` file** (error carries the path via
 /// [`AfpError::Io`] or a `Deserialize` message naming it) — bulk ingest
@@ -645,20 +683,20 @@ impl Iterator for CacheDirIter {
             left.min(MAX_CACHE_FILE_BYTES)
         });
         let bytes = match open_cache_file_for_read(&path)
+            .map_err(ReadError::from)
             .and_then(|mut file| read_handle_with_limit(&path, &mut file, cap))
         {
             Ok(b) => b,
             Err(e) => {
                 // Too large for what is left of the total budget: that is
                 // the aggregate limit, and it ends the scan.
-                if let (AfpError::InputTooLarge { provided, .. }, Some((max_total, left))) =
-                    (&e, remaining)
-                    && *provided as u64 > left
+                if let (ReadError::TooLarge(bytes), Some((max_total, left))) = (&e, remaining)
+                    && *bytes > left
                 {
                     self.done = true;
-                    return Some(Err(self.over_byte_budget(max_total, *provided as u64)));
+                    return Some(Err(self.over_byte_budget(max_total, *bytes)));
                 }
-                return Some(Err(e));
+                return Some(Err(e.for_file(&path)));
             }
         };
         let fp = match CachedFingerprint::from_blob(&bytes).map_err(|e| match e {
@@ -1372,13 +1410,7 @@ mod tests {
         let path = Path::new("growing.afp");
         let mut source = std::io::Cursor::new(vec![7; 64]);
         let result = read_limited(path, &mut source, 8, 0);
-        assert!(matches!(
-            result,
-            Err(AfpError::InputTooLarge {
-                limit: 8,
-                provided: 9
-            })
-        ));
+        assert!(matches!(result, Err(ReadError::TooLarge(9))));
         assert_eq!(source.position(), 9, "read only one byte beyond budget");
         let exact = read_limited(path, std::io::Cursor::new(vec![7; 8]), 8, 8).unwrap();
         assert_eq!(exact, vec![7; 8]);
@@ -1411,7 +1443,7 @@ mod tests {
         for path in [dir.0.as_path(), Path::new("/dev/null")] {
             let mut file = File::open(path).unwrap();
             let result = read_handle_with_limit(path, &mut file, 32);
-            assert!(matches!(result, Err(AfpError::Io(_))));
+            assert!(matches!(result, Err(ReadError::Failed(AfpError::Io(_)))));
         }
     }
 
@@ -1428,8 +1460,10 @@ mod tests {
             .open(&path)
             .unwrap();
         let result = read_handle_with_limit(&path, &mut file, 32);
-        assert!(matches!(result, Err(AfpError::Io(ref err))
-            if err.source.to_string().contains("symlink")));
+        assert!(
+            matches!(result, Err(ReadError::Failed(AfpError::Io(ref err)))
+            if err.source.to_string().contains("symlink"))
+        );
     }
 
     #[cfg(unix)]
@@ -1443,13 +1477,23 @@ mod tests {
             f.write_all(b"AUDIOFP\0").unwrap();
             f.set_len(MAX_CACHE_FILE_BYTES + 1).unwrap();
         }
-        let err = load_from_cache::<WangFingerprint>(&path).unwrap_err();
-        match err {
-            AfpError::InputTooLarge { limit, provided } => {
-                assert_eq!(limit, MAX_CACHE_FILE_BYTES as usize);
-                assert_eq!(provided, MAX_CACHE_FILE_BYTES as usize + 1);
-            }
-            other => panic!("expected InputTooLarge for oversized cache file, got {other:?}"),
+        // The error names the file, also when a directory scan runs into it.
+        let limits = CacheLoadLimits::default().with_max_total_bytes(Some(u64::MAX));
+        for error in [
+            load_from_cache::<WangFingerprint>(&path).unwrap_err(),
+            load_all_cached(&dir.0).unwrap_err(),
+            load_all_cached_limited(&dir.0, limits).unwrap_err(),
+        ] {
+            let text = error.to_string();
+            assert!(text.contains("huge.afp"), "{text}");
+            assert!(
+                text.contains(&(MAX_CACHE_FILE_BYTES + 1).to_string()),
+                "{text}"
+            );
+            let AfpError::Io(io) = error else {
+                panic!("expected an I/O error, got {text}");
+            };
+            assert_eq!(io.kind, std::io::ErrorKind::FileTooLarge);
         }
     }
 

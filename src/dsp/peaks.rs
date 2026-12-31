@@ -10,7 +10,9 @@
 //! before and after them. Results are identical to a brute-force window max,
 //! and only `O(neighborhood_t · n_bins)` scratch is held.
 
-use alloc::collections::{BinaryHeap, VecDeque};
+use alloc::collections::BinaryHeap;
+#[cfg(test)]
+use alloc::collections::VecDeque;
 #[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
@@ -723,61 +725,8 @@ fn adaptive_per_second(mut peaks: Vec<Peak>, frames_per_sec: f32, target: usize)
     peaks
 }
 
-/// 2-D rolling max with caller-provided scratch buffers (no allocation).
-///
-/// All scratch slices must already be sized: `temp` and `output` to
-/// `n_rows * n_cols`; `col_in` and `col_out` to `n_rows`.
-///
-/// This is the static (non-incremental) variant of [`IncrementalPeakDetector`].
-/// It recomputes the full 2-D max on every call, so its cost is
-/// `O(n_rows · n_cols)` regardless of `kt` / `kf` — useful for one-shot
-/// offline peak picking where incremental maintenance isn't worth the
-/// state. The scratch buffers let callers reuse allocations across calls.
-///
-/// Nothing in the crate calls this function; [`PeakPicker`] is the
-/// supported peak-picking entry point.
-#[deprecated(
-    since = "0.4.6",
-    note = "unused by the crate; use PeakPicker. Removed in 0.5.0."
-)]
-#[allow(clippy::too_many_arguments)] // public helper, bundling would obscure intent
-pub fn rolling_max_2d_pooled(
-    input: &[f32],
-    n_rows: usize,
-    n_cols: usize,
-    kt: usize,
-    kf: usize,
-    output: &mut [f32],
-    temp: &mut [f32],
-    col_in: &mut [f32],
-    col_out: &mut [f32],
-    dq: &mut VecDeque<usize>,
-) {
-    debug_assert_eq!(input.len(), n_rows * n_cols);
-    debug_assert_eq!(output.len(), n_rows * n_cols);
-    debug_assert_eq!(temp.len(), n_rows * n_cols);
-    debug_assert_eq!(col_in.len(), n_rows);
-    debug_assert_eq!(col_out.len(), n_rows);
-
-    for r in 0..n_rows {
-        let row_in = &input[r * n_cols..(r + 1) * n_cols];
-        let row_out = &mut temp[r * n_cols..(r + 1) * n_cols];
-        rolling_max_1d(row_in, kf, row_out, dq);
-    }
-
-    for c in 0..n_cols {
-        for r in 0..n_rows {
-            col_in[r] = temp[r * n_cols + c];
-        }
-        rolling_max_1d(col_in, kt, col_out, dq);
-        for r in 0..n_rows {
-            output[r * n_cols + c] = col_out[r];
-        }
-    }
-}
-
-/// Allocating wrapper around [`rolling_max_2d_pooled`]; kept for the
-/// brute-force-comparison test.
+/// 2-D rolling max by rows, then by columns: the reference the tests compare
+/// the incremental detector with.
 #[cfg(test)]
 fn rolling_max_2d(
     input: &[f32],
@@ -817,8 +766,8 @@ fn rolling_max_2d(
 /// Total work is amortised O(n) — every index is pushed and popped at
 /// most once.
 ///
-/// Only used by the deprecated [`rolling_max_2d_pooled`] and tests.
-#[inline]
+/// The reference for the vectorised [`hmax_row`].
+#[cfg(test)]
 fn rolling_max_1d(input: &[f32], k: usize, output: &mut [f32], dq: &mut VecDeque<usize>) {
     let n = input.len();
     debug_assert_eq!(output.len(), n);

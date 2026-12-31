@@ -139,6 +139,10 @@ pub(crate) const N_FFT: usize = 2048;
 /// Hop of the overlapped log-host STFT. Block QIM does not hop.
 pub(crate) const HOP: usize = 512;
 const SAMPLE_RATE_HZ: u32 = 16_000;
+/// Largest sample magnitude accepted. A forward and an inverse transform of
+/// [`N_FFT`] points each grow a value at most `N_FFT` times, and marking a
+/// carrier less than twice, so everything stays below `f32::MAX`.
+const MAX_SAMPLE: f32 = 1e30;
 
 /// What one algorithm's detector found in a clip.
 pub(crate) struct Detection {
@@ -146,6 +150,8 @@ pub(crate) struct Detection {
     pub(crate) payload: Option<Vec<u8>>,
     /// The algorithm's statistic at `sync_offset`.
     pub(crate) score: f64,
+    /// How far `sync_offset` stands out as an alignment, from 0 to 1.
+    pub(crate) alignment: f64,
     /// The alignment the detector kept.
     pub(crate) sync_offset: usize,
 }
@@ -156,6 +162,7 @@ impl Detection {
         Self {
             payload: None,
             score: 0.0,
+            alignment: 0.0,
             sync_offset: 0,
         }
     }
@@ -301,6 +308,8 @@ impl ClassicalEmbedder {
     ///
     /// - [`AfpError::UnsupportedSampleRate`] — `rate` is not 16 kHz.
     /// - [`AfpError::NonFiniteSample`] — `samples` contains NaN or an infinity.
+    /// - [`AfpError::SampleOutOfRange`] — a sample exceeds 1e30, so that the
+    ///   transform could overflow.
     /// - [`AfpError::AudioTooShort`] — QIM needs 2048 samples, or log-host
     ///   needs one STFT frame per framed bit.
     pub fn embed(&self, samples: &[f32], rate: SampleRate) -> Result<Vec<f32>> {
@@ -370,6 +379,7 @@ impl ClassicalDetector {
         Ok(ClassicalResult {
             payload: found.payload,
             score: found.score,
+            alignment: found.alignment,
             sync_offset: found.sync_offset,
         })
     }
@@ -377,6 +387,7 @@ impl ClassicalDetector {
 
 /// Detection outcome. [`Self::detected`] is true exactly when `payload` is `Some`.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 #[must_use]
 pub struct ClassicalResult {
     /// Recovered payload when its CRC-32 matches, otherwise `None`.
@@ -388,6 +399,17 @@ pub struct ClassicalResult {
     /// nothing to vote on. The two scales are not comparable, and neither is
     /// a detection threshold.
     pub score: f64,
+    /// How clearly the clip lines up with a marked one at
+    /// [`Self::sync_offset`], from `0.0` (not at all) to `1.0`.
+    ///
+    /// The CRC-32 lets a random frame through about once in 2^32 trials, and
+    /// [`Algorithm::QimBlock`] makes up to six per clip. Whoever scans many
+    /// streams unattended can also require a minimum here, because it is
+    /// measured before any bit is decoded. For [`Algorithm::QimBlock`] it is
+    /// the mean coherence of the carriers with the 3 dB lattice; for
+    /// [`Algorithm::LogHost`], one minus the mean energy of the other bit
+    /// phases over that of the winner. The two scales are not comparable.
+    pub alignment: f64,
     /// Alignment the detector kept.
     ///
     /// For [`Algorithm::QimBlock`] this is a sample offset in `0..2048`,
@@ -427,6 +449,9 @@ fn check_audio(config: &ClassicalConfig, samples: &[f32], rate: SampleRate) -> R
         return Err(AfpError::UnsupportedSampleRate(rate.hz()));
     }
     crate::pcm::reject_non_finite(samples)?;
+    if let Some(index) = samples.iter().position(|s| s.abs() > MAX_SAMPLE) {
+        return Err(AfpError::SampleOutOfRange { index });
+    }
     let n_bits = framed_bits(config.payload_len)?;
     let needed = structural_min_samples(config.algorithm, n_bits)?;
     if samples.len() < needed {
@@ -497,7 +522,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::testing::{noise, through_pcm16};
-    use super::{Algorithm, ClassicalConfig, ClassicalDetector, ClassicalEmbedder};
+    use super::{Algorithm, ClassicalConfig, ClassicalDetector, ClassicalEmbedder, MAX_SAMPLE};
     use crate::{AfpError, SampleRate};
 
     use alloc::format;
@@ -552,26 +577,72 @@ mod tests {
         }
     }
 
-    /// Finite samples so large that the transform itself overflows, so
-    /// nothing read from the spectrum is evidence. Noise up to 2e37 leaves
-    /// infinite bins, for which LogHost reported a score of `-inf`; noise
-    /// up to 3e38 leaves bins that are not numbers at all.
+    /// Up to the limit a marked clip stays finite and decodes; past it, embed
+    /// and detect both name the first sample that is too large.
     #[test]
-    fn samples_that_overflow_the_transform_detect_as_no_mark() {
-        for (boost, scale) in [(1.0f32, 1e38f32), (5.0, 3e38)] {
-            let host: Vec<f32> = noise(64_000).iter().map(|&s| s * boost * scale).collect();
-            assert!(host.iter().all(|s| s.is_finite()));
-            for algorithm in [Algorithm::QimBlock, Algorithm::LogHost] {
-                let config = ClassicalConfig::new(4).with_algorithm(algorithm);
-                let detector = ClassicalDetector::try_new(config, b"key").unwrap();
-                let result = detector.detect(&host, SampleRate::HZ_16000).unwrap();
-                let what = format!("{algorithm:?} at {boost} x {scale:e}: {result:?}");
-                assert!(result.payload.is_none(), "{what}");
-                assert!(result.score.is_finite(), "{what}");
-                if algorithm == Algorithm::LogHost {
-                    assert_eq!((result.score, result.sync_offset), (0.0, 0), "{what}");
-                }
+    fn samples_that_could_overflow_the_transform_are_rejected() {
+        let payload = [1, 2, 3, 4];
+        for algorithm in [Algorithm::QimBlock, Algorithm::LogHost] {
+            let config = ClassicalConfig::new(4).with_algorithm(algorithm);
+            let embedder = ClassicalEmbedder::try_new(config, b"key", &payload).unwrap();
+            let detector = ClassicalDetector::try_new(config, b"key").unwrap();
+
+            let mut host: Vec<f32> = noise(128_000)
+                .iter()
+                .map(|&s| s * 5.0 * MAX_SAMPLE)
+                .collect();
+            assert!(host.iter().any(|s| s.abs() > MAX_SAMPLE * 0.99));
+            let marked = embedder.embed(&host, SampleRate::HZ_16000).unwrap();
+            assert!(marked.iter().all(|s| s.is_finite()), "{algorithm:?}");
+            let quieter: Vec<f32> = marked.iter().map(|&s| s * 0.5).collect();
+            let found = detector.detect(&quieter, SampleRate::HZ_16000).unwrap();
+            assert_eq!(
+                found.payload.as_deref(),
+                Some(&payload[..]),
+                "{algorithm:?}"
+            );
+            assert!(found.score.is_finite() && found.alignment.is_finite());
+
+            host[70] = 1.1 * MAX_SAMPLE;
+            host[90] = f32::MAX;
+            for result in [
+                embedder.embed(&host, SampleRate::HZ_16000).map(drop),
+                detector.detect(&host, SampleRate::HZ_16000).map(drop),
+            ] {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, AfpError::SampleOutOfRange { index: 70 }),
+                    "{error}"
+                );
             }
+        }
+    }
+
+    /// `alignment` tells a marked clip from an unmarked one by itself.
+    #[test]
+    fn alignment_separates_marked_from_unmarked_audio() {
+        let samples = noise(16_000 * 8);
+        let payload = [0x5A; 8];
+        for (algorithm, least, most) in [
+            (Algorithm::QimBlock, 0.6, 0.2),
+            (Algorithm::LogHost, 0.5, 0.3),
+        ] {
+            let config = ClassicalConfig::new(payload.len()).with_algorithm(algorithm);
+            let embedder = ClassicalEmbedder::try_new(config, b"key", &payload).unwrap();
+            let marked = through_pcm16(&embedder.embed(&samples, SampleRate::HZ_16000).unwrap());
+            let alignment = |key: &[u8], samples: &[f32]| {
+                let detector = ClassicalDetector::try_new(config, key).unwrap();
+                let found = detector.detect(samples, SampleRate::HZ_16000).unwrap();
+                assert!((0.0..=1.0).contains(&found.alignment), "{found:?}");
+                found.alignment
+            };
+            let right = alignment(b"key", &marked);
+            assert!(right > least, "{algorithm:?} marked: {right}");
+            let trimmed = alignment(b"key", &marked[777..]);
+            assert!(trimmed > least, "{algorithm:?} trimmed: {trimmed}");
+            let unmarked = alignment(b"key", &samples);
+            assert!(unmarked < most, "{algorithm:?} unmarked: {unmarked}");
+            assert_eq!(alignment(b"key", &vec![0.0; 64_000]), 0.0, "silence");
         }
     }
 

@@ -59,22 +59,21 @@ pub enum AfpError {
         provided: usize,
     },
 
-    /// A streaming pipeline dropped samples because the consumer fell behind.
-    ///
-    /// Reserved for bounded real-time capture (e.g. mic ring buffer). Not
-    /// emitted by the classical extractors today; see issue tracking the
-    /// mic orchestrator.
-    BufferOverrun {
-        /// Number of samples dropped.
-        dropped: usize,
-    },
-
     /// Input PCM contained NaN or ±Inf at `index`.
     ///
     /// Offline `extract` / watermark `detect` reject non-finite samples.
     /// Streaming `push` sanitizes them to `0.0` instead (infallible API).
     NonFiniteSample {
         /// Index of the first non-finite sample.
+        index: usize,
+    },
+
+    /// Input PCM contained a finite sample too large to transform at `index`.
+    ///
+    /// Raised by the classical watermark, whose transforms would overflow. Full
+    /// scale is 1.0; the limit is 1e30.
+    SampleOutOfRange {
+        /// Index of the first sample out of range.
         index: usize,
     },
 
@@ -140,13 +139,16 @@ impl core::fmt::Display for AfpError {
                 "input too large: {provided} exceeds maximum {limit}; \
                  raise the limit or set it to None to disable"
             ),
-            AfpError::BufferOverrun { dropped } => {
-                write!(f, "buffer overrun: dropped {dropped} samples")
-            }
             AfpError::NonFiniteSample { index } => write!(
                 f,
                 "audio contains non-finite sample (NaN or Inf) at index {index}"
             ),
+            AfpError::SampleOutOfRange { index } => {
+                write!(
+                    f,
+                    "audio contains a sample too large to process at index {index}"
+                )
+            }
             AfpError::Deserialize(msg) => write!(f, "deserialize: {msg}"),
             #[cfg(feature = "std")]
             AfpError::Timeout {
@@ -309,9 +311,10 @@ mod tests {
     }
 
     #[test]
-    fn buffer_overrun_reports_drop_count() {
-        let s = AfpError::BufferOverrun { dropped: 1024 }.to_string();
-        assert!(s.contains("1024"));
+    fn sample_out_of_range_displays_index() {
+        let s = AfpError::SampleOutOfRange { index: 42 }.to_string();
+        assert!(s.contains("index 42"), "got: {s}");
+        assert!(s.contains("too large"), "got: {s}");
     }
 
     #[test]

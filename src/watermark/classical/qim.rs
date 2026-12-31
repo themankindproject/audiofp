@@ -241,16 +241,12 @@ pub(crate) fn detect(samples: &[f32], payload_len: usize, n_bits: usize, key: &[
     let mut detection = Detection::none();
     for (rank, &(_, offset)) in candidates.iter().enumerate() {
         let decoded = search.decode(offset, payload_len, n_bits);
-        if rank == 0 {
-            detection.score = decoded.mean_vote;
-            detection.sync_offset = offset;
+        let found = search.detection(offset, decoded);
+        if found.payload.is_some() {
+            return found;
         }
-        if decoded.payload.is_some() {
-            return Detection {
-                payload: decoded.payload,
-                score: decoded.mean_vote,
-                sync_offset: offset,
-            };
+        if rank == 0 {
+            detection = found;
         }
     }
     detection
@@ -447,11 +443,20 @@ impl<'a> Search<'a> {
         n_bits: usize,
     ) -> Option<Detection> {
         let decoded = self.decode(offset, payload_len, n_bits);
-        decoded.payload.is_some().then_some(Detection {
+        decoded
+            .payload
+            .is_some()
+            .then(|| self.detection(offset, decoded))
+    }
+
+    /// What was `decoded` at `offset`, with how well the clip lines up there.
+    fn detection(&mut self, offset: usize, decoded: Decoded) -> Detection {
+        Detection {
             payload: decoded.payload,
             score: decoded.mean_vote,
+            alignment: self.score(offset).clamp(0.0, 1.0),
             sync_offset: offset,
-        })
+        }
     }
 
     /// Whether the whole clip lies on the grid at `offset`: the alignment

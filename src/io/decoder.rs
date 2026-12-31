@@ -1,6 +1,7 @@
 //! One-shot audio file decoding via Symphonia.
 
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use symphonia::core::audio::conv::IntoSample;
@@ -14,6 +15,7 @@ use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
+use symphonia::core::units::TimeBase;
 
 use super::MAX_DECODE_CHANNELS;
 use crate::dsp::resample::SincResampler;
@@ -49,6 +51,18 @@ const MAX_UNCAPPED_UPSAMPLE_GROWTH: usize = 8;
 /// samples arrive). Longer files grow from there as usual.
 const MAX_PRESIZED_SAMPLES: usize = 48_000 * 60 * 15;
 
+/// Longest silence put in place of one packet that failed to decode, in
+/// samples: the largest block any supported codec has (FLAC).
+const MAX_PACKET_SILENCE: u64 = 65_536;
+
+/// Samples of silence handed to the resampler at a time.
+const SILENCE_BLOCK: usize = 4_096;
+
+/// Most silence put into one file in place of lost audio: 6 minutes at
+/// 44.1 kHz. The length of a gap comes from the timestamps of a damaged file,
+/// so a few bytes could otherwise ask for any amount of memory.
+const MAX_FILE_SILENCE: u64 = 1 << 24;
+
 /// Resource limits for untrusted-upload decoding.
 ///
 /// Use **both** caps in production: `max_bytes` rejects oversized files
@@ -74,7 +88,7 @@ pub struct DecodeLimits {
     pub max_samples: Option<usize>,
     /// When `true`, any per-packet decode error (corrupt frame, I/O glitch,
     /// a packet reporting no channels or a zero sample rate) becomes a
-    /// fatal error instead of being silently skipped. So does audio missing
+    /// fatal error instead of being replaced with silence. So does audio missing
     /// from a damaged FLAC or Ogg file, whose failed checksums make the
     /// reader drop a block or page without an error.
     ///
@@ -82,7 +96,7 @@ pub struct DecodeLimits {
     /// is in its last two pages or no longer than 4096 samples, wrong samples in WAV and
     /// AIFF, which have no checksums, and MP3 or AAC data that is wrong and
     /// still decodes.
-    /// Default: `false` (skip recoverable errors, matching legacy behavior).
+    /// Default: `false` (carry on past recoverable errors).
     pub integrity_mode: bool,
     /// Maximum wall-clock time allowed for the entire decode operation.
     /// When set, the decoder checks elapsed time after each packet and
@@ -193,13 +207,20 @@ impl DecodeLimits {
 ///
 /// # Errors
 ///
-/// - [`AfpError::Io`] if the file is missing, the format isn't recognised,
-///   or a stream-fatal decode error happens. Recoverable per-packet failures
-///   inside Symphonia are silently skipped so a single corrupt block
-///   doesn't kill the whole-file decode. A decode error has the kind
-///   `Other`; one that began as a failed read keeps that error as the
-///   [`source`](std::error::Error::source) of its `std::io::Error`, which
-///   tells a disk or permission fault from a bad file.
+/// - [`AfpError::Io`] if the file is missing or a stream-fatal decode error
+///   happens. The kind tells them apart: that of the read that failed,
+///   `Unsupported` if no reader or codec fits the file, and `InvalidData` if
+///   its contents are wrong or not one packet could be decoded. The error
+///   behind a failed read is the [`source`](std::error::Error::source) of the
+///   `std::io::Error`.
+/// - [`AfpError::UnsupportedChannels`] for more than 64 channels.
+///
+/// A packet that fails to decode does not fail the file. It is replaced with
+/// silence of the same length, so the audio after it keeps its place in time.
+/// So is audio that a FLAC or Ogg reader dropped for a wrong checksum, as far
+/// as the timestamps show it. Audio lost at the very start or end is left out.
+/// [`decode_to_mono_report`] counts what was lost, and
+/// [`DecodeLimits::strict`] turns it into an error.
 ///
 /// # Security
 ///
@@ -665,9 +686,15 @@ fn channel_count_u16(n: usize) -> u16 {
 /// with the file being decoded.
 fn decode_failure(
     path: &Path,
+    kind: ErrorKind,
     msg: impl Into<Box<dyn std::error::Error + Send + Sync>>,
 ) -> AfpError {
-    AfpError::io_with_path(path, std::io::Error::other(msg))
+    AfpError::io_with_path(path, std::io::Error::new(kind, msg))
+}
+
+/// [`decode_failure`] for a file whose contents are wrong.
+fn malformed(path: &Path, msg: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> AfpError {
+    decode_failure(path, ErrorKind::InvalidData, msg)
 }
 
 /// A decode failure that began as an I/O error. It reads like any other
@@ -691,11 +718,17 @@ impl std::error::Error for ReadFailure {
 }
 
 /// [`decode_failure`] for an error Symphonia returned at `stage`. An I/O error
-/// is kept as the source; the rest are Symphonia's own and only reported.
+/// keeps its kind and is the source; the rest are Symphonia's own and only
+/// reported.
 fn symphonia_failure(path: &Path, stage: &'static str, error: SymphoniaError) -> AfpError {
     match error {
-        SymphoniaError::IoError(source) => decode_failure(path, ReadFailure { stage, source }),
-        other => decode_failure(path, format!("{stage}: {other}")),
+        SymphoniaError::IoError(source) => {
+            decode_failure(path, source.kind(), ReadFailure { stage, source })
+        }
+        SymphoniaError::Unsupported(_) => {
+            decode_failure(path, ErrorKind::Unsupported, format!("{stage}: {error}"))
+        }
+        _ => malformed(path, format!("{stage}: {error}")),
     }
 }
 
@@ -720,6 +753,9 @@ struct Holes {
     longest: u64,
     /// Samples the timestamps jumped over.
     jumped: u64,
+    /// Packets that did and did not start where the one before them ended.
+    steps: u64,
+    jumps: u64,
 }
 
 impl Holes {
@@ -743,23 +779,38 @@ impl Holes {
             received: 0,
             longest: 0,
             jumped: 0,
+            steps: 0,
+            jumps: 0,
         }
     }
 
     /// Take note of a packet of the decoded track, whether or not it decodes.
-    fn inspect(&mut self, packet: &Packet) {
+    /// Returns how many samples are missing right before it.
+    ///
+    /// A jump is only taken for a hole if most packets so far followed their
+    /// predecessor: some old FLAC encoders number frames so that every
+    /// timestamp jumps, and nothing is missing there.
+    fn inspect(&mut self, packet: &Packet) -> u64 {
         let Some(slack) = self.slack else {
-            return;
+            return 0;
         };
         let (start, length) = (packet.pts.get(), packet.dur.get());
         let next = self.next.unwrap_or(start);
         let jump = u64::try_from(start.saturating_sub(next)).unwrap_or(0);
+        let mut missing = 0;
         if jump > slack {
             self.jumped = self.jumped.saturating_add(jump);
+            if self.steps > self.jumps {
+                missing = jump;
+            }
+            self.jumps += 1;
+        } else if self.next.is_some() {
+            self.steps += 1;
         }
         self.next = Some(start.saturating_add_unsigned(length));
         self.received = self.received.saturating_add(length);
         self.longest = self.longest.max(length);
+        missing
     }
 
     /// About how many packets the reader dropped, given the length the header
@@ -780,6 +831,36 @@ impl Holes {
             return u64::from(samples > 0);
         }
         samples.div_ceil(self.longest)
+    }
+}
+
+/// Silence that takes the place of lost audio, so that what follows it stays
+/// where it was in time.
+struct Silence {
+    time_base: Option<TimeBase>,
+    /// Samples to put before the next packet that decodes.
+    pending: usize,
+    /// Samples the file may still be given; 0 if nothing is to be filled in.
+    allowance: u64,
+}
+
+impl Silence {
+    /// Make up for `units` of the track's time base in audio at `rate`, but
+    /// for at most `limit` samples.
+    fn owe(&mut self, units: u64, rate: u32, limit: u64) {
+        let samples = match self.time_base {
+            Some(base) => {
+                let numer = u128::from(base.numer.get()) * u128::from(rate);
+                let denom = u128::from(base.denom.get());
+                let samples = (u128::from(units) * numer + denom / 2) / denom;
+                u64::try_from(samples).unwrap_or(u64::MAX)
+            }
+            None => units,
+        };
+        let samples = samples.min(limit).min(self.allowance);
+        self.allowance -= samples;
+        // At most `MAX_FILE_SILENCE` in total, which fits every `usize`.
+        self.pending += samples as usize;
     }
 }
 
@@ -900,28 +981,25 @@ fn decode_inner_report(
 
     let track = format
         .default_track(TrackType::Audio)
-        .ok_or_else(|| decode_failure(path, "no audio track"))?
+        .ok_or_else(|| malformed(path, "no audio track"))?
         .clone();
     let track_id = track.id;
 
     let audio_params = match track.codec_params.as_ref() {
         Some(symphonia::core::codecs::CodecParameters::Audio(params)) => params,
         _ => {
-            return Err(decode_failure(path, "no audio codec params"));
+            return Err(malformed(path, "no audio codec params"));
         }
     };
 
     let sample_rate = audio_params
         .sample_rate
-        .ok_or_else(|| decode_failure(path, "missing sample rate"))?;
+        .ok_or_else(|| malformed(path, "missing sample rate"))?;
     // Reject a zero sample rate: it is never valid audio and would panic
     // the resampler (`SincResampler::new(0, _)`) downstream. Treat it as a
     // malformed container instead of crashing on untrusted input.
     if sample_rate == 0 {
-        return Err(decode_failure(
-            path,
-            "sample rate is zero (malformed container)",
-        ));
+        return Err(malformed(path, "sample rate is zero (malformed container)"));
     }
 
     // Reject an absurd declared channel count before building the decoder:
@@ -940,7 +1018,7 @@ fn decode_inner_report(
     let codecs = symphonia::default::get_codecs();
     let decoder_factory = codecs
         .get_audio_decoder(audio_params.codec)
-        .ok_or_else(|| decode_failure(path, "unsupported codec"))?;
+        .ok_or_else(|| decode_failure(path, ErrorKind::Unsupported, "unsupported codec"))?;
     let mut decoder = (decoder_factory.factory)(audio_params, &AudioDecoderOptions::default())
         .map_err(|e| symphonia_failure(path, "make decoder", e))?;
 
@@ -951,6 +1029,12 @@ fn decode_inner_report(
     let mut resampling: Option<(SincStream, Vec<f32>)> = None;
 
     let mut holes = Holes::new(format.as_ref());
+    // Strict decoding fails on lost audio, so it has nothing to fill in.
+    let mut silence = Silence {
+        time_base: track.time_base,
+        pending: 0,
+        allowance: if integrity_mode { 0 } else { MAX_FILE_SILENCE },
+    };
     let mut truncated_eof = false;
     // The rate the decoded PCM is ACTUALLY at, taken from the decoder's
     // output spec on the first successfully decoded packet. The container
@@ -1011,7 +1095,9 @@ fn decode_inner_report(
             continue;
         }
         stats.packets_total += 1;
-        holes.inspect(&packet);
+        let rate = decoded_rate.unwrap_or(sample_rate);
+        silence.owe(holes.inspect(&packet), rate, MAX_FILE_SILENCE);
+        let duration = packet.dur.get();
 
         let decoded: GenericAudioBufferRef = match decoder.decode(&packet) {
             Ok(d) => d,
@@ -1035,13 +1121,15 @@ fn decode_inner_report(
                     return Err(symphonia_failure(path, "decode integrity", e));
                 }
                 stats.packets_skipped += 1;
+                silence.owe(duration, rate, MAX_PACKET_SILENCE);
                 continue;
             }
             Err(SymphoniaError::DecodeError(e)) => {
                 if integrity_mode {
-                    return Err(decode_failure(path, format!("decode integrity: {e}")));
+                    return Err(malformed(path, format!("decode integrity: {e}")));
                 }
                 stats.packets_skipped += 1;
+                silence.owe(duration, rate, MAX_PACKET_SILENCE);
                 continue;
             }
             Err(e) => {
@@ -1062,12 +1150,13 @@ fn decode_inner_report(
             // any other per-packet failure, otherwise skipped and counted
             // (see `decode_to_mono_report`).
             if integrity_mode {
-                return Err(decode_failure(
+                return Err(malformed(
                     path,
                     "decode integrity: packet reports no channels",
                 ));
             }
             stats.packets_skipped += 1;
+            silence.owe(duration, rate, MAX_PACKET_SILENCE);
             continue;
         }
         if n_chans > MAX_DECODE_CHANNELS {
@@ -1079,7 +1168,9 @@ fn decode_inner_report(
         // transient multichannel conversion buffer is sized to the actual
         // packet frame count, not the decoder's reserved capacity.
         if let Some(limit) = max_samples {
-            let next = decoded_samples.saturating_add(decoded.frames());
+            let next = decoded_samples
+                .saturating_add(silence.pending)
+                .saturating_add(decoded.frames());
             if next > limit {
                 return Err(AfpError::InputTooLarge {
                     limit,
@@ -1094,12 +1185,13 @@ fn decode_inner_report(
             let actual = decoded.spec().rate();
             if actual == 0 {
                 if integrity_mode {
-                    return Err(decode_failure(
+                    return Err(malformed(
                         path,
                         "decode integrity: packet reports a zero sample rate",
                     ));
                 }
                 stats.packets_skipped += 1;
+                silence.owe(duration, rate, MAX_PACKET_SILENCE);
                 continue;
             }
             decoded_rate = Some(actual);
@@ -1124,10 +1216,21 @@ fn decode_inner_report(
 
         // Convert individual samples with Symphonia's own conversion trait.
         // No duplicated capacity-sized or channel-multiplied f32 buffer.
-        decoded_samples = decoded_samples.saturating_add(decoded.frames());
+        let gap = core::mem::take(&mut silence.pending);
+        decoded_samples = decoded_samples
+            .saturating_add(gap)
+            .saturating_add(decoded.frames());
         match &mut resampling {
-            None => append_decoded_mono(decoded, &mut samples),
+            None => {
+                samples.resize(samples.len() + gap, 0.0);
+                append_decoded_mono(decoded, &mut samples);
+            }
             Some((stream, packet)) => {
+                for start in (0..gap).step_by(SILENCE_BLOCK) {
+                    packet.clear();
+                    packet.resize(SILENCE_BLOCK.min(gap - start), 0.0);
+                    stream.push(packet, &mut samples);
+                }
                 packet.clear();
                 append_decoded_mono(decoded, packet);
                 stream.push(packet, &mut samples);
@@ -1163,11 +1266,22 @@ fn decode_inner_report(
             ));
         }
         if missing > 0 {
-            return Err(decode_failure(
+            return Err(malformed(
                 path,
                 format!("decode integrity: about {missing} packet(s) missing from a damaged file"),
             ));
         }
+    }
+    if decoded_rate.is_none() && stats.packets_skipped > 0 {
+        // Returning no samples would only fail later, as audio that is too
+        // short to fingerprint.
+        return Err(malformed(
+            path,
+            format!(
+                "no packet could be decoded, {} skipped",
+                stats.packets_skipped
+            ),
+        ));
     }
 
     // Prefer the decoder's actual output rate over the container-declared
@@ -1528,12 +1642,12 @@ mod tests {
             );
             let error = failed.unwrap_err();
 
-            // Kind and text are what they have always been.
+            // The kind is that of the read that failed.
             let AfpError::Io(io) = &error else {
                 panic!("expected an I/O error, got {error:?}");
             };
-            assert_eq!(io.kind, std::io::ErrorKind::Other);
-            assert_eq!(io.source.kind(), std::io::ErrorKind::Other);
+            assert_eq!(io.kind, ErrorKind::PermissionDenied);
+            assert_eq!(io.source.kind(), ErrorKind::PermissionDenied);
             let text = format!(
                 "io error at {}: next_packet: the disk said no",
                 path.display()
@@ -1551,21 +1665,21 @@ mod tests {
         }
 
         #[test]
-        fn a_decode_error_with_no_io_error_behind_it_has_no_source() {
+        fn a_file_that_is_not_audio_is_unsupported() {
             use std::error::Error as _;
 
             let path = temp_path("wav");
-            std::fs::write(&path, b"this is not audio at all, only some text").unwrap();
-            let error = decode_to_mono(&path).unwrap_err();
+            for len in [40, 400, 40_000] {
+                let text = b"this is not audio at all, only some text";
+                std::fs::write(&path, text.repeat(len / text.len())).unwrap();
+                let error = decode_to_mono(&path).unwrap_err();
+                let AfpError::Io(io) = &error else {
+                    panic!("expected an I/O error, got {error:?}");
+                };
+                assert_eq!(io.kind, ErrorKind::Unsupported, "{len} bytes: {error}");
+                assert!(io.source.source().is_none(), "no read failed: {error}");
+            }
             std::fs::remove_file(&path).ok();
-            let decode = error.source().expect("the std::io::Error");
-            let cause = decode.source().map(ToString::to_string);
-            // Symphonia reports the end of the file as an I/O error, and
-            // anything else as its own.
-            assert!(
-                cause.is_none() || cause.as_deref() == Some("end of stream"),
-                "{cause:?}"
-            );
         }
 
         /// The failure path of `decode_to_mono_report` drops the counters;
@@ -2377,7 +2491,7 @@ mod tests {
     fn a_damaged_flac_frame_is_reported() {
         const BLOCK: usize = 4_608;
         let bytes = std::fs::read(asset("freak.flac")).unwrap();
-        let clean = decode_to_mono(asset("freak.flac")).unwrap().0.len();
+        let clean = decode_to_mono(asset("freak.flac")).unwrap().0;
         // The first frame follows the last metadata block.
         let mut first = 4;
         loop {
@@ -2393,7 +2507,12 @@ mod tests {
             damaged[at] ^= 0x5B;
             let (report, strict) = decode_bytes(&damaged, "flac");
             assert_eq!(report.stats.packets_skipped, 1, "byte {at}");
-            assert_eq!(report.samples.len(), clean - BLOCK, "byte {at}");
+            if at == first + 40 {
+                // Nothing comes before the first frame to measure a gap from.
+                assert!(report.samples == clean[BLOCK..], "byte {at}");
+            } else {
+                assert_eq!(assert_silence_for_loss(&report, &clean, &damaged), BLOCK);
+            }
             assert_integrity_error(strict, "one byte");
         }
         // Several frames in a row.
@@ -2403,17 +2522,23 @@ mod tests {
             .iter_mut()
             .for_each(|b| *b ^= 0x5B);
         let (report, strict) = decode_bytes(&damaged, "flac");
-        let lost = (clean - report.samples.len()) as u64;
-        assert!(lost > BLOCK as u64);
-        assert_eq!(report.stats.packets_skipped, lost / BLOCK as u64);
+        let lost = assert_silence_for_loss(&report, &clean, &damaged);
+        assert!(lost > BLOCK);
+        assert_eq!(report.stats.packets_skipped, (lost / BLOCK) as u64);
         assert_integrity_error(strict, "4096 bytes");
         // A file whose only frame is lost.
-        let mut short = bytes[..first].to_vec();
-        short.extend(&bytes[first..first + 200]);
-        let (report, strict) = decode_bytes(&short, "flac");
-        assert!(report.samples.is_empty());
-        assert_eq!(report.stats.packets_skipped, 1);
-        assert!(strict.is_err());
+        let short = temp_path("flac");
+        std::fs::write(&short, &bytes[..first + 200]).unwrap();
+        for limits in [DecodeLimits::default(), DecodeLimits::default().strict()] {
+            let (report, stats) = decode_to_mono_report_detailed(&short, limits);
+            let error = report.unwrap_err();
+            assert!(
+                matches!(&error, AfpError::Io(io) if io.kind == ErrorKind::InvalidData),
+                "{error}"
+            );
+            assert_eq!(stats.packets_skipped, 1);
+        }
+        std::fs::remove_file(&short).ok();
         // A header that declares no length leaves only the timestamps. The
         // total is the low 36 bits of bytes 21..26.
         let mut undeclared = bytes;
@@ -2425,7 +2550,84 @@ mod tests {
         undeclared[mid] ^= 0x5B;
         let (report, strict) = decode_bytes(&undeclared, "flac");
         assert_eq!(report.stats.packets_skipped, 1);
+        assert_eq!(assert_silence_for_loss(&report, &clean, &undeclared), BLOCK);
         assert_integrity_error(strict, "no declared length");
+    }
+
+    /// Check that `report`, decoded from the `damaged` bytes of a FLAC file,
+    /// is the `clean` audio with silence where some was lost, at the native
+    /// rate and when resampled while decoding. Returns the samples lost.
+    #[cfg(feature = "std-flac")]
+    fn assert_silence_for_loss(report: &DecodeReport, clean: &[f32], damaged: &[u8]) -> usize {
+        assert_eq!(report.samples.len(), clean.len());
+        let differ = |(a, b): (&f32, &f32)| a.to_bits() != b.to_bits();
+        let start = report.samples.iter().zip(clean).position(differ).unwrap();
+        let end = 1 + report.samples.iter().zip(clean).rposition(differ).unwrap();
+        // A block ends where the next begins, so look for the edges of the
+        // silence instead of trusting where the audio happens to be 0.
+        assert!(report.samples[start..end].iter().all(|&s| s == 0.0));
+
+        let path = temp_path("flac");
+        std::fs::write(&path, damaged).unwrap();
+        let resampled = decode_to_mono_at(&path, 8_000).unwrap();
+        // The silence counts towards `max_samples`.
+        let limits = DecodeLimits::samples(clean.len() - 1);
+        let limited = decode_to_mono_limited(&path, limits);
+        std::fs::remove_file(&path).ok();
+        assert!(
+            resampled == SincResampler::new(report.sample_rate, 8_000).process(&report.samples)
+        );
+        assert!(matches!(limited, Err(AfpError::InputTooLarge { .. })));
+        (end - start).next_multiple_of(4_608)
+    }
+
+    /// Audio at 48 kHz behind a 1 kHz clock, one packet at a time.
+    #[test]
+    fn silence_is_measured_in_samples_and_bounded() {
+        let mut silence = Silence {
+            time_base: TimeBase::try_new(1, 1_000),
+            pending: 0,
+            allowance: 10_000,
+        };
+        silence.owe(20, 48_000, MAX_PACKET_SILENCE);
+        assert_eq!(silence.pending, 960);
+        silence.owe(3, 44_100, MAX_PACKET_SILENCE); // 132.3 samples
+        assert_eq!(silence.pending, 960 + 132);
+        silence.owe(u64::MAX, 48_000, 5_000);
+        assert_eq!(silence.pending, 960 + 132 + 5_000);
+        silence.owe(u64::MAX, u32::MAX, u64::MAX);
+        silence.owe(1_000, 48_000, MAX_PACKET_SILENCE);
+        assert_eq!(
+            silence.pending, 10_000,
+            "the allowance is for the whole file"
+        );
+    }
+
+    /// Timestamps that jump at every packet, as some old FLAC encoders write
+    /// them, say nothing about missing audio.
+    #[test]
+    fn timestamps_that_always_jump_are_no_holes() {
+        let holes = |starts: &[i64]| {
+            let mut holes = Holes {
+                slack: Some(0),
+                exact_length: true,
+                next: None,
+                received: 0,
+                longest: 0,
+                jumped: 0,
+                steps: 0,
+                jumps: 0,
+            };
+            let packet = |&at: &i64| Packet::new(0, at.into(), 100_u64.into(), Vec::new());
+            starts
+                .iter()
+                .map(|at| holes.inspect(&packet(at)))
+                .sum::<u64>()
+        };
+        assert_eq!(holes(&[0, 100, 200, 300]), 0);
+        assert_eq!(holes(&[0, 100, 200, 500, 600]), 200);
+        assert_eq!(holes(&[0, 100, 200, 500, 800, 900]), 200 + 200);
+        assert_eq!(holes(&[0, 4_000, 8_000, 12_000]), 0);
     }
 
     /// The same for an Ogg page, which holds about a second of audio here.
@@ -2434,7 +2636,7 @@ mod tests {
     fn a_damaged_ogg_page_is_reported() {
         for name in ["freak.ogg", "speech.ogg"] {
             let bytes = std::fs::read(asset(name)).unwrap();
-            let clean = decode_to_mono(asset(name)).unwrap().0.len();
+            let (clean, rate) = decode_to_mono(asset(name)).unwrap();
             let pages: Vec<usize> = (0..bytes.len() - 4)
                 .filter(|&at| &bytes[at..at + 4] == b"OggS")
                 .collect();
@@ -2448,7 +2650,11 @@ mod tests {
                 damaged[page + 1_000] ^= 0x5B;
                 let (report, strict) = decode_bytes(&damaged, "ogg");
                 let what = format!("{name}, page at {page}: {:?}", report.stats);
-                assert!(report.samples.len() + 40_000 < clean, "{what}");
+                let shift = clean.len().abs_diff(report.samples.len());
+                assert!(shift < rate as usize / 50, "{what}: {shift} samples out");
+                let silent = |s: &[f32]| s.iter().filter(|&&s| s == 0.0).count();
+                let added = silent(&report.samples) - silent(&clean);
+                assert!(added > 40_000, "{what}: {added} samples of silence");
                 assert!(report.stats.packets_skipped > 10, "{what}");
                 assert_integrity_error(strict, &what);
             }

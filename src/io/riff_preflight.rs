@@ -19,9 +19,6 @@ use std::path::Path;
 use crate::error::IoError;
 use crate::{AfpError, Result};
 
-/// The decoder's channel ceiling, as the `u32` the header fields widen to.
-const MAX_PREFLIGHT_CHANNELS: u32 = super::MAX_DECODE_CHANNELS as u32;
-
 /// Which interchange-file family the header belongs to. The two share the
 /// chunk walk (4-byte id, 4-byte size, payload padded to even length) and
 /// differ in byte order and in where the channel / sample-width fields sit.
@@ -52,7 +49,8 @@ impl Container {
 /// Other containers are ignored (they are Symphonia's job). The file is
 /// rewound to the start before returning. Returns `Ok(())` when the header
 /// is absent, well-formed, or uses channel counts within
-/// [`MAX_PREFLIGHT_CHANNELS`].
+/// [`MAX_DECODE_CHANNELS`](super::MAX_DECODE_CHANNELS), and
+/// [`AfpError::UnsupportedChannels`] for more than that.
 ///
 /// A pipe, FIFO or device is not inspected: it cannot be rewound, and
 /// reading its header here would take those bytes away from the decoder.
@@ -172,10 +170,8 @@ fn validate_comm_fields(comm: &[u8]) -> Result<()> {
 }
 
 fn validate_layout(kind: &str, num_channels: u16, bits_per_sample: u16) -> Result<()> {
-    if u32::from(num_channels) > MAX_PREFLIGHT_CHANNELS {
-        return Err(malformed(format!(
-            "{kind} header: {num_channels} channels exceeds limit"
-        )));
+    if usize::from(num_channels) > super::MAX_DECODE_CHANNELS {
+        return Err(AfpError::UnsupportedChannels(num_channels));
     }
     if bits_per_sample > 0 {
         let bytes_per_sample = u32::from(bits_per_sample).div_ceil(8);
@@ -223,7 +219,7 @@ mod tests {
     fn rejects_65535_channel_wav_header() {
         let err = validate_riff_wave_bytes(&WAV_65535_CHANNELS).unwrap_err();
         assert!(
-            err.to_string().contains("channels"),
+            matches!(err, AfpError::UnsupportedChannels(65_535)),
             "expected channel rejection, got {err}"
         );
     }
@@ -248,7 +244,7 @@ mod tests {
         let mut file = tempfile_from_bytes(&bytes);
         let err = preflight_header_from_file(&mut file, Path::new("test.wav")).unwrap_err();
         assert!(
-            err.to_string().contains("channels"),
+            matches!(err, AfpError::UnsupportedChannels(65_535)),
             "expected late fmt channel rejection, got {err}"
         );
         let channels = 64 * 1024 + 8 + 2;
@@ -303,7 +299,7 @@ mod tests {
             let mut file = tempfile_from_bytes(&aiff_bytes(form, u16::MAX));
             let err = preflight_header_from_file(&mut file, Path::new("x.aiff")).unwrap_err();
             assert!(
-                err.to_string().contains("channels"),
+                matches!(err, AfpError::UnsupportedChannels(65_535)),
                 "expected channel rejection, got {err}"
             );
         }
@@ -370,7 +366,10 @@ mod tests {
     #[test]
     fn preflight_attaches_path_to_malformed_fmt_errors() {
         let path = unique_temp_path("riff-path");
-        std::fs::write(&path, WAV_65535_CHANNELS).unwrap();
+        let mut overflowing = WAV_65535_CHANNELS;
+        overflowing[22..24].copy_from_slice(&64u16.to_le_bytes());
+        overflowing[34..36].copy_from_slice(&65_528u16.to_le_bytes());
+        std::fs::write(&path, overflowing).unwrap();
         let mut file = File::open(&path).unwrap();
         let err = preflight_header_from_file(&mut file, &path).unwrap_err();
         assert!(
@@ -381,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_block_alignment_overflow_before_channel_cap() {
+    fn rejects_block_alignment_overflow_within_the_channel_cap() {
         let mut fmt = [0_u8; 16];
         fmt[0..2].copy_from_slice(&1u16.to_le_bytes());
         fmt[2..4].copy_from_slice(&64u16.to_le_bytes());

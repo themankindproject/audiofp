@@ -237,12 +237,12 @@ crate::setters::impl_setters!(StftConfig {
 
 /// Pre-planned short-time Fourier transform.
 ///
-/// Construct once with [`ShortTimeFFT::new`], then call [`magnitude`] for a
+/// Construct once with [`ShortTimeFFT::new`], then call [`magnitude_flat`] for a
 /// whole buffer or [`process_frame`] for streaming use. Both methods reuse
 /// internal scratch — no per-call allocation beyond the output container
-/// in [`magnitude`].
+/// in [`magnitude_flat`].
 ///
-/// [`magnitude`]: ShortTimeFFT::magnitude
+/// [`magnitude_flat`]: ShortTimeFFT::magnitude_flat
 /// [`process_frame`]: ShortTimeFFT::process_frame
 ///
 /// # Example
@@ -338,10 +338,10 @@ impl ShortTimeFFT {
         self.cfg.n_fft / 2 + 1
     }
 
-    /// Number of frames [`magnitude`] would emit for an input of
+    /// Number of frames [`magnitude_flat`] would emit for an input of
     /// `n_samples` samples.
     ///
-    /// [`magnitude`]: ShortTimeFFT::magnitude
+    /// [`magnitude_flat`]: ShortTimeFFT::magnitude_flat
     #[must_use]
     pub const fn n_frames(&self, n_samples: usize) -> usize {
         if n_samples == 0 {
@@ -360,27 +360,6 @@ impl ShortTimeFFT {
         } else {
             1 + (n_samples - self.cfg.n_fft) / self.cfg.hop
         }
-    }
-
-    /// Compute the magnitude spectrogram of `samples`.
-    ///
-    /// Result shape is `(n_frames, n_bins)` with `n_bins = n_fft/2 + 1`.
-    /// Returns an empty `Vec` for empty input.
-    #[must_use]
-    #[deprecated(
-        since = "0.3.9",
-        note = "use magnitude_flat() instead — same data, single allocation, better cache locality"
-    )]
-    pub fn magnitude(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
-        let (flat, n_frames, n_bins) = self.magnitude_flat(samples);
-        if n_frames == 0 {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity(n_frames);
-        for f in 0..n_frames {
-            out.push(flat[f * n_bins..(f + 1) * n_bins].to_vec());
-        }
-        out
     }
 
     /// Compute the **power** spectrogram of `samples` into a caller-owned
@@ -501,12 +480,12 @@ impl ShortTimeFFT {
     /// Compute the magnitude spectrogram of `samples` into a single
     /// contiguous `Vec<f32>` of shape `(n_frames, n_bins)` (row-major).
     ///
-    /// Returns `(data, n_frames, n_bins)`. Far cheaper than [`magnitude`]
+    /// Returns `(data, n_frames, n_bins)`. Far cheaper than [`magnitude_flat`]
     /// for large inputs because it does a single allocation instead of
     /// one per frame, and it lets downstream consumers slice the
     /// spectrogram directly without indirection.
     ///
-    /// [`magnitude`]: ShortTimeFFT::magnitude
+    /// [`magnitude_flat`]: ShortTimeFFT::magnitude_flat
     ///
     /// # Example
     ///
@@ -751,7 +730,6 @@ fn reflect(i: isize, len: usize) -> usize {
 }
 
 #[cfg(test)]
-#[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::dsp::assert_relative_eq;
@@ -920,7 +898,7 @@ mod tests {
     #[test]
     fn empty_input_produces_no_frames() {
         let mut s = ShortTimeFFT::new(StftConfig::new(1024));
-        assert!(s.magnitude(&[]).is_empty());
+        assert_eq!(s.magnitude_flat(&[]), (Vec::new(), 0, 0));
     }
 
     #[test]
@@ -930,9 +908,8 @@ mod tests {
         // the DC energy, but bins ≥ 2 are numerically zero.
         let mut s = ShortTimeFFT::new(StftConfig::new(1024));
         let samples = alloc::vec![1.0_f32; 4096];
-        let spec = s.magnitude(&samples);
-        let mid = spec.len() / 2;
-        let f = &spec[mid];
+        let (spec, n_frames, n_bins) = s.magnitude_flat(&samples);
+        let f = &spec[n_frames / 2 * n_bins..][..n_bins];
         assert!(f[0] > 0.0);
         for (k, &v) in f.iter().enumerate().skip(2) {
             assert!(
@@ -954,12 +931,11 @@ mod tests {
         let samples: alloc::vec::Vec<f32> = (0..4096)
             .map(|n| libm::sinf(2.0 * PI * freq * n as f32 / sr))
             .collect();
-        let spec = s.magnitude(&samples);
+        let (spec, n_frames, n_bins) = s.magnitude_flat(&samples);
 
         // Expected bin = freq / (sr / n_fft) = 1000 / (16000/1024) = 64.
         let expected_bin = (freq * n_fft as f32 / sr) as usize;
-        let mid = spec.len() / 2;
-        let f = &spec[mid];
+        let f = &spec[n_frames / 2 * n_bins..][..n_bins];
 
         let (peak_bin, _) = f
             .iter()
@@ -987,10 +963,10 @@ mod tests {
         s.process_frame(&samples, &mut frame_out).unwrap();
 
         let mut s2 = ShortTimeFFT::new(cfg);
-        let buf_out = s2.magnitude(&samples);
+        let (buf_out, n_frames, _) = s2.magnitude_flat(&samples);
 
-        assert_eq!(buf_out.len(), 1);
-        for (a, b) in frame_out.iter().zip(buf_out[0].iter()) {
+        assert_eq!(n_frames, 1);
+        for (a, b) in frame_out.iter().zip(&buf_out) {
             assert_relative_eq!(*a, *b, max_relative = 1e-5);
         }
     }
@@ -1087,12 +1063,11 @@ mod tests {
             .collect();
 
         let (power, n_frames, n_bins) = s.power_flat(&samples);
-        let magnitude = s.magnitude(&samples);
+        let (magnitude, mag_frames, mag_bins) = s.magnitude_flat(&samples);
 
-        assert_eq!(n_frames, magnitude.len());
-        assert_eq!(n_bins, magnitude[0].len());
+        assert_eq!((n_frames, n_bins), (mag_frames, mag_bins));
         assert_eq!(power.len(), n_frames * n_bins);
-        for (f, mag_row) in magnitude.iter().enumerate() {
+        for (f, mag_row) in magnitude.chunks_exact(n_bins).enumerate() {
             for (b, &m) in mag_row.iter().enumerate() {
                 let p = power[f * n_bins + b];
                 // power == |magnitude|². Use a relative epsilon for
