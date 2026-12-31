@@ -237,9 +237,9 @@ where
 /// The highest-ranked results offered so far, best first, at most `k`.
 ///
 /// Ranking is [`match_result_compare_desc`](crate::matching::match_result_compare_desc)
-/// — score desc, then prominence desc — and a tie goes to the result offered
-/// first, which is the lowest reference id because every caller scans
-/// ascending. A perfect score does **not** end the scan: a later reference
+/// — score desc, then prominence desc — and a tie goes to the lowest
+/// reference id, whatever order the results are offered in. A perfect score
+/// does **not** end the scan: a later reference
 /// can share `score == 1.0` with a higher prominence and must win. That is
 /// what makes `match_best`, `match_ranked`, `par_match_best` and the indexes
 /// agree on the order.
@@ -257,8 +257,9 @@ impl Top {
     }
 
     fn offer(&mut self, ref_id: usize, result: MatchResult) {
-        let place = self.ranked.partition_point(|(_, kept)| {
-            crate::matching::match_result_compare_desc(&result, kept) != core::cmp::Ordering::Less
+        let place = self.ranked.partition_point(|(kept_id, kept)| {
+            crate::matching::match_result_compare_desc(&result, kept).then(ref_id.cmp(kept_id))
+                != core::cmp::Ordering::Less
         });
         if place < self.k {
             self.ranked.truncate(self.k - 1);
@@ -993,8 +994,8 @@ impl HaitsmaIndex {
         //    count, and each reference's candidates become one contiguous
         //    group. This replaces a `(ref, delta) → hits` map plus a
         //    `ref → Vec` map (one allocation per candidate reference).
-        let mut candidates: Vec<(u32, i64, u32)> =
-            Vec::with_capacity(q_len.min(MAX_VOTES_PER_QUERY));
+        type Candidate = (u32, i64, u32);
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(q_len.min(MAX_VOTES_PER_QUERY));
 
         'outer: for (q_pos, &q_frame) in q_frames.iter().enumerate() {
             for &(ref_id, r_pos) in self.catalog.postings.get(q_frame) {
@@ -1029,9 +1030,19 @@ impl HaitsmaIndex {
         //    while the true alignment (fewer bit-exact frames under
         //    codec noise) has a far better BER. Verification order is
         //    (hits desc, |δ| asc, δ asc) so it is independent of hash
-        //    state, and references are visited in ascending id order for
-        //    the same reason.
+        //    state.
         const MAX_DELTAS_PER_REF: usize = 8;
+
+        // The reference with the most hits at one offset is the likeliest
+        // match, so it is verified first: the rate it reaches is the limit
+        // the others are abandoned at. The order changes only the work, not
+        // the result, because `Top` breaks ties by id and the limit below
+        // always lets a tie through.
+        let mut groups: Vec<(u32, &[Candidate])> = candidates
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|group| (group.iter().map(|c| c.2).max().unwrap_or(0), group))
+            .collect();
+        groups.sort_unstable_by_key(|&(hits, group)| (core::cmp::Reverse(hits), group[0].0));
 
         let mut top = Top::new(k);
         // An alignment is of use only if its BER is within `max_ber` and no
@@ -1040,20 +1051,16 @@ impl HaitsmaIndex {
         // on `f32` rates, which can order two nearly equal `f64` rates the
         // other way round; the slack is several times that rounding.
         const RATE_SLACK: f64 = 1.0 + 1e-6;
+        // Rates up to 1e-6 share one prominence and can round to one score, so
+        // they are all let through and `Top` ranks them.
+        const RATE_FLOOR: f64 = 1.1e-6;
         let mut ber_limit = f64::from(cfg.max_ber.next_up()) * RATE_SLACK;
         // The `k` lowest rates found so far, ascending.
         let mut rates: Vec<f64> = Vec::new();
         let mut deltas: Vec<(i64, u32)> = Vec::new();
-        let mut group_start = 0usize;
 
-        while group_start < candidates.len() {
-            let ref_id = candidates[group_start].0;
-            let mut group_end = group_start + 1;
-            while group_end < candidates.len() && candidates[group_end].0 == ref_id {
-                group_end += 1;
-            }
-            let group = &candidates[group_start..group_end];
-            group_start = group_end;
+        for (_, group) in groups {
+            let ref_id = group[0].0;
             // The matcher contract (matching/mod.rs) requires both
             // fingerprints to share a frame rate; a mismatch returns
             // `MatchResult::NONE`. The index holds per-reference rates, so
@@ -1135,7 +1142,7 @@ impl HaitsmaIndex {
             rates.insert(place, alignment.ber);
             rates.truncate(k);
             if rates.len() == k {
-                ber_limit = ber_limit.min(rates[k - 1] * RATE_SLACK);
+                ber_limit = ber_limit.min((rates[k - 1] * RATE_SLACK).max(RATE_FLOOR));
             }
             top.offer(ref_id as usize, result);
         }
@@ -2848,6 +2855,38 @@ mod tests {
             matched > 50 && missed > 10,
             "{matched} matched, {missed} missed"
         );
+    }
+
+    /// References are verified in order of hits, but which one wins a tie is
+    /// still a matter of ids.
+    #[test]
+    fn haitsma_index_ties_go_to_the_lowest_id_whatever_the_hits() {
+        use crate::matching::XorShift;
+
+        let mut rng = XorShift(0x5EED_1D3A);
+        let recording: Vec<u32> = (0..2_000).map(|_| rng.next()).collect();
+        let query = mk_haitsma_fp(&recording[..1_500], 78.125);
+        // Bit-exact copies of growing length: every one has a rate of zero,
+        // and the later the id, the more hits.
+        let mut refs: Vec<HaitsmaFingerprint> = [400, 700, 1_100, 1_500]
+            .map(|len| mk_haitsma_fp(&recording[..len], 78.125))
+            .into();
+        let index = HaitsmaIndex::build(&refs, u32::MAX);
+        let cfg = HaitsmaMatchConfig::default();
+        let ids = |index: &HaitsmaIndex, k| -> Vec<usize> {
+            let top = index.query_top_k(&query, &cfg, k);
+            assert!(top.iter().all(|(_, r)| r.score == 1.0));
+            top.into_iter().map(|(id, _)| id).collect()
+        };
+        assert_eq!(ids(&index, 1), [0]);
+        assert_eq!(ids(&index, 2), [0, 1]);
+        assert_eq!(ids(&index, 9), [0, 1, 2, 3]);
+
+        // The same with the most-hit reference first.
+        refs.reverse();
+        let index = HaitsmaIndex::build(&refs, u32::MAX);
+        assert_eq!(ids(&index, 1), [0]);
+        assert_eq!(ids(&index, 9), [0, 1, 2, 3]);
     }
 
     #[test]

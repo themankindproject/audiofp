@@ -460,13 +460,24 @@ pub(crate) fn normalize_config(mut cfg: PanakoMatchConfig) -> PanakoMatchConfig 
 /// Count inliers for a candidate line `t_ref = s * t_query + b`.
 /// Written as a tight loop without per-element branching so LLVM can
 /// auto-vectorize the abs-diff + compare into SIMD instructions.
+///
+/// Only a count above `beat` matters to the caller, so the scan stops once
+/// the pairs still to come could not lift it there; what it returns then is
+/// at most `beat`.
 #[inline]
-fn count_inliers_wide(pairs: &[(f64, f64)], s: f64, b: f64, tol: f64) -> u32 {
+fn count_inliers_wide(pairs: &[(f64, f64)], s: f64, b: f64, tol: f64, beat: u32) -> u32 {
     let mut count: u32 = 0;
-    for &(tq, tr) in pairs {
-        let predicted = s * tq + b;
-        // Branchless: cast bool to u32 — allows LLVM to vectorize.
-        count += ((tr - predicted).abs() <= tol) as u32;
+    let mut left = pairs.len();
+    for chunk in pairs.chunks(64) {
+        if count as usize + left <= beat as usize {
+            break;
+        }
+        left -= chunk.len();
+        for &(tq, tr) in chunk {
+            let predicted = s * tq + b;
+            // Branchless: cast bool to u32 — allows LLVM to vectorize.
+            count += ((tr - predicted).abs() <= tol) as u32;
+        }
     }
     count
 }
@@ -539,7 +550,7 @@ fn ransac_refine(
         }
         counted.push((s, b));
 
-        let inliers = count_inliers_wide(pairs, s as f64, b, inlier_tol);
+        let inliers = count_inliers_wide(pairs, s as f64, b, inlier_tol, best_inliers);
 
         if inliers > best_inliers {
             best_inliers = inliers;
@@ -587,7 +598,8 @@ mod tests {
     }
 
     /// `ransac_refine` as it was before it remembered the lines it had
-    /// counted: every draw that yields a valid line recounts all pairs.
+    /// counted and gave up on lines that cannot win: every draw that yields a
+    /// valid line counts all pairs.
     fn ransac_recounting_every_draw(
         samples: &[(f64, f64)],
         pairs: &[(f64, f64)],
@@ -619,7 +631,8 @@ mod tests {
                 continue;
             }
             let b = tr1 - s as f64 * tq1;
-            let inliers = count_inliers_wide(pairs, s as f64, b, inlier_tol);
+            let on_line = |&&(tq, tr): &&(f64, f64)| (tr - (s as f64 * tq + b)).abs() <= inlier_tol;
+            let inliers = pairs.iter().filter(on_line).count() as u32;
             if inliers > best_inliers {
                 (best_inliers, best_s, best_b) = (inliers, s, b);
             }
@@ -660,6 +673,32 @@ mod tests {
                 (want.0.to_bits(), want.1.to_bits(), want.2),
                 "case {case}"
             );
+        }
+    }
+
+    #[test]
+    fn a_count_that_gives_up_is_never_above_the_one_to_beat() {
+        let mut x: u32 = 0x9E37_79B9;
+        let pairs: Vec<(f64, f64)> = (0..300)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                let on_line = !x.is_multiple_of(3);
+                (f64::from(i), f64::from(i + if on_line { 40 } else { 500 }))
+            })
+            .collect();
+        for len in [0, 1, 63, 64, 65, 128, 300] {
+            let pairs = &pairs[..len];
+            let all = pairs.iter().filter(|(q, r)| r - q == 40.0).count() as u32;
+            for beat in 0..=len as u32 + 1 {
+                let got = count_inliers_wide(pairs, 1.0, 40.0, 2.0, beat);
+                if all > beat {
+                    assert_eq!(got, all, "{len} pairs, {beat} to beat");
+                } else {
+                    assert!(got <= beat, "{len} pairs, {beat} to beat: {got}");
+                }
+            }
         }
     }
 
