@@ -81,7 +81,8 @@ pub struct DecodeLimits {
     /// Maximum wall-clock time allowed for the entire decode operation.
     /// When set, the decoder checks elapsed time after each packet and
     /// returns [`AfpError::Timeout`] if exceeded. Default: `None` (no
-    /// time limit).
+    /// time limit). On Unix it also bounds the wait for a writer when the
+    /// path is a FIFO.
     ///
     /// Recommended for Python FFI / multi-tenant services where a hung
     /// decode would block the calling worker indefinitely.
@@ -189,7 +190,10 @@ impl DecodeLimits {
 /// - [`AfpError::Io`] if the file is missing, the format isn't recognised,
 ///   or a stream-fatal decode error happens. Recoverable per-packet failures
 ///   inside Symphonia are silently skipped so a single corrupt block
-///   doesn't kill the whole-file decode.
+///   doesn't kill the whole-file decode. A decode error has the kind
+///   `Other`; one that began as a failed read keeps that error as the
+///   [`source`](std::error::Error::source) of its `std::io::Error`, which
+///   tells a disk or permission fault from a bad file.
 ///
 /// # Security
 ///
@@ -225,7 +229,8 @@ pub fn decode_to_mono_limited<P: AsRef<Path>>(
     path: P,
     limits: DecodeLimits,
 ) -> Result<(Vec<f32>, u32)> {
-    let (samples, sample_rate, _) = decode_file(path.as_ref(), &limits, None)?;
+    let stats = &mut DecodeStats::default();
+    let (samples, sample_rate) = decode_file(path.as_ref(), &limits, None, stats)?;
     Ok((trim_capacity(samples), sample_rate))
 }
 
@@ -299,7 +304,8 @@ pub fn decode_to_mono_at_limited<P: AsRef<Path>>(
     // the usual case (44.1 kHz to a fingerprinter's 5 or 8 kHz) never holds
     // the native-rate track. Its output cannot outgrow the native samples,
     // which `max_samples` has already bounded.
-    let (samples, sr, _) = decode_file(path.as_ref(), &limits, Some(target_sr))?;
+    let stats = &mut DecodeStats::default();
+    let (samples, sr) = decode_file(path.as_ref(), &limits, Some(target_sr), stats)?;
     if sr == target_sr {
         Ok(trim_capacity(samples))
     } else {
@@ -412,7 +418,7 @@ fn open_source(path: &Path, limits: &DecodeLimits) -> Result<OpenedSource> {
     )]
     let deadline = limits.timeout.map(|d| (std::time::Instant::now(), d));
 
-    let mut file = File::open(path).map_err(|e| AfpError::io_with_path(path, e))?;
+    let mut file = open_file(path, deadline)?;
     // Byte cap, checked on the opened handle (not a second path lookup) so
     // the size belongs to the file actually decoded. A non-regular file
     // (FIFO, character device) has no meaningful length to check, so it is
@@ -448,6 +454,88 @@ fn open_source(path: &Path, limits: &DecodeLimits) -> Result<OpenedSource> {
     }
 
     Ok((mss, hint, deadline))
+}
+
+/// Open `path`, giving up at `deadline`.
+///
+/// Opening a FIFO blocks until another process opens it for writing, inside
+/// the operating system, where the deadline checks of the decode loop cannot
+/// reach. With a deadline set, a helper thread does the opening and this one
+/// waits for it.
+#[cfg(unix)]
+fn open_file(
+    path: &Path,
+    deadline: Option<(std::time::Instant, std::time::Duration)>,
+) -> Result<File> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let failed = |e| AfpError::io_with_path(path, e);
+    let is_fifo = || std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_fifo());
+    let Some((start, limit)) = deadline.filter(|_| is_fifo()) else {
+        return File::open(path).map_err(failed);
+    };
+
+    let (sender, opened) = std::sync::mpsc::channel();
+    let fifo = path.to_owned();
+    std::thread::Builder::new()
+        .name("audiofp-open-fifo".into())
+        .spawn(move || {
+            // Nobody listens any more once the deadline has passed.
+            let _ = sender.send(File::open(fifo));
+        })
+        .map_err(failed)?;
+    if let Ok(file) = opened.recv_timeout(limit.saturating_sub(start.elapsed())) {
+        return file.map_err(failed);
+    }
+    release_fifo(path, &opened);
+    Err(timed_out(start.elapsed(), limit))
+}
+
+/// Other systems have no path that blocks when it is opened.
+#[cfg(not(unix))]
+fn open_file(
+    path: &Path,
+    _deadline: Option<(std::time::Instant, std::time::Duration)>,
+) -> Result<File> {
+    File::open(path).map_err(|e| AfpError::io_with_path(path, e))
+}
+
+/// End the wait of the thread that is opening the FIFO at `path`, by being
+/// the writer it waits for. It then drops the file and exits.
+///
+/// Opening a FIFO for writing without blocking fails with `ENXIO` while it has
+/// no reader, which is so until the thread has reached its own `open`; hence
+/// the retries. If the FIFO cannot be written to or has been deleted, the
+/// thread stays until a writer comes.
+#[cfg(unix)]
+fn release_fifo(path: &Path, opened: &std::sync::mpsc::Receiver<std::io::Result<File>>) {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    for _ in 0..50 {
+        // Kept open until the thread is through: a system may look for the
+        // writer once more after waking it.
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path);
+        if let Err(e) = &writer
+            && e.raw_os_error() != Some(libc::ENXIO)
+        {
+            return;
+        }
+        let waited = opened.recv_timeout(std::time::Duration::from_millis(1));
+        if !matches!(waited, Err(RecvTimeoutError::Timeout)) {
+            return;
+        }
+    }
+}
+
+fn timed_out(elapsed: std::time::Duration, limit: std::time::Duration) -> AfpError {
+    AfpError::Timeout {
+        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        limit_ms: u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+    }
 }
 
 /// Average multichannel planes into mono samples, preserving ordinary
@@ -574,6 +662,35 @@ fn decode_failure(
     AfpError::io_with_path(path, std::io::Error::other(msg))
 }
 
+/// A decode failure that began as an I/O error. It reads like any other
+/// ("stage: error") and has that error as its source.
+#[derive(Debug)]
+struct ReadFailure {
+    stage: &'static str,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.stage, self.source)
+    }
+}
+
+impl std::error::Error for ReadFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// [`decode_failure`] for an error Symphonia returned at `stage`. An I/O error
+/// is kept as the source; the rest are Symphonia's own and only reported.
+fn symphonia_failure(path: &Path, stage: &'static str, error: SymphoniaError) -> AfpError {
+    match error {
+        SymphoniaError::IoError(source) => decode_failure(path, ReadFailure { stage, source }),
+        other => decode_failure(path, format!("{stage}: {other}")),
+    }
+}
+
 /// Finds audio that a container reader dropped without an error.
 ///
 /// Symphonia checks the checksum of every FLAC frame and Ogg page, but when
@@ -664,21 +781,17 @@ impl Holes {
 /// Audio at a rate above `down_to` is resampled to it packet by packet; the
 /// returned rate is that of the returned samples. Anything else comes back at
 /// its native rate.
+///
+/// `stats` is counted in place, so after an error it holds what was counted
+/// up to it.
 fn decode_file(
     path: &Path,
     limits: &DecodeLimits,
     down_to: Option<u32>,
-) -> Result<(Vec<f32>, u32, DecodeStats)> {
+    stats: &mut DecodeStats,
+) -> Result<(Vec<f32>, u32)> {
     let (mss, hint, deadline) = open_source(path, limits)?;
-    decode_inner_report(
-        path,
-        mss,
-        &hint,
-        limits.max_samples,
-        limits.integrity_mode,
-        deadline,
-        down_to,
-    )
+    decode_inner_report(path, mss, &hint, limits, deadline, down_to, stats)
 }
 
 /// Decode with full observability: same output as
@@ -715,23 +828,59 @@ pub fn decode_to_mono_report<P: AsRef<Path>>(
     path: P,
     limits: DecodeLimits,
 ) -> Result<DecodeReport> {
-    let (samples, sample_rate, stats) = decode_file(path.as_ref(), &limits, None)?;
-    Ok(DecodeReport {
-        samples: trim_capacity(samples),
-        sample_rate,
-        stats,
-    })
+    decode_to_mono_report_detailed(path, limits).0
+}
+
+/// [`decode_to_mono_report`], with the [`DecodeStats`] returned on failure
+/// too, so that a rejected file can still be diagnosed (skipped packets,
+/// container resets, truncation).
+///
+/// The first element is exactly what [`decode_to_mono_report`] returns. On
+/// success the second equals the report's `stats`. On failure it holds what was
+/// counted before the error, which is nothing if the error came before any
+/// packet was read (missing file, unrecognised container, size limit).
+///
+/// # Example
+///
+/// ```no_run
+/// use audiofp::io::{DecodeLimits, decode_to_mono_report_detailed};
+///
+/// let (result, stats) =
+///     decode_to_mono_report_detailed("song.mp3", DecodeLimits::default().strict());
+/// if result.is_err() {
+///     eprintln!("rejected after {} of {} packets", stats.packets_skipped, stats.packets_total);
+/// }
+/// ```
+pub fn decode_to_mono_report_detailed<P: AsRef<Path>>(
+    path: P,
+    limits: DecodeLimits,
+) -> (Result<DecodeReport>, DecodeStats) {
+    let mut stats = DecodeStats::default();
+    let report =
+        decode_file(path.as_ref(), &limits, None, &mut stats).map(|(samples, sample_rate)| {
+            DecodeReport {
+                samples: trim_capacity(samples),
+                sample_rate,
+                stats,
+            }
+        });
+    (report, stats)
 }
 
 fn decode_inner_report(
     path: &Path,
     mss: MediaSourceStream,
     hint: &Hint,
-    max_samples: Option<usize>,
-    integrity_mode: bool,
+    limits: &DecodeLimits,
     deadline: Option<(std::time::Instant, std::time::Duration)>,
     down_to: Option<u32>,
-) -> Result<(Vec<f32>, u32, DecodeStats)> {
+    stats: &mut DecodeStats,
+) -> Result<(Vec<f32>, u32)> {
+    let &DecodeLimits {
+        max_samples,
+        integrity_mode,
+        ..
+    } = limits;
     let mut format: Box<dyn FormatReader> = symphonia::default::get_probe()
         .probe(
             hint,
@@ -739,7 +888,7 @@ fn decode_inner_report(
             FormatOptions::default(),
             MetadataOptions::default(),
         )
-        .map_err(|e| decode_failure(path, format!("probe: {e}")))?;
+        .map_err(|e| symphonia_failure(path, "probe", e))?;
 
     let track = format
         .default_track(TrackType::Audio)
@@ -785,7 +934,7 @@ fn decode_inner_report(
         .get_audio_decoder(audio_params.codec)
         .ok_or_else(|| decode_failure(path, "unsupported codec"))?;
     let mut decoder = (decoder_factory.factory)(audio_params, &AudioDecoderOptions::default())
-        .map_err(|e| decode_failure(path, format!("make decoder: {e}")))?;
+        .map_err(|e| symphonia_failure(path, "make decoder", e))?;
 
     let mut samples: Vec<f32> = Vec::new();
     // Native-rate samples decoded so far, and when they are being brought
@@ -793,7 +942,6 @@ fn decode_inner_report(
     let mut decoded_samples = 0_usize;
     let mut resampling: Option<(SincStream, Vec<f32>)> = None;
 
-    let mut stats = DecodeStats::default();
     let mut holes = Holes::new(format.as_ref());
     let mut truncated_eof = false;
     // The rate the decoded PCM is ACTUALLY at, taken from the decoder's
@@ -822,10 +970,7 @@ fn decode_inner_report(
         if let Some((start, limit)) = deadline {
             let elapsed = start.elapsed();
             if elapsed > limit {
-                return Err(AfpError::Timeout {
-                    elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                    limit_ms: u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
-                });
+                return Err(timed_out(elapsed, limit));
             }
         }
 
@@ -848,7 +993,7 @@ fn decode_inner_report(
                 continue;
             }
             Err(e) => {
-                return Err(decode_failure(path, format!("next_packet: {e}")));
+                return Err(symphonia_failure(path, "next_packet", e));
             }
         };
         // Skip packets from tracks other than the selected default audio
@@ -873,13 +1018,13 @@ fn decode_inner_report(
                 match decoder.decode(&packet) {
                     Ok(d) => d,
                     Err(e) => {
-                        return Err(decode_failure(path, format!("decode after reset: {e}")));
+                        return Err(symphonia_failure(path, "decode after reset", e));
                     }
                 }
             }
-            Err(SymphoniaError::IoError(e)) => {
+            Err(e @ SymphoniaError::IoError(_)) => {
                 if integrity_mode {
-                    return Err(decode_failure(path, format!("decode integrity: {e}")));
+                    return Err(symphonia_failure(path, "decode integrity", e));
                 }
                 stats.packets_skipped += 1;
                 continue;
@@ -892,7 +1037,7 @@ fn decode_inner_report(
                 continue;
             }
             Err(e) => {
-                return Err(decode_failure(path, format!("decode: {e}")));
+                return Err(symphonia_failure(path, "decode", e));
             }
         };
 
@@ -1027,7 +1172,7 @@ fn decode_inner_report(
         stream.finish(&mut samples);
         sample_rate = to;
     }
-    Ok((samples, sample_rate, stats))
+    Ok((samples, sample_rate))
 }
 
 #[cfg(test)]
@@ -1255,6 +1400,196 @@ mod tests {
             let got = got.expect("a WAV through a pipe must decode");
             assert_eq!(got.1, want.1);
             assert!(got.0 == want.0, "pipe and file decode differ");
+        }
+
+        /// A FIFO at a fresh path, or `None` where there is no `mkfifo`.
+        #[cfg(unix)]
+        fn make_fifo() -> Option<std::path::PathBuf> {
+            let fifo = temp_path("fifo.wav");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            made.is_ok_and(|status| status.success()).then_some(fifo)
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_fifo_nobody_writes_to_times_out() {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let Some(fifo) = make_fifo() else { return };
+            // Zero gives up before the helper thread has reached its `open`.
+            for limit in [0, 60] {
+                let limits =
+                    DecodeLimits::default().with_timeout(std::time::Duration::from_millis(limit));
+                match decode_to_mono_limited(&fifo, limits) {
+                    Err(AfpError::Timeout { limit_ms, .. }) => assert_eq!(limit_ms, limit),
+                    other => panic!("expected a timeout, got {other:?}"),
+                }
+                // The helper thread is gone: the FIFO has no reader, so it
+                // cannot be opened for writing without blocking.
+                let has_reader = || {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&fifo)
+                        .is_ok()
+                };
+                let gone = (0..200).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    !has_reader()
+                });
+                assert!(gone, "a thread still waits on the FIFO");
+            }
+            std::fs::remove_file(&fifo).ok();
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_fifo_with_a_late_writer_decodes_within_the_deadline() {
+            let Some(fifo) = make_fifo() else { return };
+            let wav = write_test_wav(1, 8_000, 20_000);
+            let want = decode_to_mono(&wav).unwrap();
+            let bytes = std::fs::read(&wav).unwrap();
+            std::fs::remove_file(&wav).ok();
+            let writer = std::thread::spawn({
+                let fifo = fifo.clone();
+                move || {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::fs::write(&fifo, &bytes)
+                }
+            });
+            let limits = DecodeLimits::default().with_timeout(std::time::Duration::from_secs(60));
+            let got = decode_to_mono_limited(&fifo, limits).unwrap();
+            writer.join().unwrap().unwrap();
+            std::fs::remove_file(&fifo).ok();
+            assert!(got == want, "pipe and file decode differ");
+        }
+
+        /// The reader of a file on a disk that fails part-way through.
+        struct FailingDisk {
+            file: std::io::Cursor<Vec<u8>>,
+            readable: u64,
+        }
+
+        impl std::io::Read for FailingDisk {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.file.position() >= self.readable {
+                    let kind = std::io::ErrorKind::PermissionDenied;
+                    return Err(std::io::Error::new(kind, "the disk said no"));
+                }
+                self.file.read(buf)
+            }
+        }
+
+        impl std::io::Seek for FailingDisk {
+            fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.file.seek(to)
+            }
+        }
+
+        impl symphonia::core::io::MediaSource for FailingDisk {
+            fn is_seekable(&self) -> bool {
+                true
+            }
+
+            fn byte_len(&self) -> Option<u64> {
+                Some(self.file.get_ref().len() as u64)
+            }
+        }
+
+        #[test]
+        fn a_failed_read_is_the_source_of_the_decode_error() {
+            use std::error::Error as _;
+
+            let path = write_test_wav(1, 8_000, 400_000);
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            let disk = FailingDisk {
+                file: std::io::Cursor::new(bytes),
+                readable: 100_000,
+            };
+            let mss = MediaSourceStream::new(Box::new(disk), Default::default());
+            let mut stats = DecodeStats::default();
+            let failed = decode_inner_report(
+                &path,
+                mss,
+                &Hint::new(),
+                &DecodeLimits::default(),
+                None,
+                None,
+                &mut stats,
+            );
+            let error = failed.unwrap_err();
+
+            // Kind and text are what they have always been.
+            let AfpError::Io(io) = &error else {
+                panic!("expected an I/O error, got {error:?}");
+            };
+            assert_eq!(io.kind, std::io::ErrorKind::Other);
+            assert_eq!(io.source.kind(), std::io::ErrorKind::Other);
+            let text = format!(
+                "io error at {}: next_packet: the disk said no",
+                path.display()
+            );
+            assert_eq!(error.to_string(), text);
+
+            // The error that caused it is one step further down.
+            let cause = error.source().and_then(|decode| decode.source());
+            let cause = cause.and_then(|cause| cause.downcast_ref::<std::io::Error>());
+            assert_eq!(
+                cause.map(std::io::Error::kind),
+                Some(std::io::ErrorKind::PermissionDenied)
+            );
+            assert!(stats.packets_total > 0, "{stats:?}");
+        }
+
+        #[test]
+        fn a_decode_error_with_no_io_error_behind_it_has_no_source() {
+            use std::error::Error as _;
+
+            let path = temp_path("wav");
+            std::fs::write(&path, b"this is not audio at all, only some text").unwrap();
+            let error = decode_to_mono(&path).unwrap_err();
+            std::fs::remove_file(&path).ok();
+            let decode = error.source().expect("the std::io::Error");
+            let cause = decode.source().map(ToString::to_string);
+            // Symphonia reports the end of the file as an I/O error, and
+            // anything else as its own.
+            assert!(
+                cause.is_none() || cause.as_deref() == Some("end of stream"),
+                "{cause:?}"
+            );
+        }
+
+        /// The failure path of `decode_to_mono_report` drops the counters;
+        /// `_detailed` keeps them.
+        #[test]
+        fn detailed_report_keeps_the_stats_of_a_rejected_file() {
+            let strict = DecodeLimits::default().strict();
+            let path = write_test_wav(1, 8_000, 32_000);
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::write(&path, &bytes[..bytes.len() / 4]).unwrap();
+            let plain = decode_to_mono_report(&path, strict).unwrap_err();
+            let (detailed, stats) = decode_to_mono_report_detailed(&path, strict);
+            assert_eq!(detailed.unwrap_err().to_string(), plain.to_string());
+            assert!(
+                stats.packets_total > 0 && stats.packets_skipped > 0,
+                "{stats:?}"
+            );
+
+            // A file that decodes: the same report, and its own stats beside it.
+            let plain = decode_to_mono_report(&path, DecodeLimits::default()).unwrap();
+            let (detailed, stats) = decode_to_mono_report_detailed(&path, DecodeLimits::default());
+            let detailed = detailed.unwrap();
+            std::fs::remove_file(&path).ok();
+            assert!(detailed.samples == plain.samples);
+            assert_eq!(detailed.sample_rate, plain.sample_rate);
+            assert_eq!((detailed.stats, stats), (plain.stats, plain.stats));
+
+            // An error before any packet is read leaves nothing counted.
+            let (missing, stats) =
+                decode_to_mono_report_detailed("/nonexistent/audiofp.wav", strict);
+            assert!(missing.is_err());
+            assert_eq!(stats, DecodeStats::default());
         }
 
         /// The decode buffer grows by doubling; what reaches the caller

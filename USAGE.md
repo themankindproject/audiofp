@@ -1751,7 +1751,8 @@ Semantics:
   (an upsample can grow the output by the resample ratio; over-limit output
   is an `InputTooLarge` error, not a silent overshoot).
 - `timeout` is checked after every packet; exceeding it returns
-  `AfpError::Timeout { elapsed_ms, limit_ms }`.
+  `AfpError::Timeout { elapsed_ms, limit_ms }`. On Unix it also bounds the wait
+  for a writer when the path is a FIFO.
 - Recoverable per-packet decode errors are **skipped** (one corrupt block
   doesn't kill the file). With `integrity_mode = true` any such error is
   fatal instead — for forensic/compliance pipelines. A FLAC block or Ogg page
@@ -1814,6 +1815,32 @@ enabled together.
 | File exceeds `max_bytes` / `max_samples`    | `AfpError::InputTooLarge`  |
 | Wall-clock `timeout` exceeded               | `AfpError::Timeout`        |
 
+A failure while decoding has the `kind` `Other`, whatever caused it. If it began
+as a failed read, that error is one step down the chain, which tells a fault of
+your own disk from a bad upload:
+
+```rust
+use std::error::Error;
+
+use audiofp::AfpError;
+use audiofp::io::decode_to_mono;
+
+/// The I/O error behind a failed decode, if there is one.
+fn read_fault(err: &AfpError) -> Option<&std::io::Error> {
+    let AfpError::Io(io) = err else { return None };
+    io.source.source()?.downcast_ref()
+}
+
+fn main() {
+    if let Err(err) = decode_to_mono("user_upload.mp3") {
+        match read_fault(&err) {
+            Some(fault) => println!("could not read it: {:?}", fault.kind()),
+            None => println!("rejected: {err}"),
+        }
+    }
+}
+```
+
 ### `decode_to_mono_report` — corruption counts
 
 Lenient decode discards information: a half-corrupt MP3 that dropped 40% of
@@ -1839,6 +1866,11 @@ pub struct DecodeReport {
 pub fn decode_to_mono_report<P: AsRef<Path>>(
     path: P, limits: DecodeLimits,
 ) -> Result<DecodeReport>;
+
+// The same, with the stats returned even when the file is rejected:
+pub fn decode_to_mono_report_detailed<P: AsRef<Path>>(
+    path: P, limits: DecodeLimits,
+) -> (Result<DecodeReport>, DecodeStats);
 ```
 
 ```rust

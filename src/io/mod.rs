@@ -14,6 +14,9 @@
 //!   step, using `audiofp`'s built-in [`SincResampler`].
 //! - [`decode_to_mono_limited`] / [`decode_to_mono_at_limited`] — same as
 //!   above with on-disk and/or decoded-PCM caps for untrusted uploads.
+//! - [`decode_to_mono_report`] / [`decode_to_mono_report_detailed`] — the
+//!   first with counts of skipped packets, the second with those counts even
+//!   when the file is rejected.
 //!
 //! Every helper returns mono `f32` PCM (multi-channel files are downmixed
 //! by averaging channels per frame), ready to feed into any
@@ -36,8 +39,9 @@
 //! **Pipes.** A FIFO or `/dev/stdin` decodes like a file when its format
 //! can be read without seeking (WAV, FLAC, MP3, Ogg), as long as no
 //! `max_bytes` cap is set — a pipe has no length to check. Opening a FIFO
-//! that has no writer blocks inside the operating system's `open`, before
-//! any limit or timeout applies.
+//! waits until it has a writer. A [`timeout`](DecodeLimits::timeout) bounds
+//! that wait on Unix; it does not interrupt the read from a writer that has
+//! connected and sends nothing.
 //!
 //! Supported formats are whatever Symphonia provides with the codec
 //! features enabled in `audiofp`'s `Cargo.toml`: MP3, FLAC, WAV,
@@ -65,4 +69,5 @@ pub mod decoder;
 pub use decoder::{
     DecodeLimits, DecodeReport, DecodeStats, decode_to_mono, decode_to_mono_at,
     decode_to_mono_at_limited, decode_to_mono_limited, decode_to_mono_report,
+    decode_to_mono_report_detailed,
 };
