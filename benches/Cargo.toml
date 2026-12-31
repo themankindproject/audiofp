@@ -15,15 +15,9 @@ autobenches  = false
 std       = ["audiofp/std"]
 rayon     = ["audiofp/rayon"]
 mimalloc  = ["audiofp/mimalloc"]
-neural    = ["audiofp/neural", "dep:wide"]
-# The bench builds its ONNX fixture itself (see `prost` in the root manifest).
-watermark = ["audiofp/watermark", "dep:prost", "dep:tract-onnx"]
 
 [dependencies]
-audiofp    = { path = ".." }
-prost      = { version = "0.14", optional = true }
-tract-onnx = { version = "0.23", default-features = false, optional = true }
-wide       = { version = "1.6.0", default-features = false, optional = true }
+audiofp = { path = ".." }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
@@ -39,19 +33,6 @@ path    = "matching.rs"
 harness = false
 
 [[bench]]
-name              = "neural_frontend"
-path              = "neural_frontend.rs"
-harness           = false
-required-features = ["neural"]
-
-[[bench]]
 name    = "streaming"
 path    = "streaming.rs"
 harness = false
-
-# Plan cache of the deprecated ONNX detector.
-[[bench]]
-name              = "watermark_plans"
-path              = "watermark_plans.rs"
-harness           = false
-required-features = ["watermark"]

@@ -146,10 +146,8 @@ that tie in dB still count as a plateau.
 
 ### 3.5 `StreamingNeuralEmbedder::new` and `batch_size`
 
-- **Now.** A `batch_size` of 0 or above 4096, which `NeuralEmbedder::new`
-  rejects, is accepted and never used. The docs now say so.
-- **Change.** Reject it, as the offline constructor does.
-- **Breaks.** A configuration that builds today would return `Config`.
+No longer needed: the neural embedder is removed
+([#157](https://github.com/themankindproject/audiofp/issues/157)).
 
 ### 3.6 Samples too large to transform
 
@@ -190,12 +188,6 @@ arithmetic, so scores keep their bits.
 
 - **`dsp::peaks::rolling_max_2d_pooled`**, deprecated since 0.4.6, and about
   70 lines of helper code that only it and the tests use.
-- **The ONNX `watermark` feature and `WatermarkDetector`**, deprecated since
-  0.4.5 in favour of `classical-watermark`. Two small defects in it were left unfixed
-  for that reason: a cache miss holds one model copy more than the documented
-  maximum while the new plan is built, and `detect_validated` clamps the
-  averaged confidence and the individual scores separately, so the two can
-  disagree.
 - **`MelFilterBank`'s public fields** made private behind accessors.
 - **`#[non_exhaustive]` on the configuration structs**, so a field can be
   added later without another breaking release.
