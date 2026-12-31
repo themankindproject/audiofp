@@ -129,6 +129,7 @@ use crate::{AfpError, Result, SampleRate};
 
 mod coding;
 mod keying;
+mod lane_math;
 mod log_host;
 mod qim;
 mod stft;

@@ -34,10 +34,12 @@ use num_complex::Complex;
 
 use crate::dsp::fft::Fft;
 use crate::dsp::lane_fft::{LANES, LaneFft};
+use crate::dsp::simd::sqrt_in_place;
 use crate::dsp::stft::RealFft;
 
 use super::coding::{hard_bits, unframe_either_polarity};
 use super::keying::keyed_bins;
+use super::lane_math::{log10_lanes, sincos_lanes};
 use super::stft::modulus;
 use super::{Detection, N_FFT};
 
@@ -292,8 +294,9 @@ impl<'a> Carriers<'a> {
         self.time.copy_from_slice(&samples[pos..pos + N_FFT]);
         self.fft.process(&mut self.time, &mut self.spec);
         for (slot, &bin) in out.iter_mut().zip(self.order) {
-            *slot = carrier_db(modulus(self.spec[bin]));
+            *slot = modulus(self.spec[bin]);
         }
+        levels_in_place(out);
     }
 
     /// [`block_db`](Self::block_db) for up to eight blocks, the one starting
@@ -318,9 +321,10 @@ impl<'a> Carriers<'a> {
                 self.block_db(samples, pos, &mut out[row]);
                 continue;
             }
-            for (slot, &power) in out[row.clone()].iter_mut().zip(&self.powers[row]) {
-                *slot = carrier_db(libm::sqrtf(power));
-            }
+            let out = &mut out[row.clone()];
+            out.copy_from_slice(&self.powers[row]);
+            sqrt_in_place(out);
+            levels_in_place(out);
         }
     }
 }
@@ -332,6 +336,26 @@ fn carrier_db(magnitude: f32) -> f32 {
         SKIPPED
     } else {
         20.0 * libm::log10f(magnitude)
+    }
+}
+
+/// Turn magnitudes into levels: [`carrier_db`] of each, to the bit.
+fn levels_in_place(magnitudes: &mut [f32]) {
+    let (wide, tail) = magnitudes.as_chunks_mut();
+    for lanes in wide {
+        // `log10_lanes` takes no infinity or NaN, and what it makes of the
+        // zeros and subnormals it is given is replaced here.
+        if lanes.iter().fold(true, |all, m| all & m.is_finite()) {
+            let logs = log10_lanes(*lanes);
+            for (m, log) in lanes.iter_mut().zip(logs) {
+                *m = if *m < SKIP_MAG { SKIPPED } else { 20.0 * log };
+            }
+        } else {
+            *lanes = lanes.map(carrier_db);
+        }
+    }
+    for m in tail {
+        *m = carrier_db(*m);
     }
 }
 
@@ -348,13 +372,29 @@ impl Phasor {
 
     fn of(row: &[f32]) -> Self {
         let mut sum = Self::default();
-        for &db in row.iter().filter(|db| !db.is_nan()) {
+        let (wide, tail) = row.as_chunks();
+        for lanes in wide {
+            let (sin, cos) = sincos_lanes(lanes.map(|db| db * Self::RAD_PER_DB));
+            for ((&db, sin), cos) in lanes.iter().zip(sin).zip(cos) {
+                sum.add(db, sin, cos);
+            }
+        }
+        for &db in tail {
             let (sin, cos) = libm::sincosf(db * Self::RAD_PER_DB);
-            sum.re += f64::from(cos);
-            sum.im += f64::from(sin);
-            sum.count += 1;
+            sum.add(db, sin, cos);
         }
         sum
+    }
+
+    /// Add the carrier at `db`, unless it is [`SKIPPED`]. The carriers are
+    /// added one after the other: the order fixes the rounding.
+    #[inline(always)]
+    fn add(&mut self, db: f32, sin: f32, cos: f32) {
+        if !db.is_nan() {
+            self.re += f64::from(cos);
+            self.im += f64::from(sin);
+            self.count += 1;
+        }
     }
 
     fn length(self) -> f64 {
@@ -925,6 +965,63 @@ mod tests {
             re: count as f64 * libm::cos(angle),
             im: count as f64 * libm::sin(angle),
             count,
+        }
+    }
+
+    /// Levels and phasors as they were computed one carrier at a time.
+    #[test]
+    fn lanes_give_each_carrier_the_level_and_phase_it_had_alone() {
+        let mut x = 0x2545_F491u32;
+        // Whole rows, tails, and values `log10_lanes` cannot take: nothing,
+        // subnormals, both sides of the floor, and overflowed bins.
+        let odd = [
+            0.0,
+            1e-40,
+            SKIP_MAG.next_down(),
+            SKIP_MAG,
+            1.0,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        for round in 0..400usize {
+            let magnitudes: Vec<f32> = (0..[384, 192, 13, 7][round % 4])
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    match round % 3 {
+                        0 => f32::from_bits(x % f32::INFINITY.to_bits()),
+                        1 if x % 40 < 8 => odd[(x % 40) as usize],
+                        2 if x % 40 < 5 => odd[(x % 40) as usize],
+                        _ => libm::powf(10.0, (x % 100_000) as f32 / 14_000.0 - 4.0),
+                    }
+                })
+                .collect();
+            let mut levels = magnitudes.clone();
+            levels_in_place(&mut levels);
+            let mut want = Phasor::default();
+            for (&magnitude, &level) in magnitudes.iter().zip(&levels) {
+                let alone = carrier_db(magnitude);
+                assert!(
+                    level.to_bits() == alone.to_bits() || (level.is_nan() && alone.is_nan()),
+                    "{magnitude:e}: {level} dB, alone {alone} dB"
+                );
+                if !alone.is_nan() {
+                    let (sin, cos) = libm::sincosf(alone * Phasor::RAD_PER_DB);
+                    want.re += f64::from(cos);
+                    want.im += f64::from(sin);
+                    want.count += 1;
+                }
+            }
+            let got = Phasor::of(&levels);
+            assert_eq!(got.count, want.count, "round {round}");
+            for (got, want) in [(got.re, want.re), (got.im, want.im)] {
+                assert!(
+                    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                    "round {round}: {got} vs {want}"
+                );
+            }
         }
     }
 
