@@ -78,12 +78,11 @@ fn wang_pair_scores() -> PairScores {
 /// (score, prominence) for every evaluated pair.
 fn haitsma_pair_scores() -> PairScores {
     let catalog = haitsma_catalog();
-    let matcher = HaitsmaMatcher::new({
-        let mut c = HaitsmaMatchConfig::default();
-        c.max_ber = 1.0;
-        c.min_overlap_frames = 1;
-        c
-    });
+    let matcher = HaitsmaMatcher::new(
+        HaitsmaMatchConfig::default()
+            .with_max_ber(1.0)
+            .with_min_overlap_frames(1),
+    );
 
     let mut positives = Vec::new();
     for track in MULTI_VARIANT_TRACKS {
@@ -113,13 +112,12 @@ fn haitsma_pair_scores() -> PairScores {
 /// (score, prominence) for every evaluated pair.
 fn panako_pair_scores() -> PairScores {
     let catalog = panako_catalog();
-    let matcher = PanakoMatcher::new({
-        let mut c = PanakoMatchConfig::default();
-        c.min_votes = 1;
-        c.min_score = 0.0;
-        c.min_prominence = 0.0;
-        c
-    });
+    let matcher = PanakoMatcher::new(
+        PanakoMatchConfig::default()
+            .with_min_votes(1)
+            .with_min_score(0.0)
+            .with_min_prominence(0.0),
+    );
 
     let mut positives = Vec::new();
     for track in MULTI_VARIANT_TRACKS {

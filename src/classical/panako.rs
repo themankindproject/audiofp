@@ -130,8 +130,8 @@ pub struct PanakoFingerprint {
 /// Tunable parameters for [`Panako`].
 ///
 /// Marked `#[non_exhaustive]` so future additive fields stay compatible: start
-/// from `PanakoConfig::default()` and assign the fields you need
-/// (`let mut cfg = PanakoConfig::default(); cfg.fan_out = 3;`).
+/// from `PanakoConfig::default()` and change what you need with the setters
+/// (`PanakoConfig::default().with_fan_out(3)`).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PanakoConfig {
@@ -192,6 +192,18 @@ impl Default for PanakoConfig {
         }
     }
 }
+
+crate::setters::impl_setters!(PanakoConfig {
+    with_fan_out => fan_out: u16,
+    with_target_zone_t => target_zone_t: u16,
+    with_target_zone_f => target_zone_f: u16,
+    with_peaks_per_sec => peaks_per_sec: u16,
+    with_min_anchor_mag_db => min_anchor_mag_db: f32,
+    with_max_input_samples => max_input_samples: Option<usize>,
+    with_max_hashes => max_hashes: Option<usize>,
+    with_max_pending_anchors => max_pending_anchors: Option<usize>,
+    with_max_push_samples => max_push_samples: Option<usize>,
+});
 
 /// Panako offline fingerprinter.
 ///

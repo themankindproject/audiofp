@@ -166,6 +166,11 @@ pub struct CacheLoadLimits {
     pub max_total_bytes: Option<u64>,
 }
 
+crate::setters::impl_setters!(CacheLoadLimits {
+    with_max_files => max_files: Option<usize>,
+    with_max_total_bytes => max_total_bytes: Option<u64>,
+});
+
 /// The `InvalidInput` error for a cache path that is not a regular file.
 fn not_regular_file(path: &Path, reason: &'static str) -> AfpError {
     AfpError::io_with_path(

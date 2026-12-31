@@ -365,6 +365,13 @@ impl Default for HaitsmaMatchConfig {
     }
 }
 
+crate::setters::impl_setters!(HaitsmaMatchConfig {
+    with_max_ber => max_ber: f32,
+    with_min_overlap_frames => min_overlap_frames: u32,
+    with_use_lut => use_lut: bool,
+    with_probe_bit_flips => probe_bit_flips: u8,
+});
+
 /// Offline 1:1 Haitsma matcher (BER minimisation).
 pub struct HaitsmaMatcher {
     cfg: HaitsmaMatchConfig,

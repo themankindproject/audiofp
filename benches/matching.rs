@@ -90,12 +90,11 @@ fn bench_haitsma_one(c: &mut Criterion) {
         .extract(&samples, SampleRate::HZ_5000)
         .expect("haitsma extract");
     // Exact path: keep refs short enough that LUT is skipped, or force use_lut=false.
-    let matcher = HaitsmaMatcher::new({
-        let mut c = HaitsmaMatchConfig::default();
-        c.use_lut = false;
-        c.min_overlap_frames = 64;
-        c
-    });
+    let matcher = HaitsmaMatcher::new(
+        HaitsmaMatchConfig::default()
+            .with_use_lut(false)
+            .with_min_overlap_frames(64),
+    );
 
     let mut g = c.benchmark_group("matching/haitsma_1to1");
     g.throughput(Throughput::Elements(fp.frames.len() as u64));
@@ -187,12 +186,11 @@ fn bench_haitsma_lut_noisy(c: &mut Criterion) {
     let fp = Haitsma::default()
         .extract(&samples, SampleRate::HZ_5000)
         .expect("haitsma extract");
-    let matcher = HaitsmaMatcher::new({
-        let mut c = HaitsmaMatchConfig::default();
-        c.use_lut = true;
-        c.min_overlap_frames = 64;
-        c
-    });
+    let matcher = HaitsmaMatcher::new(
+        HaitsmaMatchConfig::default()
+            .with_use_lut(true)
+            .with_min_overlap_frames(64),
+    );
 
     let mut g = c.benchmark_group("matching/haitsma_lut_noisy");
     g.throughput(Throughput::Elements(fp.frames.len() as u64));
@@ -225,12 +223,11 @@ fn bench_panako_pathological_row(c: &mut Criterion) {
             t_c: 200 + (i as u32) * 4,
         });
     }
-    let matcher = PanakoMatcher::new({
-        let mut c = PanakoMatchConfig::default();
-        c.min_prominence = 0.0;
-        c.ransac_refine = false;
-        c
-    });
+    let matcher = PanakoMatcher::new(
+        PanakoMatchConfig::default()
+            .with_min_prominence(0.0)
+            .with_ransac_refine(false),
+    );
 
     let mut g = c.benchmark_group("matching/panako_dense_row");
     g.throughput(Throughput::Elements(q.hashes.len() as u64));

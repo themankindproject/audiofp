@@ -24,10 +24,10 @@ fuzz_target!(|data: &[u8]| {
     let half_taps = input.half_taps.max(4) as usize;
     let polyphase_steps = input.polyphase_steps.max(16).min(1024);
 
-    let mut quality = SincQuality::default();
-    quality.half_taps = half_taps;
-    quality.kaiser_beta = input.kaiser_beta.abs().max(1.0).min(20.0);
-    quality.polyphase_steps = polyphase_steps;
+    let quality = SincQuality::default()
+        .with_half_taps(half_taps)
+        .with_kaiser_beta(input.kaiser_beta.abs().max(1.0).min(20.0))
+        .with_polyphase_steps(polyphase_steps);
 
     let resampler = SincResampler::with_quality(from_sr, to_sr, quality);
     let _output = resampler.process(&input.samples);

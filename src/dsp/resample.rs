@@ -105,6 +105,12 @@ impl Default for SincQuality {
     }
 }
 
+crate::setters::impl_setters!(SincQuality {
+    with_half_taps => half_taps: usize,
+    with_kaiser_beta => kaiser_beta: f32,
+    with_polyphase_steps => polyphase_steps: u16,
+});
+
 /// Windowed-sinc Kaiser resampler.
 ///
 /// Each output sample is computed by convolving the input with a sinc

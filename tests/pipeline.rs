@@ -66,11 +66,7 @@ fn pipeline_self_match_haitsma() {
     // More than 512 frames, so the matcher takes its lookup-table path.
     assert!(fp.frames.len() > 512, "only {} frames", fp.frames.len());
 
-    let matcher = HaitsmaMatcher::new({
-        let mut c = HaitsmaMatchConfig::default();
-        c.min_overlap_frames = 64;
-        c
-    });
+    let matcher = HaitsmaMatcher::new(HaitsmaMatchConfig::default().with_min_overlap_frames(64));
     let res = matcher.match_one(&fp, &fp);
     assert!(res.is_match, "self-match must be positive: {res:?}");
     assert!(
@@ -159,11 +155,7 @@ fn pipeline_offset_recovery_haitsma() {
     let query_pcm = &pcm[4 * 5000..];
     let query = h.extract(query_pcm, SampleRate::HZ_5000).unwrap();
 
-    let matcher = HaitsmaMatcher::new({
-        let mut c = HaitsmaMatchConfig::default();
-        c.min_overlap_frames = 64;
-        c
-    });
+    let matcher = HaitsmaMatcher::new(HaitsmaMatchConfig::default().with_min_overlap_frames(64));
     let res = matcher.match_one(&query, &reference);
     assert!(res.is_match, "offset match must be positive: {res:?}");
     // 4s @ 78.125 fps = 312 frames (within tolerance)
@@ -214,16 +206,15 @@ fn pipeline_tempo_speedup_105x_panako() {
     let fast = resample(&speedup_pcm, 1.05);
     let query = p.extract(&fast, SampleRate::HZ_8000).unwrap();
 
-    let matcher = PanakoMatcher::new({
-        let mut c = PanakoMatchConfig::default();
-        c.scale_min = 0.80;
-        c.scale_max = 1.20;
-        c.ransac_refine = true;
-        c.min_votes = 3;
-        c.min_prominence = 1.5;
-        c.min_score = 0.03;
-        c
-    });
+    let matcher = PanakoMatcher::new(
+        PanakoMatchConfig::default()
+            .with_scale_min(0.80)
+            .with_scale_max(1.20)
+            .with_ransac_refine(true)
+            .with_min_votes(3)
+            .with_min_prominence(1.5)
+            .with_min_score(0.03),
+    );
     let res = matcher.match_one(&query, &reference);
     // Always well-formed; when matched, public time_scale ≈ 0.95
     // (query faster → shorter duration relative to reference).
@@ -286,8 +277,7 @@ fn pipeline_catalog_haitsma_identify() {
     refs.push(target.clone());
 
     let index = HaitsmaIndex::build(&refs, 100);
-    let mut cfg = HaitsmaMatchConfig::default();
-    cfg.min_overlap_frames = 200;
+    let cfg = HaitsmaMatchConfig::default().with_min_overlap_frames(200);
     let (id, res) = index
         .query(&target, &cfg)
         .expect("must identify reference 9");

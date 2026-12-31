@@ -15,9 +15,9 @@ pub fn haitsma_cfg_from_bytes(data: &[u8]) -> Option<HaitsmaConfig> {
     // leave ≥ 100 Hz separation so every band receives at least one bin.
     let fmin = 300.0 + (b0 as f32) * 5.0; // 300..1550
     let fmax = (fmin + 100.0).max(400.0 + (b1 as f32) * 8.0).min(2000.0);
-    let mut cfg = HaitsmaConfig::default();
-    cfg.fmin = fmin;
-    cfg.fmax = fmax;
-    cfg.max_input_samples = None;
+    let cfg = HaitsmaConfig::default()
+        .with_fmin(fmin)
+        .with_fmax(fmax)
+        .with_max_input_samples(None);
     Haitsma::try_new(cfg.clone()).ok().map(|_| cfg)
 }

@@ -93,8 +93,8 @@ pub struct HaitsmaFingerprint {
 /// Tunable parameters for [`Haitsma`].
 ///
 /// Marked `#[non_exhaustive]` so future additive fields stay compatible: start
-/// from `HaitsmaConfig::default()` and assign the fields you need
-/// (`let mut cfg = HaitsmaConfig::default(); cfg.fmin = 400.0;`).
+/// from `HaitsmaConfig::default()` and change what you need with the setters
+/// (`HaitsmaConfig::default().with_fmin(400.0)`).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct HaitsmaConfig {
@@ -122,6 +122,13 @@ impl Default for HaitsmaConfig {
         }
     }
 }
+
+crate::setters::impl_setters!(HaitsmaConfig {
+    with_fmin => fmin: f32,
+    with_fmax => fmax: f32,
+    with_max_input_samples => max_input_samples: Option<usize>,
+    with_max_push_samples => max_push_samples: Option<usize>,
+});
 
 const HAITSMA_N_FFT: usize = 2048;
 const HAITSMA_HOP: usize = 64;

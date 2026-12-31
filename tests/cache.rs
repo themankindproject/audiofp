@@ -217,9 +217,9 @@ fn iter_cached_public_api_respects_limits() {
         cache_to_file(&fp, &dir.0.join(format!("{seed}.afp"))).unwrap();
     }
 
-    let mut limits = CacheLoadLimits::default();
-    limits.max_files = Some(1);
-    limits.max_total_bytes = None;
+    let limits = CacheLoadLimits::default()
+        .with_max_files(Some(1))
+        .with_max_total_bytes(None);
     let collected: Vec<_> = iter_cached(&dir.0, limits).unwrap().collect();
     assert_eq!(collected.len(), 2);
     assert!(collected[0].is_ok());

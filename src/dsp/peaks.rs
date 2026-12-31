@@ -92,6 +92,14 @@ impl Default for PeakPickerConfig {
     }
 }
 
+crate::setters::impl_setters!(PeakPickerConfig {
+    with_neighborhood_t => neighborhood_t: usize,
+    with_neighborhood_f => neighborhood_f: usize,
+    with_min_magnitude_db => min_magnitude_db: f32,
+    with_min_magnitude_linear => min_magnitude_linear: Option<f32>,
+    with_target_per_sec => target_per_sec: usize,
+});
+
 /// 2-D peak picker.
 ///
 /// # Example
@@ -103,12 +111,12 @@ impl Default for PeakPickerConfig {
 /// let mut spec = vec![0.0_f32; 64];
 /// spec[3 * 8 + 4] = 1.0;
 ///
-/// let mut cfg = PeakPickerConfig::default();
-/// cfg.neighborhood_t = 1;
-/// cfg.neighborhood_f = 1;
-/// cfg.min_magnitude_db = f32::NEG_INFINITY;
-/// cfg.min_magnitude_linear = Some(0.1);
-/// cfg.target_per_sec = 0; // disable adaptive thresholding
+/// let cfg = PeakPickerConfig::default()
+///     .with_neighborhood_t(1)
+///     .with_neighborhood_f(1)
+///     .with_min_magnitude_db(f32::NEG_INFINITY)
+///     .with_min_magnitude_linear(Some(0.1))
+///     .with_target_per_sec(0); // disable adaptive thresholding
 /// let mut picker = PeakPicker::new(cfg);
 /// let peaks = picker.pick(&spec, 8, 8, 100.0);
 /// assert_eq!(peaks.len(), 1);

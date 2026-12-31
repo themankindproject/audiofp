@@ -23,13 +23,10 @@ fuzz_target!(|data: &[u8]| {
 
     let samples = pcm_seed::synth_pcm(data, 8_000, pcm_seed::WANG_MIN, pcm_seed::WANG_MIN + 8_000);
 
-    let cfg = {
-        let mut c = PanakoConfig::default();
-        c.fan_out = input.fan_out.max(1).min(10);
-        c.target_zone_t = input.target_zone_t.max(1).min(128);
-        c.peaks_per_sec = input.peaks_per_sec.max(1).min(60);
-        c
-    };
+    let cfg = PanakoConfig::default()
+        .with_fan_out(input.fan_out.max(1).min(10))
+        .with_target_zone_t(input.target_zone_t.max(1).min(128))
+        .with_peaks_per_sec(input.peaks_per_sec.max(1).min(60));
 
     let mut offline = Panako::new(cfg.clone());
     let Ok(off) = offline.extract(&samples, SampleRate::HZ_8000) else {

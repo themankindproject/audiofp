@@ -97,8 +97,8 @@ pub struct WangFingerprint {
 /// Tunable parameters for [`Wang`].
 ///
 /// Marked `#[non_exhaustive]` so future additive fields stay compatible: start
-/// from `WangConfig::default()` and assign the fields you need
-/// (`let mut cfg = WangConfig::default(); cfg.fan_out = 5;`).
+/// from `WangConfig::default()` and change what you need with the setters
+/// (`WangConfig::default().with_fan_out(5)`).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct WangConfig {
@@ -162,6 +162,18 @@ impl Default for WangConfig {
         }
     }
 }
+
+crate::setters::impl_setters!(WangConfig {
+    with_fan_out => fan_out: u16,
+    with_target_zone_t => target_zone_t: u16,
+    with_target_zone_f => target_zone_f: u16,
+    with_peaks_per_sec => peaks_per_sec: u16,
+    with_min_anchor_mag_db => min_anchor_mag_db: f32,
+    with_max_input_samples => max_input_samples: Option<usize>,
+    with_max_hashes => max_hashes: Option<usize>,
+    with_max_pending_anchors => max_pending_anchors: Option<usize>,
+    with_max_push_samples => max_push_samples: Option<usize>,
+});
 
 /// Quantisation buckets for the 9-bit frequency field.
 const WANG_FREQ_BUCKETS: u32 = 512;

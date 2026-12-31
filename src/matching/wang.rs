@@ -69,6 +69,14 @@ impl Default for WangMatchConfig {
     }
 }
 
+crate::setters::impl_setters!(WangMatchConfig {
+    with_offset_tolerance_frames => offset_tolerance_frames: u32,
+    with_min_votes => min_votes: u32,
+    with_min_score => min_score: f32,
+    with_min_prominence => min_prominence: f32,
+    with_max_postings_per_hash => max_postings_per_hash: u32,
+});
+
 /// Prebuilt single-reference index for [`WangMatcher`].
 ///
 /// [`WangMatcher::match_one`] rebuilds the reference's inverted index on

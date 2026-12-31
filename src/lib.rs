@@ -157,6 +157,7 @@ pub mod watermark;
 mod error;
 mod fp;
 mod pcm;
+mod setters;
 mod types;
 
 #[cfg(feature = "std")]

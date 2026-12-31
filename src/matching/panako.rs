@@ -97,6 +97,18 @@ impl Default for PanakoMatchConfig {
     }
 }
 
+crate::setters::impl_setters!(PanakoMatchConfig {
+    with_scale_min => scale_min: f32,
+    with_scale_max => scale_max: f32,
+    with_scale_bins => scale_bins: u32,
+    with_offset_tolerance_frames => offset_tolerance_frames: u32,
+    with_min_votes => min_votes: u32,
+    with_min_score => min_score: f32,
+    with_min_prominence => min_prominence: f32,
+    with_max_postings_per_hash => max_postings_per_hash: u32,
+    with_ransac_refine => ransac_refine: bool,
+});
+
 /// Offline 1:1 Panako matcher (2-D Hough + optional RANSAC).
 ///
 /// The only matcher that produces a meaningful [`MatchResult::time_scale`];

@@ -228,6 +228,13 @@ impl StftConfig {
     }
 }
 
+crate::setters::impl_setters!(StftConfig {
+    with_n_fft => n_fft: usize,
+    with_hop => hop: usize,
+    with_window => window: WindowKind,
+    with_center => center: bool,
+});
+
 /// Pre-planned short-time Fourier transform.
 ///
 /// Construct once with [`ShortTimeFFT::new`], then call [`magnitude`] for a
