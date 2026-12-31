@@ -1,10 +1,11 @@
 # Proposed changes that are not backward compatible
 
-Nothing in this file is implemented. It lists what the November 2026 review
-of 0.4.6 found and left alone because doing it would change a public
-signature, an error a caller can match on, a fingerprint, a match result, a
-detector score, or a project rule. Everything that could be done without any
-of that shipped in 0.4.7 and later.
+This file lists what the November 2026 review of 0.4.6 found and left alone
+because doing it would change a public signature, an error a caller can match
+on, a fingerprint, a match result, a detector score, or a project rule.
+Everything that could be done without any of that shipped in 0.4.7 and later.
+For some entries a compatible way turned up afterwards; they stay here, marked
+as done, so that the numbering holds. Nothing else in this file is implemented.
 
 The December 2026 review added more, tracked in
 [#160](https://github.com/themankindproject/audiofp/issues/160):
@@ -77,19 +78,21 @@ that tie in dB still count as a plateau.
 ### 2.1 Gate Haitsma index candidates before verifying
 
 - **Now.** `HaitsmaIndex::query` verifies every reference that shares a
-  single exact 32-bit frame with the query, at up to eight offsets.
+  single exact 32-bit frame with the query, at up to eight offsets. It starts
+  with the reference that has the most hits, whose error rate then lets it
+  abandon the others early.
 - **Change.** Verify only references with at least two hits at one offset, or
   a minimum number of hits overall.
 - **Breaks.** Recall. A true match whose bit error rate is above roughly 25 %
   can have a single exact frame in common and would be lost.
-- **Worth.** The dominant cost of a query on a catalog where candidates run to
-  the thousands.
+- **Worth.** The dominant cost of a query that has no match, on a catalog where
+  candidates run to the thousands.
 
 ### 2.2 Stop Panako's RANSAC early
 
-- **Now.** 128 candidate lines are always tried. This review made each
-  distinct line cost one pass instead of many, which removed most of the cost
-  without changing any result.
+- **Now.** 128 candidate lines are always tried. Each distinct line is counted
+  once, and only until it can no longer beat the best one, which removed most
+  of the cost without changing any result.
 - **Change.** Stop once no better line has appeared for a while.
 - **Breaks.** Which of two nearly equal lines wins can change, and with it the
   reported offset and time scale in the last digits.
@@ -119,13 +122,13 @@ that tie in dB still count as a plateau.
 
 - **Now.** Every decode failure is `AfpError::Io` of kind `Other` with a
   message. A read fault (`PermissionDenied`, `TimedOut`, a failing disk)
-  looks the same as a corrupt or unsupported file, and the source error is
-  gone.
+  has the same kind as a corrupt or unsupported file. The original error is
+  kept as the `source()` of the `std::io::Error`, for callers that look there.
 - **Change.** Pass a real I/O error through unchanged; use `InvalidData` for
   corrupt data and `Unsupported` when no format reader fits.
 - **Breaks.** `err.kind()` for callers that match on `Other`.
-- **Worth.** A service can tell a bad upload from its own disk fault without
-  matching on message text.
+- **Worth.** A service can tell a bad upload from its own disk fault by the
+  kind alone.
 
 ### 3.3 A lenient decode in which every packet failed
 
@@ -161,15 +164,14 @@ No longer needed: the neural embedder is removed
 
 ### 3.7 `DecodeStats` when decoding fails
 
-- **Now.** The counters reach the caller only on success.
-- **Change.** Carry them on the error path.
-- **Breaks.** The error type or the signature of `decode_to_mono_report`.
+Done without breaking anything: `decode_to_mono_report_detailed` returns them
+beside the result, and `decode_to_mono_report` stays as it is.
 
 ## 4. Detector scores would change
 
 Payloads would not, on anything measured, but `ClassicalResult::score` is a
-public number and the change moves it in about the sixth digit. The recovery
-counts quoted in the docs would have to be measured again.
+public number and both changes, as first planned, moved it in about the sixth
+digit.
 
 ### 4.1 LogHost detection on the real-input FFT
 
@@ -178,11 +180,9 @@ arithmetic, so scores keep their bits.
 
 ### 4.2 QIM alignment search eight carriers at a time
 
-- **Now.** Each of up to 124 trial alignments evaluates `log10f` and
-  `sincosf` once per carrier, which outweighs the FFT.
-- **Change.** Compute the levels and lattice phases lane-wise with the
-  crate's deterministic `log2` and a fixed polynomial sine and cosine.
-- **Worth.** Unmeasured; by operation count up to half of the search.
+Done without breaking anything: `lane_math` takes the steps of `libm`'s
+`log10f` and `sincosf` on eight carriers at once, so scores keep their bits. A
+detection that has to search is about 2.4 times faster.
 
 ## 5. Public API to remove or tighten (the 0.5.0 batch)
 
@@ -199,12 +199,12 @@ arithmetic, so scores keep their bits.
 
 ### 6.1 Opening a FIFO that has no writer
 
-- **Now.** Decoding from a pipe works (fixed in this review), but opening a
-  FIFO nobody is writing to blocks inside the operating system's `open`,
-  before any `timeout` in `DecodeLimits` can apply.
-- **Change.** Open with `O_NONBLOCK` and clear the flag afterwards.
-- **Breaks.** Clearing the flag takes `fcntl`, which means `unsafe` or a new
-  dependency. The crate is `#![forbid(unsafe_code)]`.
+Done within the rules: when a `timeout` is set, a helper thread opens the FIFO
+and is released once the time is up. That takes neither `unsafe` nor a new
+dependency, which clearing `O_NONBLOCK` with `fcntl` would have.
+
+A writer that connects and then sends nothing still blocks the read, whatever
+the `timeout`.
 
 ### 6.2 Removing a reference from a large Wang or Panako index
 

@@ -31,6 +31,36 @@ Migration: `watermark` users move to `audiofp::watermark::classical`
 (feature `classical-watermark`), which embeds as well as detects and needs
 no model. There is no replacement for `neural`.
 
+### Added
+
+- **`io::decode_to_mono_report_detailed`** returns the `DecodeStats` beside the
+  result, so the counts of skipped packets and resets survive a rejected file.
+  `decode_to_mono_report` is unchanged.
+
+### Changed
+
+- **A decode error caused by a failed read keeps that read's error.** It is the
+  `source()` of the `std::io::Error` in `AfpError::Io`, so a permission or disk
+  fault can be told from a bad file without matching on text. The kind (`Other`)
+  and the message are what they were.
+- **A decode `timeout` now covers opening a FIFO that has no writer** (Unix).
+  That used to block for good, whatever the limit. A writer that connects and
+  then sends nothing is still not interrupted.
+
+### Performance
+
+- **QIM watermark detection is about 2.4× faster when it has to search**
+  (56 → 23 ms on 12 s of unmarked audio, 53 → 22 ms on a trimmed mark, one core
+  of an i5-1135G7). It takes the logarithm, sine and cosine of eight carriers at
+  a time, in the steps of `libm`'s functions, so scores keep their bits: the
+  new code was compared with `libm` on every input the detector can produce.
+- **`HaitsmaIndex` verifies the reference with the most hits first**, and
+  abandons the others at the error rate it reaches: 1.5× faster (6.8 → 4.4 ms)
+  for a query with one true match among 5 000 candidates. A query without a
+  match, or for the ten best, takes up to 2 % longer. Results are the same.
+- `PanakoMatcher` stops counting a line's inliers once it cannot beat the best
+  line. Too small a gain to measure on real tracks.
+
 ### Internal
 
 - `tests/speed.rs` pins how many of 17 real tracks each matcher finds from a
