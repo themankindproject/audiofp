@@ -84,28 +84,28 @@ struct MelBand {
 ///
 /// // 128 mels covering 0–11025 Hz at sr=22050, n_fft=2048.
 /// let fb = MelFilterBank::new(128, 2048, 22_050, 0.0, 11_025.0, MelScale::Slaney);
-/// assert_eq!(fb.n_mels, 128);
+/// assert_eq!(fb.n_mels(), 128);
 /// assert_eq!(fb.n_bins(), 1025);
 /// ```
 ///
-/// The public fields describe the filterbank as built and are
-/// informational: changing one afterwards does **not** rebuild the filters,
-/// and `log_mel` / `log_mel_from_power` then panic on the mismatch (e.g.
-/// after raising `n_mels`). Build a new filterbank instead.
+/// The getters (`n_mels()`, `n_fft()`, `sr()`, `fmin()`, `fmax()`, `scale()`)
+/// report the configuration as built. The fields are private, so the filters
+/// can never go out of sync with the reported configuration; build a new
+/// filterbank to change it.
 #[derive(Clone, Debug)]
 pub struct MelFilterBank {
     /// Number of mel bands (rows of the matrix).
-    pub n_mels: usize,
+    n_mels: usize,
     /// FFT length the upstream STFT uses; bin count is `n_fft / 2 + 1`.
-    pub n_fft: usize,
+    n_fft: usize,
     /// Sample rate of the audio fed to the upstream STFT.
-    pub sr: u32,
+    sr: u32,
     /// Lowest frequency (Hz) covered by the filterbank.
-    pub fmin: f32,
+    fmin: f32,
     /// Highest frequency (Hz) covered by the filterbank.
-    pub fmax: f32,
+    fmax: f32,
     /// Mel scale convention used to lay out filter centres.
-    pub scale: MelScale,
+    scale: MelScale,
 
     /// Sparse (CSR) representation of each mel band. Only stores the
     /// non-zero weight range per band so `log_mel_from_power` iterates
@@ -115,11 +115,47 @@ pub struct MelFilterBank {
     sparse: Vec<MelBand>,
     /// Spectrum length the bands were built for (`n_fft / 2 + 1` at
     /// construction). The `log_mel` length checks use this and
-    /// `sparse.len()`, not the public fields, which can be changed later.
+    /// `sparse.len()`, not the configuration fields.
     built_bins: usize,
 }
 
 impl MelFilterBank {
+    /// Number of mel bands (rows of the matrix).
+    #[must_use]
+    pub const fn n_mels(&self) -> usize {
+        self.n_mels
+    }
+
+    /// FFT length the upstream STFT uses; bin count is `n_fft / 2 + 1`.
+    #[must_use]
+    pub const fn n_fft(&self) -> usize {
+        self.n_fft
+    }
+
+    /// Sample rate of the audio fed to the upstream STFT.
+    #[must_use]
+    pub const fn sr(&self) -> u32 {
+        self.sr
+    }
+
+    /// Lowest frequency (Hz) covered by the filterbank.
+    #[must_use]
+    pub const fn fmin(&self) -> f32 {
+        self.fmin
+    }
+
+    /// Highest frequency (Hz) covered by the filterbank.
+    #[must_use]
+    pub const fn fmax(&self) -> f32 {
+        self.fmax
+    }
+
+    /// Mel scale convention used to lay out filter centres.
+    #[must_use]
+    pub const fn scale(&self) -> MelScale {
+        self.scale
+    }
+
     /// Build a filterbank.
     ///
     /// # Panics

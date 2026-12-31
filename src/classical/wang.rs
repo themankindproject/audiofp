@@ -96,9 +96,11 @@ pub struct WangFingerprint {
 
 /// Tunable parameters for [`Wang`].
 ///
-/// Always construct with FRU so future additive fields stay compatible:
-/// `WangConfig { fan_out: 5, ..Default::default() }`.
+/// Marked `#[non_exhaustive]` so future additive fields stay compatible: start
+/// from `WangConfig::default()` and assign the fields you need
+/// (`let mut cfg = WangConfig::default(); cfg.fan_out = 5;`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct WangConfig {
     /// `F`: target peaks paired with each anchor. Default 10; embedded
     /// builds typically lower this to 5.

@@ -92,9 +92,11 @@ pub struct HaitsmaFingerprint {
 
 /// Tunable parameters for [`Haitsma`].
 ///
-/// Always construct with FRU so future additive fields stay compatible:
-/// `HaitsmaConfig { fmin: 400.0, ..Default::default() }`.
+/// Marked `#[non_exhaustive]` so future additive fields stay compatible: start
+/// from `HaitsmaConfig::default()` and assign the fields you need
+/// (`let mut cfg = HaitsmaConfig::default(); cfg.fmin = 400.0;`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct HaitsmaConfig {
     /// Lowest band edge in Hz. Default 300.
     pub fmin: f32,

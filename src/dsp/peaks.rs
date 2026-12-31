@@ -54,6 +54,7 @@ pub struct Peak {
 
 /// Configuration for [`PeakPicker`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct PeakPickerConfig {
     /// Half-width of the neighbourhood along the time axis. The full
     /// window is `2 * neighborhood_t + 1` frames.
@@ -102,13 +103,13 @@ impl Default for PeakPickerConfig {
 /// let mut spec = vec![0.0_f32; 64];
 /// spec[3 * 8 + 4] = 1.0;
 ///
-/// let mut picker = PeakPicker::new(PeakPickerConfig {
-///     neighborhood_t: 1,
-///     neighborhood_f: 1,
-///     min_magnitude_db: f32::NEG_INFINITY,
-///     min_magnitude_linear: Some(0.1),
-///     target_per_sec: 0, // disable adaptive thresholding
-/// });
+/// let mut cfg = PeakPickerConfig::default();
+/// cfg.neighborhood_t = 1;
+/// cfg.neighborhood_f = 1;
+/// cfg.min_magnitude_db = f32::NEG_INFINITY;
+/// cfg.min_magnitude_linear = Some(0.1);
+/// cfg.target_per_sec = 0; // disable adaptive thresholding
+/// let mut picker = PeakPicker::new(cfg);
 /// let peaks = picker.pick(&spec, 8, 8, 100.0);
 /// assert_eq!(peaks.len(), 1);
 /// assert_eq!((peaks[0].t_frame, peaks[0].f_bin), (3, 4));

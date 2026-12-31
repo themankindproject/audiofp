@@ -38,10 +38,8 @@ fn stream_wang(cfg: WangConfig, audio: &[f32], chunk: usize) -> Vec<WangHash> {
 #[test]
 fn pending_anchor_cap_does_not_depend_on_push_size() {
     let audio = synth(7, 8_000 * 20);
-    let cfg = WangConfig {
-        max_pending_anchors: Some(100),
-        ..WangConfig::default()
-    };
+    let mut cfg = WangConfig::default();
+    cfg.max_pending_anchors = Some(100);
     let chunked = sorted(stream_wang(cfg.clone(), &audio, 1_024));
     let single = sorted(stream_wang(cfg, &audio, audio.len()));
     assert!(!chunked.is_empty());
@@ -52,15 +50,17 @@ fn pending_anchor_cap_does_not_depend_on_push_size() {
     );
     assert_eq!(single, chunked);
 
-    let mut s = StreamingPanako::new(PanakoConfig {
-        max_pending_anchors: Some(100),
-        ..PanakoConfig::default()
+    let mut s = StreamingPanako::new({
+        let mut c = PanakoConfig::default();
+        c.max_pending_anchors = Some(100);
+        c
     });
     let mut one = s.push(&audio).unwrap().len();
     one += s.flush_complete().unwrap().len();
-    let mut s = StreamingPanako::new(PanakoConfig {
-        max_pending_anchors: Some(100),
-        ..PanakoConfig::default()
+    let mut s = StreamingPanako::new({
+        let mut c = PanakoConfig::default();
+        c.max_pending_anchors = Some(100);
+        c
     });
     let mut many = 0;
     for c in audio.chunks(1_024) {
@@ -134,16 +134,18 @@ fn streaming_matches_offline_at_the_nyquist_bin() {
 fn silence_has_no_hashes_at_any_peak_floor() {
     let silence = vec![0.0_f32; 8_000 * 4];
     for floor in [-121.0, -150.0, -200.0, f32::NEG_INFINITY] {
-        let wang = Wang::new(WangConfig {
-            min_anchor_mag_db: floor,
-            ..WangConfig::default()
+        let wang = Wang::new({
+            let mut c = WangConfig::default();
+            c.min_anchor_mag_db = floor;
+            c
         })
         .extract(&silence, SampleRate::HZ_8000)
         .unwrap();
         assert!(wang.hashes.is_empty(), "Wang floor {floor}");
-        let panako = audiofp::classical::Panako::new(PanakoConfig {
-            min_anchor_mag_db: floor,
-            ..PanakoConfig::default()
+        let panako = audiofp::classical::Panako::new({
+            let mut c = PanakoConfig::default();
+            c.min_anchor_mag_db = floor;
+            c
         })
         .extract(&silence, SampleRate::HZ_8000)
         .unwrap();

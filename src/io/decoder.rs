@@ -58,7 +58,13 @@ const MAX_PRESIZED_SAMPLES: usize = 48_000 * 60 * 15;
 ///
 /// For multi-tenant or FFI environments, set [`timeout`](Self::timeout)
 /// to prevent adversarial inputs from hanging the decode thread.
+///
+/// Being `#[non_exhaustive]`, it cannot be built as a struct literal outside
+/// this crate. Start from [`bytes`](Self::bytes), [`samples`](Self::samples),
+/// [`both`](Self::both) or `default()` and add [`strict`](Self::strict) and
+/// [`with_timeout`](Self::with_timeout); the fields can be assigned too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct DecodeLimits {
     /// Reject when on-disk file size exceeds this many bytes.
     /// `0` disables the byte check.
@@ -354,6 +360,7 @@ fn resample_cap(native_len: usize, max_samples: Option<usize>) -> usize {
 /// Observability counters for one decode pass. Returned as part of
 /// [`DecodeReport`]; see [`decode_to_mono_report`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DecodeStats {
     /// Audio-track packets inspected (other-track packets in multi-track
     /// files are excluded — they are not part of this stream).
@@ -384,6 +391,7 @@ pub struct DecodeStats {
 /// Decoded audio plus the observability counters for the pass that
 /// produced it. See [`decode_to_mono_report`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DecodeReport {
     /// Mono `f32` PCM, same as [`decode_to_mono`] returns.
     pub samples: Vec<f32>,

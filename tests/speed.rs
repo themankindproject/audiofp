@@ -227,34 +227,28 @@ fn haitsma_finds_small_changes() {
 
 #[test]
 fn wang_rejects_other_tracks_at_any_speed() {
-    let loose = WangMatchConfig {
-        min_votes: 1,
-        min_score: 0.0,
-        min_prominence: 0.0,
-        ..Default::default()
-    };
+    let mut loose = WangMatchConfig::default();
+    loose.min_votes = 1;
+    loose.min_score = 0.0;
+    loose.min_prominence = 0.0;
     let matcher = WangMatcher::new(WangMatchConfig::default());
     assert_others_rejected(&matcher, &WangMatcher::new(loose), |p| &p.wang);
 }
 
 #[test]
 fn panako_rejects_other_tracks_at_any_speed() {
-    let loose = PanakoMatchConfig {
-        min_votes: 1,
-        min_score: 0.0,
-        min_prominence: 0.0,
-        ..Default::default()
-    };
+    let mut loose = PanakoMatchConfig::default();
+    loose.min_votes = 1;
+    loose.min_score = 0.0;
+    loose.min_prominence = 0.0;
     let matcher = PanakoMatcher::new(PanakoMatchConfig::default());
     assert_others_rejected(&matcher, &PanakoMatcher::new(loose), |p| &p.panako);
 }
 
 #[test]
 fn haitsma_rejects_other_tracks_at_any_speed() {
-    let loose = HaitsmaMatchConfig {
-        max_ber: 1.0,
-        ..Default::default()
-    };
+    let mut loose = HaitsmaMatchConfig::default();
+    loose.max_ber = 1.0;
     let matcher = HaitsmaMatcher::new(HaitsmaMatchConfig::default());
     assert_others_rejected(&matcher, &HaitsmaMatcher::new(loose), |p| &p.haitsma);
 }

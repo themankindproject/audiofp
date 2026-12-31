@@ -26,11 +26,12 @@ fn main() {
 
     let n_fft = 512;
     let hop = 160; // 10 ms at 16 kHz
-    let mut stft = ShortTimeFFT::new(StftConfig {
-        n_fft,
-        hop,
-        window: WindowKind::Hann,
-        center: true,
+    let mut stft = ShortTimeFFT::new({
+        let mut c = StftConfig::new(n_fft);
+        c.hop = hop;
+        c.window = WindowKind::Hann;
+        c.center = true;
+        c
     });
 
     let (power, n_frames, n_bins) = stft.power_flat(&samples);
@@ -54,12 +55,14 @@ fn main() {
 
     // Peak-pick on the mel spectrogram (linear-ish log-mel values; floor is loose).
     let frames_per_sec = sample_rate as f32 / hop as f32;
-    let mut picker = PeakPicker::new(PeakPickerConfig {
-        neighborhood_t: 2,
-        neighborhood_f: 2,
-        min_magnitude_db: -20.0,
-        min_magnitude_linear: None,
-        target_per_sec: 40,
+    let mut picker = PeakPicker::new({
+        let mut c = PeakPickerConfig::default();
+        c.neighborhood_t = 2;
+        c.neighborhood_f = 2;
+        c.min_magnitude_db = -20.0;
+        c.min_magnitude_linear = None;
+        c.target_per_sec = 40;
+        c
     });
     let peaks = picker.pick(&log_mel, n_frames, n_mels, frames_per_sec);
 

@@ -186,7 +186,10 @@ where
 }
 
 /// Parameters controlling an [`ShortTimeFFT`] instance.
+///
+/// Start from [`StftConfig::new`] and assign the fields you need.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct StftConfig {
     /// Length of each FFT in samples. Must be a non-zero power of two.
     pub n_fft: usize,

@@ -68,6 +68,7 @@ pub fn linear(input: &[f32], from_sr: u32, to_sr: u32) -> Vec<f32> {
 
 /// Quality knobs for [`SincResampler`].
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct SincQuality {
     /// Half the filter width in *input* samples. The filter spans
     /// `2 * half_taps` input samples around each output position.

@@ -328,6 +328,7 @@ fn probe_exact(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, u32)])) {
 
 /// Configuration for [`HaitsmaMatcher`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct HaitsmaMatchConfig {
     /// Maximum acceptable bit error rate. Default 0.35 (paper's block
     /// threshold).

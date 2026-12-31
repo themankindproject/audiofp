@@ -129,9 +129,11 @@ pub struct PanakoFingerprint {
 
 /// Tunable parameters for [`Panako`].
 ///
-/// Always construct with FRU so future additive fields stay compatible:
-/// `PanakoConfig { fan_out: 3, ..Default::default() }`.
+/// Marked `#[non_exhaustive]` so future additive fields stay compatible: start
+/// from `PanakoConfig::default()` and assign the fields you need
+/// (`let mut cfg = PanakoConfig::default(); cfg.fan_out = 3;`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct PanakoConfig {
     /// Triplets emitted per anchor. Default 5; raising this fattens the
     /// hash database with marginally weaker triplets.

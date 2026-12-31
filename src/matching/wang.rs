@@ -39,6 +39,7 @@ use crate::matching::{
 
 /// Configuration for [`WangMatcher`].
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct WangMatchConfig {
     /// Consolidate votes within ±N frames of the peak (framing jitter). Default 1.
     pub offset_tolerance_frames: u32,

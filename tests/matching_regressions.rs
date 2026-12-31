@@ -116,16 +116,14 @@ fn f04_panako_adjacent_scale_neighbors_not_skipped() {
         h.t_c = ra + span;
     }
 
-    let cfg = PanakoMatchConfig {
-        scale_min: 1.0,
-        scale_max: 3.0,
-        scale_bins: 2,
-        min_votes: 5,
-        min_score: 0.01,
-        min_prominence: 0.0,
-        ransac_refine: false,
-        ..Default::default()
-    };
+    let mut cfg = PanakoMatchConfig::default();
+    cfg.scale_min = 1.0;
+    cfg.scale_max = 3.0;
+    cfg.scale_bins = 2;
+    cfg.min_votes = 5;
+    cfg.min_score = 0.01;
+    cfg.min_prominence = 0.0;
+    cfg.ransac_refine = false;
     let matcher = PanakoMatcher::new(cfg.clone());
     let with_blockers = matcher.match_one(&q, &r);
     assert!(

@@ -31,6 +31,37 @@ Migration: `watermark` users move to `audiofp::watermark::classical`
 (feature `classical-watermark`), which embeds as well as detects and needs
 no model. There is no replacement for `neural`.
 
+### Changed (breaking, 0.5.0)
+
+- **The configuration and report types are `#[non_exhaustive]`**, so that a
+  field can be added without another breaking release: `WangConfig`,
+  `PanakoConfig`, `HaitsmaConfig`, `WangMatchConfig`, `PanakoMatchConfig`,
+  `HaitsmaMatchConfig`, `StftConfig`, `PeakPickerConfig`, `SincQuality`,
+  `DecodeLimits`, `DecodeStats`, `DecodeReport`, `CacheLoadLimits` and
+  `FingerprintEnvelope`. The fields stay public.
+- **`CachedFingerprint` is `#[non_exhaustive]`**, so that an algorithm can be
+  added.
+- **`MelFilterBank`'s fields are private.** Changing one never rebuilt the
+  filters, and made `log_mel` panic. `n_mels()`, `n_fft()`, `sr()`, `fmin()`,
+  `fmax()` and `scale()` return them.
+
+Migration: other crates can no longer write these types as struct literals, with
+or without `..Default::default()`. Start from `default()` (`StftConfig::new`
+for `StftConfig`) and assign the fields:
+
+```rust
+// 0.4
+let cfg = WangConfig { fan_out: 5, ..Default::default() };
+// 0.5
+let mut cfg = WangConfig::default();
+cfg.fan_out = 5;
+```
+
+For `DecodeLimits`, use `bytes`, `samples` or `both`, then `strict` and
+`with_timeout`. Taking one of these structs apart needs a `..`, and a `match` on
+`CachedFingerprint` a `_` arm. With a `MelFilterBank`, write `fb.n_mels()` for
+`fb.n_mels`.
+
 ### Added
 
 - **`io::decode_to_mono_report_detailed`** returns the `DecodeStats` beside the

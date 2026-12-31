@@ -107,11 +107,12 @@ fn stft_output_is_bit_identical_across_targets() {
     let mut actual = Vec::new();
     for n_fft in [64, 256, 1024, 2048, 4096] {
         for center in [false, true] {
-            let mut stft = ShortTimeFFT::new(StftConfig {
-                n_fft,
-                hop: n_fft / 8,
-                window: WindowKind::Hann,
-                center,
+            let mut stft = ShortTimeFFT::new({
+                let mut c = StftConfig::new(n_fft);
+                c.hop = n_fft / 8;
+                c.window = WindowKind::Hann;
+                c.center = center;
+                c
             });
             let (power, _, _) = stft.power_flat(&input);
             actual.push((format!("power n_fft={n_fft} center={center}"), fnv(&power)));

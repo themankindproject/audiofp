@@ -806,6 +806,7 @@ fn main() {
 
 ```rust,ignore
 // Reference definition (src/matching/wang.rs).
+#[non_exhaustive]
 pub struct WangMatchConfig {
     pub offset_tolerance_frames: u32, // default 1
     pub min_votes: u32,               // default 5
@@ -881,6 +882,7 @@ across the range to estimate a median background BER and reports
 
 ```rust,ignore
 // Reference definition (src/matching/haitsma.rs).
+#[non_exhaustive]
 pub struct HaitsmaMatchConfig {
     pub max_ber: f32,             // default 0.35 (the paper's block threshold)
     pub min_overlap_frames: u32,  // default 256 (~3.3 s at 78.125 fps)
@@ -914,7 +916,8 @@ fn main() {
     assert!((m.score - 1.0).abs() < 1e-6);
 
     // Exhaustive path on a short reference:
-    let cfg = HaitsmaMatchConfig { use_lut: false, ..Default::default() };
+    let mut cfg = HaitsmaMatchConfig::default();
+    cfg.use_lut = false;
     let m2 = HaitsmaMatcher::new(cfg).match_one(&query, &fp);
     assert!(m2.is_match);
 }
@@ -990,6 +993,7 @@ fn main() {
 // Reference definition (src/matching/panako.rs). Degenerate scale grids
 // (scale_bins = 0, inverted or non-finite bounds) are normalized to the
 // defaults at construction — in every build mode, not just debug.
+#[non_exhaustive]
 pub struct PanakoMatchConfig {
     pub scale_min: f32,                // default 0.80 (internal s = ref/query)
     pub scale_max: f32,                // default 1.25
@@ -1087,12 +1091,11 @@ fn fp(hashes: &[(u32, u32)]) -> WangFingerprint {
 fn main() {
     // Accept-all config: thresholds zeroed so raw score/prominence is
     // observable instead of gated into is_match.
-    let probe = WangMatcher::new(WangMatchConfig {
-        min_votes: 1,
-        min_score: 0.0,
-        min_prominence: 0.0,
-        ..Default::default()
-    });
+    let mut accept_all = WangMatchConfig::default();
+    accept_all.min_votes = 1;
+    accept_all.min_score = 0.0;
+    accept_all.min_prominence = 0.0;
+    let probe = WangMatcher::new(accept_all);
 
     // Two "same recording" variants (shared hashes) and one unrelated track.
     // 10 shared landmarks: enough consolidated votes to clear the default
@@ -1151,10 +1154,9 @@ fn main() {
     let min_score = (pos.score + neg.score) / 2.0;
     assert!((min_score - 0.417).abs() < 0.01);
 
-    let tuned = WangMatcher::new(WangMatchConfig {
-        min_score,
-        ..Default::default()
-    });
+    let mut cfg = WangMatchConfig::default();
+    cfg.min_score = min_score;
+    let tuned = WangMatcher::new(cfg);
     assert!(tuned.match_one(&a, &b).is_match);
     assert!(!tuned.match_one(&a, &other).is_match);
 
@@ -1635,6 +1637,7 @@ fn main() {
 
 ```rust,ignore
 // Reference definition (src/serial.rs).
+#[non_exhaustive]
 pub struct FingerprintEnvelope {
     pub algorithm: &'static str,     // "wang-v1" | "panako-v2" | "haitsma-v1"
     pub crate_version: &'static str, // the READER's audiofp::VERSION (v1 blobs
@@ -1726,6 +1729,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```rust,ignore
 // Reference definition (src/io/decoder.rs).
+#[non_exhaustive]
 pub struct DecodeLimits {
     pub max_bytes: u64,              // 0 = unlimited; checked BEFORE opening
     pub max_samples: Option<usize>,  // None = unlimited; bounds returned PCM
@@ -1851,12 +1855,14 @@ policy-route instead of guessing:
 
 ```rust,ignore
 // Reference definition (src/io/decoder.rs).
+#[non_exhaustive]
 pub struct DecodeStats {
     pub packets_total: u64,    // audio-track packets inspected
     pub packets_skipped: u64,  // recoverable failures skipped + 0-channel packets
     pub resets: u64,           // container re-syncs (ResetRequired)
 }
 
+#[non_exhaustive]
 pub struct DecodeReport {
     pub samples: Vec<f32>,
     pub sample_rate: u32,
@@ -2020,12 +2026,11 @@ use audiofp::dsp::stft::{ShortTimeFFT, StftConfig};
 use audiofp::dsp::windows::WindowKind;
 
 fn main() {
-    let mut stft = ShortTimeFFT::new(StftConfig {
-        n_fft: 2048,             // non-zero power of two
-        hop: 512,                // 0 < hop ≤ n_fft
-        window: WindowKind::Hann,
-        center: true,            // librosa-style reflect padding
-    });
+    let mut cfg = StftConfig::new(2048);         // non-zero power of two
+    cfg.hop = 512;                               // 0 < hop <= n_fft
+    cfg.window = WindowKind::Hann;
+    cfg.center = true;                           // librosa-style reflect padding
+    let mut stft = ShortTimeFFT::new(cfg);
 
     let samples: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.01).sin()).collect();
 
@@ -2076,7 +2081,7 @@ use audiofp::dsp::mel::{MelFilterBank, MelScale};
 fn main() {
     // 128 mel bands over 0–11 kHz at sr 22 050, n_fft 2048.
     let fb = MelFilterBank::new(128, 2048, 22_050, 0.0, 11_025.0, MelScale::Slaney);
-    assert_eq!(fb.n_mels, 128);
+    assert_eq!(fb.n_mels(), 128);
     assert_eq!(fb.n_bins(), 1025);
 
     // One synthetic magnitude frame (n_bins long).
@@ -2112,13 +2117,13 @@ fn main() {
     let mut spec = vec![0.0_f32; 64];
     spec[3 * 8 + 4] = 1.0;
 
-    let mut picker = PeakPicker::new(PeakPickerConfig {
-        neighborhood_t: 1,                       // half-width, frames
-        neighborhood_f: 1,                       // half-width, bins
-        min_magnitude_db: f32::NEG_INFINITY,     // dB floor (input is dB here)
-        min_magnitude_linear: Some(0.1),         // optional linear floor
-        target_per_sec: 0,                       // 0 disables the per-second cap
-    });
+    let mut cfg = PeakPickerConfig::default();
+    cfg.neighborhood_t = 1;                      // half-width, frames
+    cfg.neighborhood_f = 1;                      // half-width, bins
+    cfg.min_magnitude_db = f32::NEG_INFINITY;    // dB floor (input is dB here)
+    cfg.min_magnitude_linear = Some(0.1);        // optional linear floor
+    cfg.target_per_sec = 0;                      // 0 disables the per-second cap
+    let mut picker = PeakPicker::new(cfg);
 
     let peaks: Vec<Peak> = picker.pick(&spec, 8, 8, /* frames_per_sec */ 100.0);
     assert_eq!(peaks.len(), 1);
@@ -2159,11 +2164,10 @@ fn main() {
     let _ = r.quality(); // &SincQuality
 
     // Higher quality (≈ -120 dB stopband).
-    let hq = SincResampler::with_quality(
-        44_100,
-        8_000,
-        SincQuality { half_taps: 64, kaiser_beta: 12.0, polyphase_steps: 256 },
-    );
+    let mut quality = SincQuality::default();
+    quality.half_taps = 64;
+    quality.kaiser_beta = 12.0;
+    let hq = SincResampler::with_quality(44_100, 8_000, quality);
     let y3 = hq.process(&x);
 
     // Hot-loop, allocation-free variant: reuse the output Vec.

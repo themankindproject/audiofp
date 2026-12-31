@@ -188,9 +188,11 @@ detection that has to search is about 2.4 times faster.
 
 - **`dsp::peaks::rolling_max_2d_pooled`**, deprecated since 0.4.6, and about
   70 lines of helper code that only it and the tests use.
-- **`MelFilterBank`'s public fields** made private behind accessors.
+- **`MelFilterBank`'s public fields** made private behind accessors. Done for
+  0.5.0.
 - **`#[non_exhaustive]` on the configuration structs**, so a field can be
-  added later without another breaking release.
+  added later without another breaking release. Done for 0.5.0, for the decode
+  and cache types too.
 - **`matching::score_compare`** is not a total order when a score is NaN.
   The docs now warn against using it in `sort_by`. Making it total would
   change where NaN sorts.

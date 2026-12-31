@@ -56,8 +56,10 @@ pub const AFP_EXT: &str = "afp";
 /// A fingerprint loaded from an arbitrary `.afp` blob.
 ///
 /// [`load_all_cached`] returns this enum because a
-/// cache directory may mix algorithms.
+/// cache directory may mix algorithms. It is `#[non_exhaustive]`: a `match`
+/// on it needs a `_` arm, for the algorithms of later versions.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum CachedFingerprint {
     /// A `wang-v1` fingerprint.
     Wang(WangFingerprint),
@@ -155,6 +157,7 @@ impl_cacheable!(WangFingerprint, PanakoFingerprint, HaitsmaFingerprint);
 /// options bound how many files and how many total payload bytes a bulk
 /// scan may retain in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct CacheLoadLimits {
     /// Stop after this many `.afp` files. `None` means no file-count cap.
     pub max_files: Option<usize>,

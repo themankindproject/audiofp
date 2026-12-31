@@ -83,10 +83,8 @@ fn inf_audio(sr: u32, secs: f32) -> Vec<f32> {
 
 #[test]
 fn wang_rejects_input_exceeding_max_samples() {
-    let cfg = WangConfig {
-        max_input_samples: Some(1000),
-        ..Default::default()
-    };
+    let mut cfg = WangConfig::default();
+    cfg.max_input_samples = Some(1000);
     let mut w = Wang::new(cfg);
     let samples = vec![0.0_f32; 2000];
     let result = w.extract(&samples, SampleRate::HZ_8000);
@@ -98,10 +96,8 @@ fn wang_rejects_input_exceeding_max_samples() {
 
 #[test]
 fn panako_rejects_input_exceeding_max_samples() {
-    let cfg = PanakoConfig {
-        max_input_samples: Some(1000),
-        ..Default::default()
-    };
+    let mut cfg = PanakoConfig::default();
+    cfg.max_input_samples = Some(1000);
     let mut p = Panako::new(cfg);
     let samples = vec![0.0_f32; 2000];
     let result = p.extract(&samples, SampleRate::HZ_8000);
@@ -113,10 +109,8 @@ fn panako_rejects_input_exceeding_max_samples() {
 
 #[test]
 fn haitsma_rejects_input_exceeding_max_samples() {
-    let cfg = HaitsmaConfig {
-        max_input_samples: Some(1000),
-        ..Default::default()
-    };
+    let mut cfg = HaitsmaConfig::default();
+    cfg.max_input_samples = Some(1000);
     let mut h = Haitsma::new(cfg);
     let samples = vec![0.0_f32; 2000];
     let result = h.extract(&samples, SampleRate::HZ_5000);

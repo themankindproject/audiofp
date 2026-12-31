@@ -84,6 +84,7 @@ const fn alg_info(alg_id: u8) -> Option<(&'static str, u32)> {
 /// # }
 /// ```
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct FingerprintEnvelope {
     /// Algorithm name string (e.g. `"wang-v1"`, `"panako-v2"`, `"haitsma-v1"`).
     pub algorithm: &'static str,

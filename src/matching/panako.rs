@@ -55,6 +55,7 @@ use crate::matching::{MatchResult, Matcher, TimeOffset, clamp_score, frames_per_
 /// `scale_min`/`scale_max` if you need larger tempo ratios. The wider
 /// output clamp cannot invent votes the accumulator never saw.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct PanakoMatchConfig {
     /// Minimum **internal** time-scale `s = ref/query` to search. Default 0.80.
     pub scale_min: f32,
