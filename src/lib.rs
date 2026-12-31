@@ -98,7 +98,7 @@
 //!
 //! [`fingerprint_batch_parallel`]: https://docs.rs/audiofp/latest/audiofp/fn.fingerprint_batch_parallel.html
 //!
-//! See [`USAGE.md`](https://github.com/themankindproject/audiofp/blob/main/USAGE.md)
+//! See [`USAGE.md`](https://github.com/themankindproject/audiofp/blob/main/docs/USAGE.md)
 //! for the complete API guide.
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(missing_docs)]

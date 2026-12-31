@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile- and runtime-check every runnable rust snippet in docs.
 
-Extracts each ```rust fenced block from USAGE.md and README.md, wraps it in
+Extracts each ```rust fenced block from docs/USAGE.md and README.md, wraps it in
 a scratch crate that depends on the local audiofp checkout, and:
 
   * compiles every block (compile validity), and
@@ -17,8 +17,8 @@ Usage:
     --keep       keep the scratch crate under target/usage-check for inspection
     --features   comma-separated Cargo features for the audiofp dependency
                  (default: all-codecs,classical-watermark,rayon)
-    --docs       comma-separated doc basenames to check (default: USAGE.md and
-                 README.md)
+    --docs       comma-separated doc paths from the repo root (default:
+                 docs/USAGE.md and README.md)
 
 Exit status 0 = all snippets compile and all runnable tests pass.
 """
@@ -34,7 +34,7 @@ import sys
 import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-ALL_DOC_FILES = (REPO / "USAGE.md", REPO / "README.md")
+ALL_DOC_FILES = (REPO / "docs" / "USAGE.md", REPO / "README.md")
 DEFAULT_FEATURES = ("all-codecs", "classical-watermark", "rayon")
 
 # Blocks whose code touches files / models / other crates are compile-only.
@@ -173,7 +173,7 @@ def main() -> int:
     ap.add_argument(
         "--docs",
         default=None,
-        help="comma-separated doc basenames to check (default: USAGE.md, README.md)",
+        help="comma-separated doc paths from the repo root (default: docs/USAGE.md, README.md)",
     )
     args = ap.parse_args()
 

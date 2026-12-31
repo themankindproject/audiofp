@@ -7,7 +7,7 @@
 //! Thresholds therefore do not transfer, and fusing matchers (cascades,
 //! ensembles, similarity-style APIs) needs a common scale. This module provides it: one closed-form logistic map per
 //! algorithm, each anchored at the measured score gap on the calibration
-//! corpus (see `ROBUSTNESS.md`, "Calibrated confidence").
+//! corpus (see `docs/ROBUSTNESS.md`, "Calibrated confidence").
 //!
 //! # Design honesty
 //!
@@ -53,7 +53,7 @@ pub const WANG_V1_SLOPE: f32 = 22.0;
 /// Panako v1 calibration: score gap (0.003, 0.480) at fit time →
 /// mid 0.24, slope 19 maps the edges to ≈0.011/0.989. The corpus
 /// expansion added a weaker positive (acidjazz ogg, 0.394 → ≈0.949);
-/// the map is unchanged — see `ROBUSTNESS.md` "Calibrated confidence".
+/// the map is unchanged — see `docs/ROBUSTNESS.md` "Calibrated confidence".
 pub const PANAKO_V1_MID: f32 = 0.24;
 /// See [`PANAKO_V1_MID`].
 pub const PANAKO_V1_SLOPE: f32 = 19.0;
@@ -150,10 +150,10 @@ mod tests {
 
     #[test]
     fn gap_edges_map_near_001_099() {
-        // Corpus gap edges (ROBUSTNESS.md): neg max → ≈0.01, pos min → ≈0.99.
+        // Corpus gap edges (docs/ROBUSTNESS.md): neg max → ≈0.01, pos min → ≈0.99.
         // Panako's pos edge moved to 0.394 with the corpus expansion (an
         // acidjazz ogg pair); the shipped map is unchanged, so it now maps
-        // to ≈0.949 — pinned here, see ROBUSTNESS.md "Calibrated confidence".
+        // to ≈0.949 — pinned here, see docs/ROBUSTNESS.md "Calibrated confidence".
         assert!((calibrated_wang(&scored(0.001)) - 0.011).abs() < 0.005);
         assert!((calibrated_wang(&scored(0.405)) - 0.989).abs() < 0.005);
         assert!((calibrated_panako(&scored(0.003)) - 0.011).abs() < 0.005);

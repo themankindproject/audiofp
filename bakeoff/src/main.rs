@@ -234,7 +234,7 @@ fn extract_all(d: &Decoded) -> Fps {
     }
 }
 
-/// Jaccard over a slice of hashable ids (ROBUSTNESS.md definition).
+/// Jaccard over a slice of hashable ids (docs/ROBUSTNESS.md definition).
 fn jaccard<T: std::hash::Hash + Eq>(a: &[T], b: &[T]) -> f32 {
     let sa: std::collections::HashSet<&T> = a.iter().collect();
     let sb: std::collections::HashSet<&T> = b.iter().collect();
@@ -243,7 +243,7 @@ fn jaccard<T: std::hash::Hash + Eq>(a: &[T], b: &[T]) -> f32 {
     inter as f32 / union as f32
 }
 
-/// Aligned 32-bit frame similarity (Haitsma; ROBUSTNESS.md definition).
+/// Aligned 32-bit frame similarity (Haitsma; docs/ROBUSTNESS.md definition).
 fn bit_sim(a: &[u32], b: &[u32]) -> f32 {
     let n = a.len().min(b.len());
     if n == 0 {
@@ -847,7 +847,7 @@ fn run_invariants(tracks: &[Track], fmap: &Fmap, rows: &[IdRow], cat: &Catalog) 
     }
 
     // 2. Cross-track floor: different songs must not collide.
-    //    - Wang Jaccard: ≤ 0.05 (hash-set collision floor from ROBUSTNESS.md).
+    //    - Wang Jaccard: ≤ 0.05 (hash-set collision floor from docs/ROBUSTNESS.md).
     //    - Haitsma bit-sim: ≤ 0.60. Raw 32-bit frames of unrelated audio
     //      agree on ~half the bits by chance (0.50 is the random floor);
     //      0.60 allows codec-induced alignment drift while still catching

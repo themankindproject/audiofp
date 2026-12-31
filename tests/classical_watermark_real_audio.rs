@@ -253,7 +253,7 @@ fn log_host_clean_pcm16_round_trip_on_real_audio() {
     }
 }
 
-/// The USAGE.md configuration (`payload_len = 4`, key `asset-key-42`): both
+/// The docs/USAGE.md configuration (`payload_len = 4`, key `asset-key-42`): both
 /// algorithms returned `Some([0xFF; 4])`, with `detected() == true`, for
 /// digital silence under any key. Here the silence is the length of a real
 /// recording, the way a muted track or an empty channel arrives, and a real

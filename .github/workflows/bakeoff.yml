@@ -5,7 +5,7 @@
 # are CPU-bound, so it must not gate PRs.
 #
 # The report step writes BENCHMARKS-DRIFT.txt (an artifact), never the
-# committed BENCHMARKS.md: silently swapping machine-dependent numbers into
+# committed docs/BENCHMARKS.md: silently swapping machine-dependent numbers into
 # the published file would make it unattributable. The portable gate is the
 # --check invariant suite, which fails the run on gross drift.
 name: bakeoff

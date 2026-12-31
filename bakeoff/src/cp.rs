@@ -4,7 +4,7 @@
 //! instead of a crates.io wrapper: the reference implementation is the
 //! point of the bakeoff, and a small `extern` block has zero wrapper risk.
 //! Signatures verified against `/usr/include/chromaprint.h` (v1.6.0) on
-//! 2026-08-30. See `BENCHMARKS.md` for the pinned version.
+//! 2026-08-30. See `docs/BENCHMARKS.md` for the pinned version.
 //!
 //! Conventions (from the header):
 //! - all `chromaprint_*` calls return `1` on success, `0` on error;

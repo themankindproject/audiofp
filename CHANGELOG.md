@@ -98,7 +98,9 @@ For `DecodeLimits`, use `bytes`, `samples` or `both`, then `strict` and
   10 s clip played 2 or 5 % slower or faster, with and without the pitch
   moving, and checks 2 448 pairs of different tracks per matcher for false
   matches. Panako finds 15 or 16 with the pitch kept and none when it moves.
-  `ROBUSTNESS.md` has the table.
+  `docs/ROBUSTNESS.md` has the table.
+- `USAGE.md`, `BENCHMARKS.md` and `ROBUSTNESS.md` moved to `docs/`.
+  `BREAKING-PROPOSALS.md` is gone; what was still open in it is in #160.
 
 ## [0.4.9] - 2026-12-27
 

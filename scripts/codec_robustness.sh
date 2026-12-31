@@ -60,7 +60,7 @@ done
 if [[ $MISSING -gt 0 ]]; then
     echo ""
     fail "$MISSING required test asset(s) missing."
-    echo "  See tests/assets/CREDITS.md and ROBUSTNESS.md for how to obtain them."
+    echo "  See tests/assets/CREDITS.md and docs/ROBUSTNESS.md for how to obtain them."
     exit 1
 fi
 
@@ -135,13 +135,13 @@ fi
 echo ""
 echo -e "${BOLD}───────────────────────────────────────────────────────────────${NC}"
 echo ""
-echo "Published thresholds (ROBUSTNESS.md):"
+echo "Published thresholds (docs/ROBUSTNESS.md):"
 echo "  Wang    ≥ 0.25 Jaccard   (lossy codecs)"
 echo "  Panako  ≥ 0.20 Jaccard   (lossy codecs)"
 echo "  Haitsma ≥ 0.75 bit-sim   (lossy codecs)"
 echo "  Cross-track    < 0.05    (different songs)"
 echo ""
-echo "Full methodology: ROBUSTNESS.md"
+echo "Full methodology: docs/ROBUSTNESS.md"
 echo "Raw test files:   tests/codec_roundtrip.rs, tests/codec_extended.rs"
 
 exit "$TEST_STATUS"

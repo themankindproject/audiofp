@@ -195,7 +195,7 @@ plus flush after warmup).
 
 ## Documentation
 
-For complete API reference and usage examples, see [USAGE.md](USAGE.md).
+For complete API reference and usage examples, see [USAGE.md](docs/USAGE.md).
 
 ## Performance
 
@@ -263,7 +263,7 @@ cargo bench -p audiofp-benches --bench extract -- --save-baseline main   # save 
   > In practice, 5–10 matching hashes suffice for confident identification.
 
 - **Two-track discrimination verified** — different songs produce <0.1% hash overlap (random collision floor), while the same song across codecs produces 25–80% overlap.
-- **Tests** include adversarial stress tests, real-audio E2E across 6 codecs, and property-based streaming/offline parity checks. See [ROBUSTNESS.md](ROBUSTNESS.md) for full methodology.
+- **Tests** include adversarial stress tests, real-audio E2E across 6 codecs, and property-based streaming/offline parity checks. See [ROBUSTNESS.md](docs/ROBUSTNESS.md) for full methodology.
 
 ## Comparison with Alternatives
 
@@ -283,7 +283,7 @@ cargo bench -p audiofp-benches --bench extract -- --save-baseline main   # save 
 | In-memory matcher (Wang/Haitsma) | Yes | No | Yes (Dejavu) |
 
 Measured head-to-head on a shared corpus (overlap, 1:N identification,
-latency): [BENCHMARKS.md](BENCHMARKS.md).
+latency): [BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Security
 

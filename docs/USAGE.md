@@ -2638,7 +2638,7 @@ fn fingerprint_here(samples: &[f32]) -> audiofp::Result<audiofp::classical::Wang
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](../LICENSE).
 
 ## Examples
 
@@ -2658,5 +2658,5 @@ Runnable starters under `examples/`:
 - [Crates.io](https://crates.io/crates/audiofp)
 - [Documentation](https://docs.rs/audiofp)
 - [Repository](https://github.com/themankindproject/audiofp)
-- [Changelog](CHANGELOG.md)
+- [Changelog](../CHANGELOG.md)
 - [ROBUSTNESS.md](ROBUSTNESS.md) — measured cross-codec/noise margins

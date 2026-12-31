@@ -4,7 +4,7 @@
 //! score/prominence/BER distributions for same-track cross-codec pairs
 //! (should match) and cross-track pairs (should not match). The output is
 //! the data behind the "Recommended thresholds" section of
-//! `ROBUSTNESS.md`.
+//! `docs/ROBUSTNESS.md`.
 //!
 //! Run with:
 //!

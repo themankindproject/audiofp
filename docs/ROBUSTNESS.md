@@ -49,7 +49,7 @@ done
 All test audio is licensed under **Creative Commons Attribution 3.0** (CC-BY 3.0).
 Attribution: "Music by Kevin MacLeod (incompetech.com), licensed under CC-BY 3.0."
 
-Full credits are in [`tests/assets/CREDITS.md`](tests/assets/CREDITS.md).
+Full credits are in [`tests/assets/CREDITS.md`](../tests/assets/CREDITS.md).
 
 ## Methodology
 
@@ -123,7 +123,7 @@ cargo test --all-features -- --nocapture 2>&1 | grep -E "(Jaccard|bit-sim|overla
 Issue #104 — matcher threshold defaults are calibrated against the full
 real-audio catalog (17 tracks, 29 files, same-track cross-codec pairs vs
 cross-track pairs). The sweep lives in
-[`tests/threshold_calibration.rs`](tests/threshold_calibration.rs):
+[`tests/threshold_calibration.rs`](../tests/threshold_calibration.rs):
 
 ```bash
 # Print the score/prominence distribution table
@@ -145,7 +145,7 @@ tuned to the corpus edge — they sit a wide margin from the first FP/FN.
 
 ### Speed and tempo changes
 
-[`tests/speed.rs`](tests/speed.rs) plays a 10 s clip of each of the 17 catalog
+[`tests/speed.rs`](../tests/speed.rs) plays a 10 s clip of each of the 17 catalog
 tracks slower and faster and matches it against the full track, with the default
 settings. *Speed* moves the pitch along, as on a record; *tempo* keeps it. The
 table gives how many of the 17 clips are found, at the right place:
@@ -231,7 +231,7 @@ Recalibration recipe (custom catalogs — skewed genres, dense remixes):
 
 ### Helper Script
 
-A convenience script is provided at [`scripts/codec_robustness.sh`](scripts/codec_robustness.sh):
+A convenience script is provided at [`scripts/codec_robustness.sh`](../scripts/codec_robustness.sh):
 
 ```bash
 ./scripts/codec_robustness.sh
