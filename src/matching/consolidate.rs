@@ -7,6 +7,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use wide::f64x4;
+
 /// Hard cap on the votes one match may gather: the **total** across all
 /// references for [`WangIndex::query`](super::WangIndex::query),
 /// [`PanakoIndex::query`](super::PanakoIndex::query) and
@@ -52,57 +54,221 @@ pub(crate) struct ScaleGrid {
     min: f64,
     max: f64,
     per_bin: f64,
+    /// `1 / per_bin`.
+    bins_per_unit: f64,
     last_bin: f64,
+}
+
+/// Four hits for [`ScaleGrid::vote`], in frames: how far the query's anchor is
+/// from the middle of its window, the query's span, the reference's anchor and
+/// the reference's span. A hit with an empty span does not vote.
+#[derive(Default)]
+pub(crate) struct Spans(pub(crate) [[f64; 4]; 4]);
+
+/// What [`ScaleGrid::vote`] makes of them.
+pub(crate) struct Cells {
+    pub(crate) bins: [u32; 4],
+    pub(crate) offsets: [i64; 4],
+    pub(crate) votes: [bool; 4],
 }
 
 impl ScaleGrid {
     /// The grid of a normalized config (see `panako::normalize_config`).
     pub(crate) fn new(cfg: &super::PanakoMatchConfig) -> Self {
         let (min, max) = (cfg.scale_min as f64, cfg.scale_max as f64);
+        let per_bin = (max - min) / cfg.scale_bins as f64;
         Self {
             min,
             max,
-            per_bin: (max - min) / cfg.scale_bins as f64,
+            per_bin,
+            bins_per_unit: 1.0 / per_bin,
             last_bin: (cfg.scale_bins - 1) as f64,
         }
     }
 
-    /// The accumulator cell `(scale_bin, offset)` that a query triplet and a
-    /// reference triplet with the same hash vote for. Each triplet is given
-    /// as its `(t_anchor, t_c)`. `None` when a span is empty or the scale
-    /// between the two falls outside the grid.
+    /// The accumulator cells that four hits vote for, and whether they vote at
+    /// all: not when a span is empty or the scale between the two falls outside
+    /// the grid. Without a branch, since that is as good as random.
     ///
     /// The local scale is `s = ref_span / query_span` and the offset is
-    /// the `b` of `t_ref = s·t_query + b`, at 1-frame granularity. (Binning
+    /// the `b` of `t_ref = s·(t_query − middle) + b`, at 1-frame granularity:
+    /// the reference frame that query frame `middle` lines up with. (Binning
     /// offsets `tol` frames wide would turn the ±`tol`-bin consolidation
     /// into a ±`tol`² frame window and quantize the reported offset.)
     #[inline]
-    pub(crate) fn vote(&self, query: (u32, u32), reference: (u32, u32)) -> Option<(u32, i64)> {
-        // `PanakoHash` documents `t_anchor < t_b <= t_c`, but its fields are
-        // `pub` and the type is `Pod`, so a malformed triplet can be built
-        // in safe Rust and arrives verbatim through `from_bytes`.
-        // Saturating keeps this total; an empty span carries no scale.
-        let q_span = query.1.saturating_sub(query.0);
-        let r_span = reference.1.saturating_sub(reference.0);
-        if q_span == 0 || r_span == 0 {
-            return None;
-        }
-        let s = r_span as f64 / q_span as f64;
+    pub(crate) fn vote(&self, hits: &Spans) -> Cells {
+        // Added and taken away again, this leaves no room for a fraction.
+        const ROUND: f64x4 = f64x4::splat(6_755_399_441_055_744.0);
+        let [query_from_middle, query_span, ref_anchor, ref_span] = hits.0.map(f64x4::from);
+        let s = ref_span / query_span;
         // Half a bin of slack, so a scale at the grid edge still votes
         // into the boundary bin.
         let slack = self.per_bin * 0.5;
-        if s < self.min - slack || s > self.max + slack {
-            return None;
+        let votes = query_span.simd_gt(f64x4::ZERO)
+            & ref_span.simd_gt(f64x4::ZERO)
+            & s.simd_ge(f64x4::splat(self.min - slack))
+            & s.simd_le(f64x4::splat(self.max + slack));
+        let bin = (s - f64x4::splat(self.min)) * f64x4::splat(self.bins_per_unit);
+        let offset = ref_anchor - s * query_from_middle;
+        Cells {
+            bins: bin
+                .to_array()
+                .map(|bin| bin.clamp(0.0, self.last_bin) as u32),
+            offsets: ((offset + ROUND) - ROUND).to_array().map(|b| b as i64),
+            votes: (votes & f64x4::ONE).to_array().map(|vote| vote != 0.0),
         }
-        let b = reference.0 as f64 - s * query.0 as f64;
-        let s_bin = ((s - self.min) / self.per_bin).clamp(0.0, self.last_bin) as u32;
-        Some((s_bin, libm::round(b) as i64))
+    }
+
+    /// Whether `scale` is in the grid, or less than a bin outside it.
+    pub(crate) fn contains(&self, scale: f64) -> bool {
+        scale > self.min - self.per_bin && scale < self.max + self.per_bin
     }
 
     /// The scale at the centre of `s_bin`.
     #[inline]
     pub(crate) fn centre(&self, s_bin: u32) -> f64 {
         self.min + (s_bin as f64 + 0.5) * self.per_bin
+    }
+}
+
+/// The fewest votes in one peak that can still be a match: `min_votes`, or
+/// what `min_score` asks for if that is more, since a score is at most
+/// `peak votes / query hashes`.
+pub(crate) fn votes_needed(min_votes: u32, min_score: f32, query_hashes: usize) -> u32 {
+    // Rounded down by more than the `f32` division of the real check can be
+    // off. The cast sends NaN and negative values to 0.
+    let by_score = f64::from(min_score) * query_hashes as f64 * (1.0 - 1e-6);
+    min_votes.max(libm::ceil(by_score) as u32)
+}
+
+/// A cheap look at whether enough offsets lie close together to be a match.
+#[derive(Default)]
+pub(crate) struct Crowding {
+    table: Vec<u8>,
+}
+
+impl Crowding {
+    /// `false` if no `needed` of the `offsets` lie within `2 · tol + 1` frames.
+    /// `true` means nothing: it may still be so.
+    ///
+    /// The hits a reference has by chance are scattered over all offsets, and
+    /// this turns it away without sorting them. Offsets fall into buckets at
+    /// least as wide as the window, so the ones in any window lie in two
+    /// adjacent buckets. Buckets share counters, which can only make a count too
+    /// high, and counters stop at 255.
+    pub(crate) fn reaches(
+        &mut self,
+        needed: u32,
+        tol: i64,
+        offsets: impl ExactSizeIterator<Item = i64> + Clone,
+    ) -> bool {
+        let buckets = self.count(tol, offsets.clone());
+        offsets
+            .map(|offset| self.around(buckets, offset))
+            .any(|n| n >= needed.min(255))
+    }
+
+    /// Drop the `votes` that have fewer than `needed` around them. Any `needed`
+    /// within `2 · tol + 1` frames all stay, and few others do.
+    pub(crate) fn keep<T: Copy>(
+        &mut self,
+        votes: &mut Vec<T>,
+        needed: u32,
+        tol: i64,
+        offset: impl Fn(&T) -> i64,
+    ) {
+        let buckets = self.count(tol, votes.iter().map(&offset));
+        // `retain` would take a branch for each, and guess many of them wrong.
+        let needed = needed.min(255);
+        let mut kept = 0;
+        for i in 0..votes.len() {
+            let vote = votes[i];
+            votes[kept] = vote;
+            kept += usize::from(self.around(buckets, offset(&vote)) >= needed);
+        }
+        votes.truncate(kept);
+    }
+
+    fn count(&mut self, tol: i64, offsets: impl ExactSizeIterator<Item = i64>) -> Buckets {
+        let width = (2 * tol + 1).unsigned_abs().next_power_of_two();
+        let n = (offsets.len() * 4).next_power_of_two().clamp(64, 1 << 24);
+        let buckets = Buckets {
+            bits: width.trailing_zeros(),
+            mask: n - 1,
+        };
+        self.table.clear();
+        self.table.resize(n, 0);
+        for offset in offsets {
+            let count = &mut self.table[buckets.of(offset)];
+            *count = count.saturating_add(1);
+        }
+        buckets
+    }
+
+    /// At least the offsets counted in any window that holds `offset`.
+    #[inline]
+    fn around(&self, buckets: Buckets, offset: i64) -> u32 {
+        let at = buckets.of(offset);
+        let count = |at: usize| u32::from(self.table[at & buckets.mask]);
+        count(at) + count(at.wrapping_sub(1)).max(count(at + 1))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Buckets {
+    bits: u32,
+    mask: usize,
+}
+
+impl Buckets {
+    #[inline]
+    fn of(self, offset: i64) -> usize {
+        (offset >> self.bits) as usize & self.mask
+    }
+}
+
+/// A quarter second. The peaks of one drum hit fall into neighbouring frames,
+/// and all count as one moment.
+const MOMENT_FRAMES: u32 = 16;
+
+/// How many different moments `frames` cover. Sorts `frames` and removes
+/// repeats.
+pub(crate) fn distinct_moments(frames: &mut Vec<u32>) -> u32 {
+    for frame in frames.iter_mut() {
+        *frame /= MOMENT_FRAMES;
+    }
+    frames.sort_unstable();
+    frames.dedup();
+    frames.len() as u32
+}
+
+/// [`distinct_moments`] of frames that come one by one, and in order as far as
+/// anyone knows: those of an extracted fingerprint do.
+#[derive(Default)]
+pub(crate) struct MomentCount {
+    n: u32,
+    last: u32,
+    out_of_order: bool,
+}
+
+impl MomentCount {
+    #[inline]
+    pub(crate) fn add(&mut self, frame: u32) {
+        let moment = frame / MOMENT_FRAMES;
+        if self.n == 0 || moment != self.last {
+            self.out_of_order |= self.n > 0 && moment < self.last;
+            self.n += 1;
+            self.last = moment;
+        }
+    }
+
+    /// The count. `again` gives all frames once more if they were not in order.
+    pub(crate) fn finish(self, again: impl FnOnce() -> Vec<u32>) -> u32 {
+        if self.out_of_order {
+            distinct_moments(&mut again())
+        } else {
+            self.n
+        }
     }
 }
 
@@ -331,43 +497,6 @@ pub(crate) fn panako_hough_peak(
     (peak_votes, peak_idx)
 }
 
-/// Panako prominence: `peak / (mean_background + 1)` on the consolidated
-/// accumulator, where the background is every occupied bin **outside the
-/// peak's reach** — more than 2 scale bins or more than `2·tol` frames
-/// from it.
-///
-/// A bin inside that window shares votes with the peak through
-/// consolidation (both neighbourhoods cover the same raw bins). Counting
-/// those as background — as the generic [`compute_prominence`] over every
-/// occupied bin did — made a clean sparse match measure its own spread:
-/// 20 jittered triplets with no noise scored 0.95, under the default
-/// `min_prominence` of 5, while the same evidence passed `WangMatcher`.
-///
-/// [`compute_prominence`]: super::compute_prominence
-#[must_use]
-pub(crate) fn panako_prominence(
-    bin_vec: &[((u32, i64), u32)],
-    consolidated: &[u32],
-    peak_idx: usize,
-    tol: i64,
-) -> f32 {
-    let peak = consolidated[peak_idx] as f32;
-    if peak == 0.0 {
-        return 0.0;
-    }
-    let ((s_bin, off_key), _) = bin_vec[peak_idx];
-    let reach = tol.saturating_mul(2);
-    let (mut sum, mut n) = (0u64, 0u64);
-    for (&((s, o), _), &c) in bin_vec.iter().zip(consolidated) {
-        if s.abs_diff(s_bin) > 2 || o.abs_diff(off_key) > reach as u64 {
-            sum += u64::from(c);
-            n += 1;
-        }
-    }
-    let mean_rest = if n > 0 { sum as f32 / n as f32 } else { 0.0 };
-    peak / (mean_rest + 1.0)
-}
-
 /// Reported offset for the Panako peak at `bin_vec[peak_idx]`: the
 /// [`mode_offset`] of its consolidation neighbourhood (±1 scale bin,
 /// ±`tol` frames), with votes at one offset summed across scale bins.
@@ -405,12 +534,8 @@ pub(crate) fn panako_peak_offset(
 /// without the map.
 pub(crate) fn count_sorted<K: Copy + PartialEq>(sorted: &[K], out: &mut Vec<(K, u32)>) {
     out.clear();
-    for &k in sorted {
-        match out.last_mut() {
-            Some((last, n)) if *last == k => *n += 1,
-            _ => out.push((k, 1)),
-        }
-    }
+    let runs = sorted.chunk_by(|a, b| a == b);
+    out.extend(runs.map(|run| (run[0], run.len() as u32)));
 }
 
 /// `(scale_bin, start, end)` row bounds for a `bin_vec` sorted by
@@ -460,6 +585,163 @@ pub(crate) fn panako_neighborhood_sum_naive(
 mod tests {
     use super::*;
     use alloc::vec;
+
+    /// Four at a time, and it is still what the formulas say.
+    #[test]
+    fn votes_are_where_the_spans_put_them() {
+        let cfg = crate::matching::PanakoMatchConfig::default();
+        let grid = ScaleGrid::new(&cfg);
+        let mut x: u32 = 0xBEEF;
+        let mut next = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            f64::from(x % n)
+        };
+        let mut n_votes = 0;
+        for _ in 0..20_000 {
+            let hits: [[f64; 4]; 4] =
+                core::array::from_fn(|_| [next(641) - 320.0, next(90), next(1 << 20), next(90)]);
+            let spans = Spans(core::array::from_fn(|what| hits.map(|hit| hit[what])));
+            let cells = grid.vote(&spans);
+            for (i, [from_middle, query_span, anchor, ref_span]) in hits.into_iter().enumerate() {
+                let s = ref_span / query_span;
+                let slack = grid.per_bin / 2.0;
+                let in_grid = (grid.min - slack..=grid.max + slack).contains(&s);
+                let votes = query_span > 0.0 && ref_span > 0.0 && in_grid;
+                assert_eq!(cells.votes[i], votes, "{:?}", hits[i]);
+                if votes {
+                    n_votes += 1;
+                    let offset = libm::rint(anchor - s * from_middle) as i64;
+                    assert_eq!(cells.offsets[i], offset, "{:?}", hits[i]);
+                    let centre = grid.centre(cells.bins[i]);
+                    assert!((s - centre).abs() <= grid.per_bin * 1.001, "{:?}", hits[i]);
+                }
+            }
+        }
+        assert!(n_votes > 5_000);
+    }
+
+    /// Whether `needed` of the sorted `offsets` lie in one window.
+    fn has_full_window(offsets: &[i64], needed: u32, tol: i64) -> bool {
+        offsets
+            .windows(needed as usize)
+            .any(|w| w[w.len() - 1] - w[0] <= 2 * tol)
+    }
+
+    /// Enough offsets in one window are always noticed, wherever the window
+    /// lies against the buckets, and all of them kept. Of the rest, most are
+    /// turned away.
+    #[test]
+    fn crowding_never_misses_a_full_window() {
+        let mut x: u32 = 0x5EED;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let mut crowding = Crowding::default();
+        let (mut turned_away, mut full, mut empty, mut kept_all) = (0, 0, 0, 0);
+        for round in 0..6_000 {
+            let tol = i64::from(next() % 6);
+            let needed = 2 + next() % if round % 8 == 0 { 400 } else { 20 };
+            let mut offsets: Vec<i64> = (0..50)
+                .map(|_| i64::from(next() % 90_000) - 40_000)
+                .collect();
+            if round % 2 == 0 {
+                let at = i64::from(next() % 90_000) - 40_000;
+                for _ in 0..needed - next() % 2 {
+                    offsets.push(at + i64::from(next()) % (2 * tol + 1));
+                }
+            }
+            let reaches = crowding.reaches(needed, tol, offsets.iter().copied());
+            let mut kept = offsets.clone();
+            crowding.keep(&mut kept, needed, tol, |&offset| offset);
+            assert_eq!(kept.is_empty(), !reaches);
+            let mut rest = offsets.iter();
+            assert!(kept.iter().all(|k| rest.any(|o| o == k)), "out of order");
+            kept_all += usize::from(kept.len() == offsets.len());
+
+            offsets.sort_unstable();
+            kept.sort_unstable();
+            if has_full_window(&offsets, needed, tol) {
+                assert!(reaches, "round {round}");
+                assert!(has_full_window(&kept, needed, tol), "round {round}");
+                full += 1;
+            } else {
+                empty += 1;
+                turned_away += usize::from(!reaches);
+            }
+        }
+        assert!(
+            full > 1_500 && turned_away * 10 > empty * 7,
+            "{full}, {turned_away} of {empty}"
+        );
+        assert!(kept_all < 60, "{kept_all}");
+    }
+
+    #[test]
+    fn moments_are_counted_in_any_order() {
+        let count = |frames: &[u32]| {
+            let mut moments = MomentCount::default();
+            frames.iter().for_each(|&frame| moments.add(frame));
+            let counted = moments.finish(|| frames.to_vec());
+            assert_eq!(
+                counted,
+                distinct_moments(&mut frames.to_vec()),
+                "{frames:?}"
+            );
+            counted
+        };
+        assert_eq!(count(&[]), 0);
+        assert_eq!(count(&[0, 3, 15]), 1);
+        assert_eq!(count(&[0, 16, 31, 32, 900]), 4);
+        assert_eq!(count(&[900, 16, 901, 17, 16]), 2);
+        assert_eq!(count(&[40, 0, 40]), 2);
+    }
+
+    #[test]
+    fn votes_needed_never_asks_for_more_than_the_score_check_does() {
+        for q in [1_usize, 3, 7, 66, 1_000, 3_501, 72_000] {
+            for min_score in [0.0_f32, 0.01, 0.1, 0.15, 1.0 / 3.0, 0.5, 0.999, 1.0] {
+                let needed = votes_needed(0, min_score, q);
+                for votes in needed.saturating_sub(3)..needed {
+                    let score = crate::matching::clamp_score(votes as f32 / q as f32);
+                    assert!(score < min_score, "{votes} of {q} reach {min_score}");
+                }
+            }
+        }
+        assert_eq!(votes_needed(5, 0.15, 10), 5);
+        assert_eq!(votes_needed(5, 0.15, 100), 15);
+        assert_eq!(votes_needed(5, -1.0, 100), 5);
+        assert_eq!(votes_needed(5, f32::NAN, 100), 5);
+    }
+
+    /// Only `WangIndex::query` clamped its vote list; the other two grew
+    /// theirs with plain `push`, which doubles a list filling up just under
+    /// the cap to nearly twice it. All three now go through `push_capped`.
+    #[test]
+    fn push_capped_never_reserves_past_the_cap() {
+        for cap in [1_usize, 3, 4, 5, 100, 1_000] {
+            let mut votes: Vec<u64> = Vec::new();
+            let mut accepted = 0;
+            for vote in 0..cap as u64 + 10 {
+                accepted += usize::from(push_capped(&mut votes, vote, cap));
+                assert!(votes.capacity() <= cap, "cap {cap}: {}", votes.capacity());
+            }
+            assert_eq!(accepted, cap);
+            assert!(votes.iter().copied().eq(0..cap as u64));
+        }
+
+        // A pre-sized list that fills up just under the cap.
+        let mut votes: Vec<u64> = Vec::with_capacity(90);
+        for vote in 0..200 {
+            push_capped(&mut votes, vote, 100);
+        }
+        assert_eq!(votes.len(), 100);
+        assert!(votes.capacity() <= 100, "{}", votes.capacity());
+    }
 
     #[test]
     fn panako_neighborhood_efficient_matches_naive() {

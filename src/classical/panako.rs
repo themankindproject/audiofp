@@ -5,19 +5,26 @@
 //! over *triplets* `(a, b, c)` rather than pairs. The third peak gives a
 //! ratio of times `β` that does not depend on tempo.
 //!
-//! The frequency differences in the hash do depend on pitch, and are hashed
-//! exactly: real tracks played 2 % faster, pitch included, do not match
-//! today (pinned by `tests/degradation.rs`).
+//! Frequencies enter as ratios, on a logarithmic scale. Playing a recording
+//! faster multiplies every frequency by the same factor and leaves the ratios
+//! alone, so the hash stands a speed change that moves the pitch as well as
+//! a tempo change that does not (`tests/speed.rs` measures both on real
+//! tracks). Peak positions are interpolated between FFT bins and frames first:
+//! at the low end of the spectrum one bin is a tenth of an octave.
 //!
-//! Hash layout (this crate's `panako-v2`), high to low bit:
+//! Hash layout (this crate's `panako-v3`), high to low bit:
 //! ```text
-//! [31..30]  sign       (2 bits, sign of Δf_ab and Δf_bc)
-//! [29..28]  mag_order  (2 bits, which of {a, b, c} has the largest magnitude)
-//! [27..23]  β          (5 bits, round((t_c - t_b) / (t_c - t_a) · 31))
-//! [22..15]  Δf_ab      (8 bits, signed, clamped to ±127)
-//! [14.. 7]  Δf_bc      (8 bits, signed, clamped to ±127)
-//! [ 6.. 0]  reserved   (7 bits, zero)
+//! [31..23]  f_b / f_a  (9 bits, round(48 · log2), clamped to ±255, + 256)
+//! [22..14]  f_c / f_b  (9 bits, the same)
+//! [13.. 9]  β          (5 bits, round(23 · (t_c - t_b) / (t_c - t_a)), 0 to 23)
+//! [ 8.. 7]  mag_order  (2 bits, which of {a, b, c} has the largest magnitude)
+//! [ 6.. 3]  band       (4 bits, floor(2 · log2 f_a) mod 16, f_a in bins)
+//! [ 2.. 0]  reserved   (3 bits, zero)
 //! ```
+//!
+//! `band` is the half octave the anchor lies in. It does depend on pitch, but
+//! coarsely: a 5 % change moves one anchor in seven into the next half octave,
+//! and in return a hash is shared by far fewer unrelated triplets.
 //!
 //! ## Relationship to Panako (Six 2014, Six 2021)
 //!
@@ -40,22 +47,16 @@
 //!    the DSP stack. A CQT front-end is tracked under `future.md` §1.3.
 //! 2. **Time-ratio resolution.** Six 2021 quantises the ratio
 //!    `(t2 − t1) / (t3 − t1)` to 8 bits; this crate stores `β =
-//!    (t_c − t_b) / (t_c − t_a)` to 5 bits and leaves the remaining
-//!    bits reserved. As a result, this crate's hashes are *not*
-//!    drop-in compatible with a Six-format Panako database — they share
-//!    the invariance *principle* but not the bit layout.
-//! 3. **Frequency differences.** Six quantises unsigned `|Δf|`; this
-//!    crate uses signed `Δf` clamped to ±127 to fit the 8-bit slot and
-//!    signs are packed into the top 2 bits.
-//! 4. **No coarse band indices.** Six's 32-bit layout also stores
-//!    4-bit coarse band indices for the anchor and second target; this
-//!    crate uses the 4 bits for `sign` and `mag_order` instead.
-//!
-//! Robustness claims (e.g. "±10 % speed / ±200 cents pitch") are
-//! matcher-side properties in the Panako papers and depend on the
-//! downstream alignment procedure. This crate only guarantees
-//! deterministic, codec-tolerant hashes; callers are responsible for
-//! the matching logic.
+//!    (t_c − t_b) / (t_c − t_a)` in 24 steps. As a result, this crate's
+//!    hashes are *not* drop-in compatible with a Six-format Panako
+//!    database — they share the invariance *principle* but not the bit
+//!    layout.
+//! 3. **Frequency differences.** On the logarithmic axis of a Constant-Q
+//!    transform a difference is a ratio already. Here the logarithm is
+//!    taken of the interpolated FFT bin.
+//! 4. **One coarse band.** Six's 32-bit layout stores coarse band indices
+//!    for the anchor and the second target; this crate stores the anchor's,
+//!    and `mag_order`.
 //!
 //! # Patent status
 //!
@@ -69,28 +70,29 @@
 
 use alloc::vec::Vec;
 
+use wide::f32x8;
+
 use crate::classical::landmark_common::{
     FRAMES_PER_SEC, FrontEnd, HOP, LOG_FLOOR_POWER, MIN_SAMPLES, N_FFT, PEAK_NEIGHBOURHOOD, SR,
     check_peaks, lookahead_frames, peak_cfg,
 };
 use crate::classical::stream;
 use crate::dsp::peaks::Peak;
+use crate::dsp::simd::log2_lanes;
 use crate::{AfpError, Fingerprinter, Result, SampleRate, StreamingFingerprinter, TimestampMs};
 
 /// One anchor-target-target triplet packed into a 32-bit hash plus the
-/// three STFT frame indices.
+/// STFT frame indices of its first and last peak.
 ///
 /// The type is `#[repr(C)]` and implements [`bytemuck::Pod`], enabling
-/// zero-copy persistence (mmap, flat files) and C FFI. Layout is four
-/// native-endian `u32` fields (16 bytes total, no padding).
+/// zero-copy persistence (mmap, flat files) and C FFI. Layout is three
+/// native-endian `u32` fields (12 bytes total, no padding).
 ///
 /// # Frame index invariants
 ///
-/// `t_anchor < t_b <= t_c` — the anchor is always the earliest peak,
-/// `t_b` is the nearer target, and `t_c` is the farther one (two targets
-/// can share a frame, so `t_b == t_c` occurs). The hash
-/// field encodes a ratio `β = (t_c − t_b) / (t_c − t_a)` that does not
-/// depend on tempo.
+/// `t_anchor < t_c` — the anchor is the earliest peak of the triplet and
+/// `t_c` belongs to the farther target. The time of the nearer target only
+/// matters relative to these two, and that ratio is in the hash.
 ///
 /// See the module-level doc for the full 32-bit hash layout.
 #[repr(C)]
@@ -100,9 +102,7 @@ pub struct PanakoHash {
     pub hash: u32,
     /// STFT frame index of the anchor peak (earliest of the three).
     pub t_anchor: u32,
-    /// STFT frame index of the nearer target (`t_anchor < t_b <= t_c`).
-    pub t_b: u32,
-    /// STFT frame index of the farther target (`t_b <= t_c`).
+    /// STFT frame index of the farther target (`t_anchor < t_c`).
     pub t_c: u32,
 }
 
@@ -110,20 +110,20 @@ pub struct PanakoHash {
 ///
 /// # Ordering invariant
 ///
-/// `hashes` is sorted by `(t_anchor, t_b, t_c, hash)`. Consumers may
+/// `hashes` is sorted by `(t_anchor, t_c, hash)`. Consumers may
 /// rely on this for binary search or merge-join during matching.
 ///
 /// # Typical output size
 ///
 /// At default config (`fan_out = 5`, `peaks_per_sec = 30`) the hard cap
 /// is **150 hashes per second** (`30 anchors/s × 5 triplets`), i.e.
-/// ≤ 2.4 KB/s (`150 × 16 bytes`); dense audio approaches that ceiling
+/// ≤ 1.8 KB/s (`150 × 12 bytes`); dense audio approaches that ceiling
 /// while typical music lands lower. Silence produces zero hashes.
 #[derive(Clone, Debug)]
 pub struct PanakoFingerprint {
-    /// Hashes sorted by `(t_anchor, t_b, t_c, hash)`.
+    /// Hashes sorted by `(t_anchor, t_c, hash)`.
     pub hashes: Vec<PanakoHash>,
-    /// Frame rate of the underlying STFT — always 62.5 for `panako-v2`.
+    /// Frame rate of the underlying STFT — always 62.5 for `panako-v3`.
     pub frames_per_sec: f32,
 }
 
@@ -336,7 +336,7 @@ impl Fingerprinter for Panako {
     type Config = PanakoConfig;
 
     fn name(&self) -> &'static str {
-        "panako-v2"
+        "panako-v3"
     }
 
     fn config(&self) -> &Self::Config {
@@ -513,7 +513,6 @@ fn build_triplet_hashes(peaks: &[Peak], cfg: &PanakoConfig) -> Result<Vec<Panako
             hashes.push(PanakoHash {
                 hash,
                 t_anchor: anchor.t_frame,
-                t_b: b.t_frame,
                 t_c: c.t_frame,
             });
         }
@@ -528,21 +527,41 @@ fn build_triplet_hashes(peaks: &[Peak], cfg: &PanakoConfig) -> Result<Vec<Panako
         });
     }
     // Stable, deterministic ordering for round-trip and golden tests.
-    hashes.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
+    hashes.sort_unstable_by_key(|h| (h.t_anchor, h.t_c, h.hash));
     Ok(hashes)
 }
 
-/// Pack one anchor-b-c triplet into a 32-bit hash.
+/// Steps per octave of a frequency ratio. One step is 1.45 %.
+const RATIO_STEPS: f32 = 48.0;
+/// Largest value of the time ratio `β`.
+const BETA_STEPS: f32 = 23.0;
+/// Anchor bands per octave.
+const BANDS_PER_OCTAVE: f32 = 2.0;
+
+/// Pack one anchor-b-c triplet into a 32-bit hash (layout in the module docs).
 #[inline]
 fn pack_triplet(a: &Peak, b: &Peak, c: &Peak) -> u32 {
-    let f_a = a.f_bin as i32;
-    let f_b = b.f_bin as i32;
-    let f_c = c.f_bin as i32;
+    // The crate's own logarithm: the same bits on every target.
+    let mut bins = [1.0_f32; 8];
+    for (bin, peak) in bins.iter_mut().zip([a, b, c]) {
+        // Bin 0 has no logarithm; half a bin is as low as a position gets.
+        *bin = peak.bin_position().max(0.5);
+    }
+    let [log_a, log_b, log_c, ..] = log2_lanes(f32x8::from(bins)).to_array();
 
-    let df_ab = (f_b - f_a).clamp(-127, 127);
-    let df_bc = (f_c - f_b).clamp(-127, 127);
+    let ratio = |from: f32, to: f32| {
+        let steps = libm::roundf((to - from) * RATIO_STEPS);
+        ((steps as i32).clamp(-255, 255) + 256) as u32
+    };
 
-    let sign: u32 = ((f_b >= f_a) as u32) | (((f_c >= f_b) as u32) << 1);
+    // Whole frames are subtracted first, so that a peak late in a long
+    // recording loses no precision.
+    let between = |from: &Peak, to: &Peak| {
+        let fraction = i16::from(to.t_frac) - i16::from(from.t_frac);
+        (to.t_frame - from.t_frame) as f32 + f32::from(fraction) / 256.0
+    };
+    let beta = between(b, c) / between(a, c).max(1.0) * BETA_STEPS;
+    let beta = libm::roundf(beta).clamp(0.0, BETA_STEPS) as u32;
 
     let mag_order: u32 = if a.mag >= b.mag && a.mag >= c.mag {
         0
@@ -551,20 +570,13 @@ fn pack_triplet(a: &Peak, b: &Peak, c: &Peak) -> u32 {
     } else {
         2
     };
+    let band = libm::floorf(log_a * BANDS_PER_OCTAVE) as i32 as u32 & 0xF;
 
-    let dt_ac = (c.t_frame - a.t_frame).max(1) as f32;
-    let dt_bc = (c.t_frame - b.t_frame) as f32;
-    // Round without libm: (x + 0.5) as i32 ≡ roundf(x) as i32 for x ≥ 0.
-    let beta = ((dt_bc / dt_ac * 31.0 + 0.5) as i32).clamp(0, 31) as u32;
-
-    let dab_u = (df_ab as i8 as u8) as u32;
-    let dbc_u = (df_bc as i8 as u8) as u32;
-
-    ((sign & 0x3) << 30)
-        | ((mag_order & 0x3) << 28)
-        | ((beta & 0x1F) << 23)
-        | ((dab_u & 0xFF) << 15)
-        | ((dbc_u & 0xFF) << 7)
+    (ratio(log_a, log_b) << 23)
+        | (ratio(log_b, log_c) << 14)
+        | (beta << 9)
+        | (mag_order << 7)
+        | (band << 3)
 }
 
 /// Streaming Panako fingerprinter.
@@ -736,7 +748,7 @@ impl StreamingPanako {
         // place by `(t_b, f_b, t_c, f_c)` — a unique key per anchor (b and
         // c are distinct peaks), so the emission order is deterministic.
         // This is a stable per-anchor order, **not** the global
-        // `(t_anchor, t_b, t_c)` order of `PanakoFingerprint` (anchors in
+        // `(t_anchor, t_c, hash)` order of `PanakoFingerprint` (anchors in
         // one frame interleave): sort the collected stream if you need
         // that. The emitted set is unchanged, so streaming↔offline
         // multiset parity holds.
@@ -749,7 +761,6 @@ impl StreamingPanako {
                 PanakoHash {
                     hash,
                     t_anchor: anchor.peak.t_frame,
-                    t_b: b.t_frame,
                     t_c: c.t_frame,
                 },
             ));
@@ -837,7 +848,7 @@ mod tests {
     const MAX_WAITING_ANCHORS: usize = 60;
 
     fn sorted(mut hashes: Vec<PanakoHash>) -> Vec<PanakoHash> {
-        hashes.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
+        hashes.sort_unstable_by_key(|h| (h.t_anchor, h.t_c, h.hash));
         hashes
     }
 
@@ -845,7 +856,8 @@ mod tests {
         let peak = |t_frame, f_bin, mag| Peak {
             t_frame,
             f_bin,
-            _pad: 0,
+            f_frac: 0,
+            t_frac: 0,
             mag,
         };
         // A triplet takes two targets.
@@ -885,243 +897,113 @@ mod tests {
             distinct.len(),
             fpr.hashes.len(),
         );
-        // Ordering invariant: sorted by (t_anchor, t_b, t_c).
-        for w in fpr.hashes.windows(2) {
-            assert!((w[0].t_anchor, w[0].t_b, w[0].t_c) <= (w[1].t_anchor, w[1].t_b, w[1].t_c));
+        assert!(fpr.hashes.is_sorted_by_key(|h| (h.t_anchor, h.t_c, h.hash)));
+    }
+
+    /// A peak at `frame` and `bin`, both given with their fraction.
+    fn peak(frame: f32, bin: f32, mag: f32) -> Peak {
+        let split = |at: f32| {
+            let whole = libm::roundf(at);
+            (whole, ((at - whole) * 256.0) as i8)
+        };
+        let ((t_frame, t_frac), (f_bin, f_frac)) = (split(frame), split(bin));
+        Peak {
+            t_frame: t_frame as u32,
+            f_bin: f_bin as u16,
+            f_frac,
+            t_frac,
+            mag,
         }
     }
 
-    #[test]
-    fn pack_triplet_decodes_correctly() {
-        let a = Peak {
-            t_frame: 100,
-            f_bin: 50,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let b = Peak {
-            t_frame: 110,
-            f_bin: 70,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let c = Peak {
-            t_frame: 130,
-            f_bin: 60,
-            _pad: 0,
-            mag: 0.0,
-        };
+    /// `(f_b / f_a, f_c / f_b, β, mag_order, band)` of a hash, the ratios in
+    /// steps of 1/48 octave.
+    fn unpack(hash: u32) -> (i32, i32, u32, u32, u32) {
+        assert_eq!(hash & 0x7, 0, "reserved bits");
+        (
+            (hash >> 23) as i32 - 256,
+            (hash >> 14 & 0x1FF) as i32 - 256,
+            hash >> 9 & 0x1F,
+            hash >> 7 & 0x3,
+            hash >> 3 & 0xF,
+        )
+    }
 
-        let h = pack_triplet(&a, &b, &c);
-
-        let sign = (h >> 30) & 0x3;
-        let mag_order = (h >> 28) & 0x3;
-        let beta = (h >> 23) & 0x1F;
-        let dab = ((h >> 15) & 0xFF) as u8 as i8;
-        let dbc = ((h >> 7) & 0xFF) as u8 as i8;
-
-        // f_b (70) >= f_a (50) → sign bit 0 = 1.
-        // f_c (60) <  f_b (70) → sign bit 1 = 0.
-        assert_eq!(sign, 0b01);
-        // All mags equal → top1_idx = 0 (anchor wins by precedence).
-        assert_eq!(mag_order, 0);
-        // β = round((130-110)/(130-100) * 31) = round(20/30 * 31) = round(20.6) = 21.
-        assert_eq!(beta, 21);
-        assert_eq!(dab as i32, 20);
-        assert_eq!(dbc as i32, -10);
-        // Bottom 7 bits reserved.
-        assert_eq!(h & 0x7F, 0);
+    fn pack(a: Peak, b: Peak, c: Peak) -> (i32, i32, u32, u32, u32) {
+        unpack(pack_triplet(&a, &b, &c))
     }
 
     #[test]
-    fn pack_triplet_clamps_large_freq_diffs() {
-        let a = Peak {
-            t_frame: 0,
-            f_bin: 0,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let b = Peak {
-            t_frame: 5,
-            f_bin: 400,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let c = Peak {
-            t_frame: 10,
-            f_bin: 0,
-            _pad: 0,
-            mag: 0.0,
-        };
-
-        let h = pack_triplet(&a, &b, &c);
-        let dab = ((h >> 15) & 0xFF) as u8 as i8;
-        let dbc = ((h >> 7) & 0xFF) as u8 as i8;
-        assert_eq!(dab as i32, 127); // clamped
-        assert_eq!(dbc as i32, -127); // clamped
+    fn hash_fields() {
+        // An octave up, then a fifth down (7/12 octave is 28 steps).
+        let (a, b, c) = (
+            peak(100.0, 50.0, 3.0),
+            peak(110.0, 100.0, 1.0),
+            peak(130.0, 66.74, 2.0),
+        );
+        // β = round(20 / 30 · 23) = 15; log2(50) = 5.64 is in half octave 11.
+        assert_eq!(pack(a, b, c), (48, -28, 15, 0, 11));
+        // The largest of the three magnitudes; the earliest if they are equal.
+        let louder = |p: Peak| Peak { mag: 9.0, ..p };
+        assert_eq!(pack(a, louder(b), c).3, 1);
+        assert_eq!(pack(a, b, louder(c)).3, 2);
+        assert_eq!(pack(louder(a), louder(b), louder(c)).3, 0);
     }
 
     #[test]
-    fn mag_order_picks_largest_of_three() {
-        // mag_order = 1 (b largest)
-        let a = Peak {
-            t_frame: 0,
-            f_bin: 10,
-            _pad: 0,
-            mag: 1.0,
-        };
-        let b = Peak {
-            t_frame: 5,
-            f_bin: 20,
-            _pad: 0,
-            mag: 5.0,
-        };
-        let c = Peak {
-            t_frame: 10,
-            f_bin: 15,
-            _pad: 0,
-            mag: 3.0,
-        };
-        let h = pack_triplet(&a, &b, &c);
-        assert_eq!((h >> 28) & 0x3, 1);
-
-        // mag_order = 2 (c largest)
-        let a = Peak {
-            t_frame: 0,
-            f_bin: 10,
-            _pad: 0,
-            mag: 1.0,
-        };
-        let b = Peak {
-            t_frame: 5,
-            f_bin: 20,
-            _pad: 0,
-            mag: 2.0,
-        };
-        let c = Peak {
-            t_frame: 10,
-            f_bin: 15,
-            _pad: 0,
-            mag: 9.0,
-        };
-        let h = pack_triplet(&a, &b, &c);
-        assert_eq!((h >> 28) & 0x3, 2);
-
-        // mag_order = 0 (anchor largest)
-        let a = Peak {
-            t_frame: 0,
-            f_bin: 10,
-            _pad: 0,
-            mag: 9.0,
-        };
-        let b = Peak {
-            t_frame: 5,
-            f_bin: 20,
-            _pad: 0,
-            mag: 2.0,
-        };
-        let c = Peak {
-            t_frame: 10,
-            f_bin: 15,
-            _pad: 0,
-            mag: 3.0,
-        };
-        let h = pack_triplet(&a, &b, &c);
-        assert_eq!((h >> 28) & 0x3, 0);
+    fn hash_fields_stay_in_range() {
+        // DC to the top bin is more than five octaves.
+        let h = pack(
+            peak(0.0, 0.0, 0.0),
+            peak(1.0, 511.0, 0.0),
+            peak(95.0, 0.0, 0.0),
+        );
+        assert_eq!((h.0, h.1), (255, -255));
+        assert_eq!(h.2, 23, "b right after a");
+        assert_eq!(h.4, 14, "log2 of half a bin is -1: half octave -2 mod 16");
+        let late = pack(
+            peak(0.0, 9.0, 0.0),
+            peak(95.0, 9.0, 0.0),
+            peak(95.0, 12.0, 0.0),
+        );
+        assert_eq!(late.2, 0, "b and c at once");
     }
 
+    /// What the hash is for: a recording played faster or slower, pitch
+    /// included, keeps its hashes unless a value sits on the edge of a step.
     #[test]
-    fn sign_bit_combinations() {
-        // Both descending: f_b < f_a, f_c < f_b → sign = 0b00
-        let a = Peak {
-            t_frame: 0,
-            f_bin: 100,
-            _pad: 0,
-            mag: 0.0,
+    fn hash_survives_a_change_of_speed() {
+        let mut x: u32 = 0x5EED;
+        let mut next = |below: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x % (below * 16)) as f32 / 16.0
         };
-        let b = Peak {
-            t_frame: 5,
-            f_bin: 80,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let c = Peak {
-            t_frame: 10,
-            f_bin: 60,
-            _pad: 0,
-            mag: 0.0,
-        };
-        assert_eq!((pack_triplet(&a, &b, &c) >> 30) & 0x3, 0b00);
-
-        // Both ascending: f_b > f_a, f_c > f_b → sign = 0b11
-        let a = Peak {
-            t_frame: 0,
-            f_bin: 100,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let b = Peak {
-            t_frame: 5,
-            f_bin: 120,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let c = Peak {
-            t_frame: 10,
-            f_bin: 140,
-            _pad: 0,
-            mag: 0.0,
-        };
-        assert_eq!((pack_triplet(&a, &b, &c) >> 30) & 0x3, 0b11);
-    }
-
-    #[test]
-    fn beta_saturates_near_extremes() {
-        // β ≈ 31 when t_b is right after t_a (ratio (t_c - t_b)/(t_c - t_a) → 1).
-        let a = Peak {
-            t_frame: 0,
-            f_bin: 0,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let b = Peak {
-            t_frame: 1,
-            f_bin: 5,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let c = Peak {
-            t_frame: 95,
-            f_bin: 8,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let h = pack_triplet(&a, &b, &c);
-        let beta = (h >> 23) & 0x1F;
-        assert!(beta >= 30, "beta should saturate near 31, got {beta}");
-
-        // β ≈ 0 when t_b is just before t_c.
-        let a = Peak {
-            t_frame: 0,
-            f_bin: 0,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let b = Peak {
-            t_frame: 90,
-            f_bin: 5,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let c = Peak {
-            t_frame: 91,
-            f_bin: 8,
-            _pad: 0,
-            mag: 0.0,
-        };
-        let h = pack_triplet(&a, &b, &c);
-        let beta = (h >> 23) & 0x1F;
-        assert!(beta <= 1, "beta should saturate near 0, got {beta}");
+        let (mut same, mut near, mut n) = (0, 0, 0);
+        for _ in 0..2_000 {
+            let mut place = |after: f32| (after + 1.0 + next(40), 40.0 + next(300));
+            let a = place(1_000.0);
+            let b = place(a.0);
+            let c = place(b.0);
+            for speed in [0.95, 0.98, 1.02, 1.05] {
+                let at = |s: f32| {
+                    let p = |(t, f): (f32, f32), mag| peak(t / s, f * s, mag);
+                    pack(p(a, 1.0), p(b, 2.0), p(c, 3.0))
+                };
+                let (was, is) = (at(1.0), at(speed));
+                n += 1;
+                same += u32::from(was == is);
+                near += u32::from(
+                    was.0.abs_diff(is.0) <= 1
+                        && was.1.abs_diff(is.1) <= 1
+                        && was.2.abs_diff(is.2) <= 1
+                        && was.3 == is.3,
+                );
+            }
+        }
+        assert_eq!(near, n, "every value moves by a step at most");
+        assert!(same * 2 > n, "{same} of {n} unchanged");
     }
 
     // Public API contract pins. See wang.rs for motivation.
@@ -1129,7 +1011,7 @@ mod tests {
     #[test]
     fn public_api_name_and_config_match_documented_values() {
         let fp = Panako::default();
-        assert_eq!(fp.name(), "panako-v2");
+        assert_eq!(fp.name(), "panako-v3");
         assert_eq!(fp.required_sample_rate(), SampleRate::HZ_8000);
         assert_eq!(fp.min_samples(), 16_000);
         assert_eq!(fp.config().fan_out, 5);
@@ -1149,7 +1031,7 @@ mod tests {
             .unwrap()
             .hashes;
         assert!(!expected.is_empty());
-        expected.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
+        expected.sort_unstable_by_key(|h| (h.t_anchor, h.t_c, h.hash));
         for chunk in [1, 127, 1_024, samples.len()] {
             let mut stream = StreamingPanako::default();
             let mut actual = Vec::new();
@@ -1166,7 +1048,7 @@ mod tests {
                     .unwrap(),
                 0
             );
-            actual.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
+            actual.sort_unstable_by_key(|h| (h.t_anchor, h.t_c, h.hash));
             assert_eq!(actual, expected, "chunk={chunk}");
         }
     }

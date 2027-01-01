@@ -1,7 +1,10 @@
 //! Haitsma–Kalker matcher — BER sliding window + sub-fingerprint LUT.
 //!
-//! Haitsma is a dense per-frame 32-bit code; matching is
-//! **bit-error-rate (BER) minimisation** over alignments.
+//! Haitsma is a dense per-frame 32-bit code; matching looks for the alignment
+//! whose **bit error rate (BER)** lies furthest below the 0.5 of chance, in
+//! standard deviations: a rate means more the more frames it is taken over.
+//! Frames that are silent on both sides are left out, so that two clips padded
+//! with zeros do not match on the padding.
 //!
 //! # Two tiers
 //!
@@ -168,49 +171,93 @@ pub(crate) fn informative_overlap(
         && informative_frames(&reference[r_start..r_start + overlap])
 }
 
-/// Running best alignment across candidate offsets, compared by **BER**
-/// (hamming ÷ overlap-bits) — not by raw hamming.
+/// Bit pairs of `overlap` frames.
+#[inline]
+fn bits(overlap: usize) -> f64 {
+    overlap as f64 * 32.0
+}
+
+/// Standard deviation of the bit error rate of `overlap` frames lined up at
+/// random, around its mean of 0.5.
 ///
-/// The BER basis matters for the early-abort bound: candidates at
-/// different deltas have different overlap lengths, so an absolute
-/// "best hamming so far" lets a short-overlap candidate with a small
-/// raw total suppress a longer candidate with a strictly better rate
-/// (e.g. 256 frames @ 30 % BER = 2 458 bits beating 768 frames @
-/// 5 % BER on totals while losing on rate). Passing
-/// `best_ber × overlap × 32` as the abort bound keeps the prune
-/// rate-normalized: a candidate is only aborted when its *rate* can no
-/// longer beat the incumbent.
+/// It would be `0.5 / √bits` if the bits were independent. Neighbouring frames
+/// share most of their audio, and Haitsma and Kalker measured three times that.
+#[inline]
+fn chance_deviation(overlap: usize) -> f64 {
+    1.5 / libm::sqrt(bits(overlap))
+}
+
+/// Frames that are zero on both sides of the `overlap` aligned at `delta`.
+/// Digital silence gives zero frames, and two silences agree about nothing.
+fn silent_on_both_sides(query: &[u32], reference: &[u32], delta: i64, overlap: usize) -> usize {
+    let q_start = delta.min(0).unsigned_abs() as usize;
+    let r_start = delta.max(0) as usize;
+    let query = &query[q_start..q_start + overlap];
+    let reference = &reference[r_start..r_start + overlap];
+    query
+        .iter()
+        .zip(reference)
+        .map(|(&q, &r)| usize::from(q | r == 0))
+        .sum()
+}
+
+/// Running best alignment across candidate offsets, compared by how far the
+/// bit error rate (hamming ÷ overlap-bits) lies below what chance gives.
+///
+/// Short overlaps vary more, so among thousands of offsets one of them has a
+/// low rate by luck. Measured in standard deviations a longer alignment with
+/// the same rate, or a slightly worse one, wins.
+///
+/// The early-abort bound follows from the incumbent: at a given overlap there is
+/// a highest bit count that still beats it, and a candidate over that is
+/// dropped mid-way.
 pub(crate) struct BestAlignment {
     pub(crate) ber: f64,
-    pub(crate) hamming: u64,
+    /// `(0.5 − ber)` in units of [`chance_deviation`].
+    pub(crate) significance: f64,
     pub(crate) delta: i64,
+    /// Frames compared, without those silent on both sides.
     pub(crate) overlap: usize,
+    /// Frames silent on both sides.
+    silent: usize,
+    /// No alignment with a higher rate is of use.
+    max_ber: f64,
+    /// Both fingerprints have silent frames.
+    silence: bool,
 }
 
 impl BestAlignment {
-    pub(crate) fn new() -> Self {
-        Self::below(f64::INFINITY)
+    pub(crate) fn new(query: &[u32], reference: &[u32]) -> Self {
+        Self::above(query, reference, f64::NEG_INFINITY, 1.0)
     }
 
-    /// Start with a limit: only an alignment whose BER is under `limit`
-    /// counts as found, and one that cannot get there is abandoned early.
-    /// The best alignment under the limit is the one an unlimited search
-    /// finds; if that one is not under it, nothing is found.
-    pub(crate) fn below(limit: f64) -> Self {
+    /// Start with limits: only an alignment that is more significant than
+    /// `significance` and has a BER of at most `max_ber` counts as found, and
+    /// one that cannot get there is abandoned early.
+    pub(crate) fn above(query: &[u32], reference: &[u32], significance: f64, max_ber: f64) -> Self {
         Self {
-            ber: limit,
-            hamming: u64::MAX,
+            ber: f64::INFINITY,
+            significance,
             delta: 0,
             overlap: 0,
+            silent: 0,
+            max_ber,
+            silence: query.contains(&0) && reference.contains(&0),
         }
     }
 
     pub(crate) fn found(&self) -> bool {
-        self.hamming != u64::MAX
+        self.overlap > 0
     }
 
-    /// Verify `delta` and update the incumbent if its BER is strictly
-    /// better and the aligned region carries information (see
+    /// Whether no other alignment can beat this one: no bit errors over the
+    /// largest overlap there is.
+    fn is_perfect(&self, q_len: usize, r_len: usize) -> bool {
+        self.ber == 0.0 && self.overlap == q_len.min(r_len)
+    }
+
+    /// Verify `delta` and update the incumbent if this alignment is strictly
+    /// more significant and its region carries information (see
     /// [`informative_frames`]). Ties keep the first-found candidate (the
     /// exact path scans deltas in ascending order; the LUT path probes query
     /// frames in order), so selection is deterministic.
@@ -219,32 +266,84 @@ impl BestAlignment {
         &mut self,
         query: &[u32],
         reference: &[u32],
-        q_len: usize,
-        r_len: usize,
         delta: i64,
         min_overlap: usize,
     ) {
-        let overlap = overlap_at(q_len, r_len, delta);
-        if overlap < min_overlap {
+        let aligned = overlap_at(query.len(), reference.len(), delta);
+        // Checked before counting silence: `delta` may lie outside.
+        if aligned == 0 || aligned < min_overlap {
             return;
         }
-        // Saturating cast: `INFINITY as u64` → `u64::MAX` (never aborts);
-        // finite bounds are far below u64::MAX for any real overlap.
-        let bound = (self.ber * overlap as f64 * 32.0) as u64;
-        let h = hamming_at_offset(query, reference, delta, overlap, bound);
-        if h == u64::MAX {
-            return; // aborted: rate cannot beat the incumbent
+        let mut overlap = aligned;
+        if self.silence {
+            overlap -= silent_on_both_sides(query, reference, delta, aligned);
+            if overlap == 0 || overlap < min_overlap {
+                return;
+            }
         }
-        let ber = h as f64 / (overlap as f64 * 32.0);
+        let deviation = chance_deviation(overlap);
+        let highest = (0.5 - self.significance * deviation).min(self.max_ber);
+        if highest < 0.0 {
+            return;
+        }
+        // One bit more than the rounded limit; the comparison below decides.
+        let bound = (highest * bits(overlap)) as u64 + 1;
+        let hamming = hamming_at_offset(query, reference, delta, aligned, bound);
+        if hamming == u64::MAX {
+            return;
+        }
+        let ber = hamming as f64 / bits(overlap);
+        let significance = (0.5 - ber) / deviation;
         // The informativeness scan runs only for a candidate that would
         // become the new best, so it is off the hot path.
-        if ber < self.ber && informative_overlap(query, reference, delta, overlap) {
+        if ber <= self.max_ber
+            && significance > self.significance
+            && informative_overlap(query, reference, delta, aligned)
+        {
             self.ber = ber;
-            self.hamming = h;
+            self.significance = significance;
             self.delta = delta;
             self.overlap = overlap;
+            self.silent = aligned - overlap;
         }
     }
+
+    /// Only look for alignments that can score `at_least` that much, or a hair
+    /// less. (Shared silence raises a score, by an amount not known
+    /// beforehand; with silence on both sides nothing is left out.)
+    pub(crate) fn require_score(&mut self, at_least: f32, (q_len, r_len): (usize, usize)) {
+        if !self.silence {
+            let needed = (f64::from(at_least) - 0.5) / chance_deviation(q_len.min(r_len));
+            self.significance = self.significance.max(needed - needed.abs() * 1e-6);
+        }
+    }
+
+    /// The result to report. `q_len` and `r_len` are the lengths of the two
+    /// fingerprints.
+    pub(crate) fn result(
+        &self,
+        (q_len, r_len): (usize, usize),
+        frames_per_sec: f32,
+        cfg: &HaitsmaMatchConfig,
+    ) -> MatchResult {
+        let significance = self.significance as f32;
+        MatchResult {
+            is_match: self.ber as f32 <= cfg.max_ber && significance >= cfg.min_significance,
+            score: score(self.ber, self.overlap, q_len.min(r_len) - self.silent),
+            votes: self.overlap as u32,
+            prominence: significance.max(0.0),
+            offset: TimeOffset::from_frames(self.delta, frames_per_sec),
+            time_scale: 1.0,
+        }
+    }
+}
+
+/// `1 − BER` for an alignment of as many frames as `possible`, and closer to
+/// the 0.5 of chance the fewer it has: `0.5 + (0.5 − BER) · √(overlap /
+/// possible)`. For one query that ranks alignments as their significance does.
+fn score(ber: f64, overlap: usize, possible: usize) -> f32 {
+    let share = libm::sqrt(overlap as f64 / possible.max(1) as f64);
+    clamp_score((0.5 + (0.5 - ber) * share) as f32)
 }
 
 /// Sub-fingerprint LUT: `(frame, position)` pairs sorted by frame, then
@@ -330,9 +429,15 @@ fn probe_exact(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, u32)])) {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct HaitsmaMatchConfig {
-    /// Maximum acceptable bit error rate. Default 0.35 (paper's block
-    /// threshold).
+    /// Maximum acceptable bit error rate. Default 0.40. (The paper uses 0.35;
+    /// see `docs/ROBUSTNESS.md` for what the difference finds, and how far
+    /// from it unrelated recordings stay.)
     pub max_ber: f32,
+    /// How many standard deviations the bit error rate must lie below the 0.5
+    /// that chance gives. Default 6. Every overlap of 256 frames or more with a
+    /// rate of 0.40 is there; it matters once `min_overlap_frames` is lowered,
+    /// because the rate of a short overlap varies more.
+    pub min_significance: f32,
     /// Minimum overlapping frames for a decision. Default 256 (~one
     /// sub-fingerprint block at 78.125 fps ≈ 3.3 s).
     pub min_overlap_frames: u32,
@@ -357,7 +462,8 @@ pub struct HaitsmaMatchConfig {
 impl Default for HaitsmaMatchConfig {
     fn default() -> Self {
         Self {
-            max_ber: 0.35,
+            max_ber: 0.40,
+            min_significance: 6.0,
             min_overlap_frames: 256,
             use_lut: true,
             probe_bit_flips: 0,
@@ -367,6 +473,7 @@ impl Default for HaitsmaMatchConfig {
 
 crate::setters::impl_setters!(HaitsmaMatchConfig {
     with_max_ber => max_ber: f32,
+    with_min_significance => min_significance: f32,
     with_min_overlap_frames => min_overlap_frames: u32,
     with_use_lut => use_lut: bool,
     with_probe_bit_flips => probe_bit_flips: u8,
@@ -387,13 +494,8 @@ impl core::fmt::Debug for HaitsmaMatcher {
 
 impl HaitsmaMatcher {
     /// Estimated P(same recording | Haitsma evidence): logistic map of the
-    /// `1 − BER` score, versioned `haitsma-v1` (see
-    /// `matching::calibration`).
-    ///
-    /// Shared with the `HaitsmaIndex::query` path — both report
-    /// `score = 1 − BER`. Their prominence formulas differ (documented in
-    /// `calibrated_haitsma`), so treat near-boundary index results as
-    /// carrying that path's selection bias.
+    /// score, map version 2 (see `matching::calibration`). Shared
+    /// with `HaitsmaIndex::query`, which scores the same way.
     #[must_use]
     pub fn calibrated_score(&self, r: &MatchResult) -> f32 {
         super::calibration::calibrated_haitsma(r)
@@ -464,16 +566,7 @@ impl Matcher for HaitsmaMatcher {
         if !best.found() {
             return MatchResult::NONE;
         }
-
-        build_result(
-            best.hamming,
-            best.delta,
-            best.overlap,
-            q_frames,
-            r_frames,
-            reference.frames_per_sec,
-            &self.cfg,
-        )
+        best.result((q_len, r_len), reference.frames_per_sec, &self.cfg)
     }
 }
 
@@ -489,7 +582,7 @@ fn best_lut_alignment(
     min_overlap: usize,
 ) -> BestAlignment {
     let (q_len, r_len) = (q_frames.len(), r_frames.len());
-    let mut best = BestAlignment::new();
+    let mut best = BestAlignment::new(q_frames, r_frames);
 
     // A repeated exact frame hit can identify the same alignment hundreds
     // of times. Remember deltas for this entire query; consideration still
@@ -509,7 +602,7 @@ fn best_lut_alignment(
                     continue;
                 }
                 seen_deltas[word] |= mask;
-                best.consider(q_frames, r_frames, q_len, r_len, delta, min_overlap);
+                best.consider(q_frames, r_frames, delta, min_overlap);
             }
         };
         match probe_bit_flips {
@@ -517,7 +610,7 @@ fn best_lut_alignment(
             1 => probe_1flip(q_frame, lut, &mut consider),
             _ => probe_2flip(q_frame, lut, &mut consider),
         }
-        if best.ber == 0.0 {
+        if best.is_perfect(q_len, r_len) {
             break;
         }
     }
@@ -525,90 +618,21 @@ fn best_lut_alignment(
 }
 
 /// The best alignment over every offset, by exact BER. Offsets are scanned
-/// in ascending order and a tie keeps the first, so BER ties resolve to the
-/// smallest offset — which also means nothing after a BER of zero can win.
+/// in ascending order and a tie keeps the first, so ties resolve to the
+/// smallest offset.
 fn best_exact_alignment(q_frames: &[u32], r_frames: &[u32], min_overlap: usize) -> BestAlignment {
     let (q_len, r_len) = (q_frames.len(), r_frames.len());
     let dmin: i64 = -((q_len as i64).saturating_sub(1));
     let dmax: i64 = (r_len as i64).saturating_sub(1);
 
-    let mut best = BestAlignment::new();
+    let mut best = BestAlignment::new(q_frames, r_frames);
     for delta in dmin..=dmax {
-        best.consider(q_frames, r_frames, q_len, r_len, delta, min_overlap);
-        if best.ber == 0.0 {
+        best.consider(q_frames, r_frames, delta, min_overlap);
+        if best.is_perfect(q_len, r_len) {
             break;
         }
     }
     best
-}
-
-/// BER, score and match verdict of an alignment already accepted by
-/// [`BestAlignment::consider`], which enforces `min_overlap_frames`.
-pub(crate) fn ber_score_match(hamming: u64, overlap: usize, max_ber: f32) -> (f32, f32, bool) {
-    let total_bit_pairs = (overlap * 32) as u64;
-    let ber = if total_bit_pairs > 0 {
-        hamming as f32 / total_bit_pairs as f32
-    } else {
-        1.0
-    };
-    (ber, clamp_score(1.0 - ber), ber <= max_ber)
-}
-
-fn build_result(
-    best_hamming: u64,
-    best_delta: i64,
-    overlap: usize,
-    q_frames: &[u32],
-    r_frames: &[u32],
-    frames_per_sec: f32,
-    cfg: &HaitsmaMatchConfig,
-) -> MatchResult {
-    let (ber, score, is_match) = ber_score_match(best_hamming, overlap, cfg.max_ber);
-
-    // Prominence: sample offsets across the range to estimate typical
-    // (median) BER, then compute median / best.
-    let prominence = {
-        let q_len = q_frames.len();
-        let r_len = r_frames.len();
-        let mut bers: Vec<f32> = Vec::new();
-        // Sample ~40 offsets across the range (40 balances estimate
-        // stability against per-offset BER cost).
-        let step = ((q_len as i64 + r_len as i64) / 40).max(1);
-        let dmin = -((q_len as i64).saturating_sub(1));
-        let dmax = (r_len as i64).saturating_sub(1);
-
-        for d in (dmin..=dmax).step_by(step as usize) {
-            if d == best_delta {
-                continue;
-            }
-            let ov = overlap_at(q_len, r_len, d);
-            // Skip near-empty overlaps so the BER estimate is statistically
-            // meaningful (32 bits = one frame's worth).
-            if ov < 32 {
-                continue;
-            }
-            let h = hamming_at_offset(q_frames, r_frames, d, ov, u64::MAX);
-            let b = h as f32 / (ov * 32) as f32;
-            bers.push(b);
-        }
-        bers.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
-        if let Some(&median_ber) = bers.get(bers.len() / 2) {
-            median_ber / (ber + 1e-6)
-        } else {
-            0.0
-        }
-    };
-
-    let offset = TimeOffset::from_frames(best_delta, frames_per_sec);
-
-    MatchResult {
-        is_match,
-        score,
-        votes: overlap as u32,
-        prominence,
-        offset,
-        time_scale: 1.0,
-    }
 }
 
 impl Default for HaitsmaMatcher {
@@ -659,7 +683,12 @@ mod tests {
     }
 
     fn alignment_bits(best: &BestAlignment) -> (u64, u64, i64, usize) {
-        (best.ber.to_bits(), best.hamming, best.delta, best.overlap)
+        (
+            best.ber.to_bits(),
+            best.significance.to_bits(),
+            best.delta,
+            best.overlap,
+        )
     }
 
     /// With exact probing `match_one` indexes only the reference frames
@@ -728,19 +757,17 @@ mod tests {
         let query = twice[40..104].to_vec();
 
         let best = best_exact_alignment(&query, &twice, 32);
-        let mut every_offset = BestAlignment::new();
+        let mut every_offset = BestAlignment::new(&query, &twice);
         for delta in -63..400 {
-            every_offset.consider(&query, &twice, query.len(), twice.len(), delta, 32);
+            every_offset.consider(&query, &twice, delta, 32);
         }
         assert_eq!(alignment_bits(&best), alignment_bits(&every_offset));
-        assert_eq!((best.delta, best.hamming), (40, 0));
+        assert_eq!((best.delta, best.ber), (40, 0.0));
     }
 
     #[test]
     fn fingerprints_shorter_than_the_required_overlap_never_match() {
-        let frames: Vec<u32> = (0..1_000_u32)
-            .map(|i| i.wrapping_mul(2_654_435_761))
-            .collect();
+        let frames = random_frames(0x0A11, 1_000);
         let matcher = HaitsmaMatcher::new(HaitsmaMatchConfig::default());
         let min_overlap = matcher.config().min_overlap_frames as usize;
         let long = make_fp(&frames);
@@ -794,18 +821,74 @@ mod tests {
              short worse-rate one (delta -544); ber-based selection broken?",
         );
 
-        // And the winner's score reflects the ≈0.28 BER, not ≈0.30.
-        assert!(
-            res.score > 0.70 && res.score < 0.73,
-            "score {} should reflect BER ≈ 0.28",
-            res.score
-        );
+        // The score is 0.5 + 0.22 · √(300 / 800): the rate, held closer to
+        // chance because it is over 300 of 800 frames only.
+        assert_eq!(res.votes, 300);
+        assert!((res.score - 0.635).abs() < 0.005, "score {}", res.score);
+    }
+
+    /// Among many short overlaps one has a low rate by chance.
+    #[test]
+    fn a_longer_overlap_beats_a_slightly_lower_rate() {
+        let mut rng = XorShift(0x0E1A);
+        let reference = random_frames(0xAB1E, 1_500);
+        // 1 000 frames at 20 % from frame 500 on, or, 260 frames before the
+        // end of the query, 260 frames of the reference's start at 17 %.
+        let mut query = flip_bits(&reference[500..1_500], 20, &mut rng);
+        query.extend(flip_bits(&reference[..260], 17, &mut rng));
+        let m = HaitsmaMatcher::default();
+        let r = m.match_one(&make_fp(&query), &make_fp(&reference));
+        assert_eq!((r.offset.frames, r.votes), (500, 1_000), "{r:?}");
+        assert!(r.is_match);
+    }
+
+    /// Two unrelated clips, each padded with the same length of silence, agree
+    /// on the padding alone.
+    #[test]
+    fn shared_silence_is_not_evidence() {
+        let padded = |seed| {
+            let mut frames = random_frames(seed, 500);
+            frames.resize(1_300, 0);
+            make_fp(&frames)
+        };
+        for use_lut in [true, false] {
+            let m = HaitsmaMatcher::new(HaitsmaMatchConfig {
+                use_lut,
+                ..Default::default()
+            });
+            let r = m.match_one(&padded(1), &padded(2));
+            assert!(!r.is_match, "{r:?}");
+            let r = m.match_one(&padded(1), &padded(1));
+            assert_eq!((r.score, r.votes, r.offset.frames), (1.0, 500, 0), "{r:?}");
+        }
+    }
+
+    /// With a small `min_overlap_frames` a low rate alone would be found by
+    /// chance.
+    #[test]
+    fn a_short_overlap_needs_a_lower_rate() {
+        let mut rng = XorShift(0x5077);
+        let reference = random_frames(0x7007, 400);
+        let m = HaitsmaMatcher::new(HaitsmaMatchConfig {
+            min_overlap_frames: 40,
+            use_lut: false,
+            ..Default::default()
+        });
+        let mut at = |percent| {
+            let query = flip_bits(&reference[100..150], percent, &mut rng);
+            m.match_one(&make_fp(&query), &make_fp(&reference))
+        };
+        // Six deviations at 50 frames are a rate of 0.275.
+        assert!(at(15).is_match);
+        let r = at(36);
+        assert!(r.prominence < 6.0 && !r.is_match, "{r:?}");
     }
 
     #[test]
     fn config_defaults() {
         let c = HaitsmaMatchConfig::default();
-        assert!((c.max_ber - 0.35).abs() < 1e-6);
+        assert!((c.max_ber - 0.40).abs() < 1e-6);
+        assert_eq!(c.min_significance, 6.0);
         assert_eq!(c.min_overlap_frames, 256);
         assert!(c.use_lut);
         assert_eq!(c.probe_bit_flips, 0);

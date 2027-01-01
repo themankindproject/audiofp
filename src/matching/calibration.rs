@@ -1,26 +1,27 @@
 //! Calibrated confidence scores: map each matcher's heterogeneous raw
 //! evidence onto one shared probability scale.
 //!
-//! [`MatchResult::score`] lives in incompatible units per algorithm
-//! (landmark contrib ratio, `1 − BER`), and `prominence` has a
-//! different formula per matcher — even the two Haitsma paths disagree.
-//! Thresholds therefore do not transfer, and fusing matchers (cascades,
-//! ensembles, similarity-style APIs) needs a common scale. This module provides it: one closed-form logistic map per
-//! algorithm, each anchored at the measured score gap on the calibration
-//! corpus (see `docs/ROBUSTNESS.md`, "Calibrated confidence").
+//! [`MatchResult::score`] lives in incompatible units per algorithm (share of
+//! landmarks found, `1 − BER`). Thresholds therefore do not transfer, and
+//! fusing matchers (cascades, ensembles, similarity-style APIs) needs a common
+//! scale. This module provides it: one closed-form logistic map per algorithm,
+//! `σ(k·(score − mid))`.
 //!
-//! # Design honesty
+//! # How the numbers were chosen
 //!
-//! The corpus separates perfectly with wide margins (n=24 positives,
-//! n=136 negatives), so *fitting* logistic coefficients would be
-//! statistically meaningless — perfect separation gives degenerate
-//! (infinite) weights. Instead each map is a fixed two-parameter logistic
-//! `σ(k·(score − mid))` with `mid` at the measured gap midpoint and `k`
-//! set so the gap edges map to ≈0.01/0.99. Two numbers per algorithm,
-//! auditable in one glance, refittable by users on their own catalogs
-//! with the documented recipe. Constants are versioned with the algorithm
-//! name (`WANG_V1_*`): a future `wang-v2` must not silently reuse `v1`
-//! calibration.
+//! From the scores of 143 recordings, each as clips of 2.2 to 10 seconds
+//! played at other speeds and tempos, with noise and as MP3, against
+//! themselves and against each other (20,306 pairs of different recordings);
+//! see `docs/ROBUSTNESS.md`, "Calibrated confidence".
+//!
+//! `mid`, the score of even odds, is the default decision threshold of the
+//! matcher. That is deliberately careful: a logistic regression on the same
+//! scores puts it lower and makes the map steeper, but 143 recordings are not
+//! every recording. `k` puts the highest score two different recordings
+//! reached below 0.1. Two numbers per algorithm, auditable in one glance,
+//! refittable by users on their own catalogs. The constants carry a version of
+//! their own (`WANG_V2_*`), so that a stored probability can be told from one
+//! of another map.
 //!
 //! # Non-goals
 //!
@@ -29,8 +30,8 @@
 //!   maps observes zero change.
 //! - The maps are *not* clamped and are not a shared floor: a
 //!   [`MatchResult::NONE`] (score 0) maps to a small value whose magnitude
-//!   depends on the algorithm's midpoint and slope — ≈0.012 for Wang,
-//!   ≈0.010 for Panako, but ≈6e-10 for Haitsma.
+//!   depends on the algorithm's midpoint and slope: ≈5e-5 for Wang and
+//!   Panako, ≈1e-21 for Haitsma.
 //!   Treat the output as a probability, not as a signal that a match
 //!   exists; `is_match` remains the decision. A non-finite `score`
 //!   propagates as `NaN`.
@@ -44,56 +45,48 @@ fn logistic(z: f32) -> f32 {
     1.0 / (1.0 + libm::expf(-z))
 }
 
-/// Wang v1 calibration: score gap (0.001, 0.405) on the corpus →
-/// mid 0.20, slope 22 maps the edges to ≈0.011/0.989.
-pub const WANG_V1_MID: f32 = 0.20;
-/// See [`WANG_V1_MID`].
-pub const WANG_V1_SLOPE: f32 = 22.0;
+/// Wang calibration: even odds at a score of 0.05. The highest score of two
+/// different recordings, 0.045 in a clip of 2.2 s, maps to ≈0.27; that of 10 s
+/// clips, 0.016, to ≈0.001.
+pub const WANG_V2_MID: f32 = 0.05;
+/// See [`WANG_V2_MID`].
+pub const WANG_V2_SLOPE: f32 = 200.0;
 
-/// Panako v1 calibration: score gap (0.003, 0.480) at fit time →
-/// mid 0.24, slope 19 maps the edges to ≈0.011/0.989. The corpus
-/// expansion added a weaker positive (acidjazz ogg, 0.394 → ≈0.949);
-/// the map is unchanged — see `docs/ROBUSTNESS.md` "Calibrated confidence".
-pub const PANAKO_V1_MID: f32 = 0.24;
-/// See [`PANAKO_V1_MID`].
-pub const PANAKO_V1_SLOPE: f32 = 19.0;
+/// Panako calibration: even odds at a score of 0.05. The highest score of two
+/// different recordings, 0.035, maps to ≈0.05.
+pub const PANAKO_V2_MID: f32 = 0.05;
+/// See [`PANAKO_V2_MID`].
+pub const PANAKO_V2_SLOPE: f32 = 200.0;
 
-/// Haitsma v1 calibration: score (`1 − BER`) gap (0.573, 0.888) →
-/// mid 0.73, slope 29 maps the edges to ≈0.010/0.990.
-pub const HAITSMA_V1_MID: f32 = 0.73;
-/// See [`HAITSMA_V1_MID`].
-pub const HAITSMA_V1_SLOPE: f32 = 29.0;
+/// Haitsma calibration: even odds at a score of 0.60, which is a bit error
+/// rate of 0.40. The highest score of two different recordings, 0.57, maps to
+/// ≈0.09.
+pub const HAITSMA_V2_MID: f32 = 0.60;
+/// See [`HAITSMA_V2_MID`].
+pub const HAITSMA_V2_SLOPE: f32 = 80.0;
 
 /// Estimated P(same recording | Wang evidence): logistic map of the
-/// contrib-ratio score. Versioned `wang-v1`; see module docs.
+/// score. Map version 2; see module docs.
 #[inline]
 #[must_use]
 pub fn calibrated_wang(r: &MatchResult) -> f32 {
-    logistic(WANG_V1_SLOPE * (r.score - WANG_V1_MID))
+    logistic(WANG_V2_SLOPE * (r.score - WANG_V2_MID))
 }
 
 /// Estimated P(same recording | Panako evidence): logistic map of the
-/// RANSAC-inlier-ratio score. Versioned `panako-v1`; see module docs.
+/// score. Map version 2; see module docs.
 #[inline]
 #[must_use]
 pub fn calibrated_panako(r: &MatchResult) -> f32 {
-    logistic(PANAKO_V1_SLOPE * (r.score - PANAKO_V1_MID))
+    logistic(PANAKO_V2_SLOPE * (r.score - PANAKO_V2_MID))
 }
 
 /// Estimated P(same recording | Haitsma evidence): logistic map of the
-/// `1 − BER` score. Versioned `haitsma-v1`; see module docs.
-///
-/// Applies to both Haitsma paths (matcher and index): both report
-/// `score = 1 − BER`, so the map is shared. Their *prominence* formulas
-/// differ (`median_BER/(ber+ε)` vs `0.5/ber`) — that divergence is a
-/// bounded calibration error on prominence-gated results, documented
-/// here rather than hidden: near the decision boundary the two paths can
-/// disagree on `is_match`, and the calibrated value of a result that only
-/// one path would emit carries that path's selection bias.
+/// score. Map version 2; see module docs.
 #[inline]
 #[must_use]
 pub fn calibrated_haitsma(r: &MatchResult) -> f32 {
-    logistic(HAITSMA_V1_SLOPE * (r.score - HAITSMA_V1_MID))
+    logistic(HAITSMA_V2_SLOPE * (r.score - HAITSMA_V2_MID))
 }
 
 #[cfg(test)]
@@ -128,7 +121,7 @@ mod tests {
             }
         }
         assert_eq!(
-            h, 0xf524_101b_481d_fb7d,
+            h, 0xff25_4190_609b_31b2,
             "calibrated outputs changed: {h:#018x}"
         );
     }
@@ -143,23 +136,27 @@ mod tests {
             let a = f(&scored(0.0));
             let b = f(&scored(0.5));
             let c = f(&scored(1.0));
-            assert!(a < b && b < c, "map must be monotone increasing");
+            assert!(a < b && b <= c, "map must be monotone increasing");
             assert!(a < 0.05 && c > 0.95, "map must span the interval");
         }
     }
 
+    /// Even odds at the default threshold, little below it for the highest
+    /// score two different recordings reached (docs/ROBUSTNESS.md).
     #[test]
-    fn gap_edges_map_near_001_099() {
-        // Corpus gap edges (docs/ROBUSTNESS.md): neg max → ≈0.01, pos min → ≈0.99.
-        // Panako's pos edge moved to 0.394 with the corpus expansion (an
-        // acidjazz ogg pair); the shipped map is unchanged, so it now maps
-        // to ≈0.949 — pinned here, see docs/ROBUSTNESS.md "Calibrated confidence".
-        assert!((calibrated_wang(&scored(0.001)) - 0.011).abs() < 0.005);
-        assert!((calibrated_wang(&scored(0.405)) - 0.989).abs() < 0.005);
-        assert!((calibrated_panako(&scored(0.003)) - 0.011).abs() < 0.005);
-        assert!((calibrated_panako(&scored(0.394)) - 0.949).abs() < 0.005);
-        assert!((calibrated_haitsma(&scored(0.573)) - 0.010).abs() < 0.005);
-        assert!((calibrated_haitsma(&scored(0.888)) - 0.990).abs() < 0.005);
+    fn maps_are_anchored_at_the_default_thresholds() {
+        use crate::matching::{HaitsmaMatchConfig, PanakoMatchConfig, WangMatchConfig};
+
+        let wang = WangMatchConfig::default().min_score;
+        assert_eq!(calibrated_wang(&scored(wang)), 0.5);
+        assert!(calibrated_wang(&scored(0.045)) < 0.3);
+        assert!(calibrated_wang(&scored(0.016)) < 0.002);
+        let panako = PanakoMatchConfig::default().min_score;
+        assert_eq!(calibrated_panako(&scored(panako)), 0.5);
+        assert!(calibrated_panako(&scored(0.035)) < 0.05);
+        let haitsma = 1.0 - HaitsmaMatchConfig::default().max_ber;
+        assert!((calibrated_haitsma(&scored(haitsma)) - 0.5).abs() < 1e-4);
+        assert!(calibrated_haitsma(&scored(0.57)) < 0.1);
     }
 
     #[test]

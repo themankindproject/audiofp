@@ -6,7 +6,7 @@
 //! derive `bytemuck::Pod`, so any bit pattern is constructible in safe
 //! Rust and reachable verbatim from `from_bytes`
 //! (mmap / flat-file / FFI persistence). In particular `PanakoHash`
-//! documents `t_anchor < t_b < t_c`, but nothing enforces it — an
+//! documents `t_anchor < t_c`, but nothing enforces it — an
 //! unguarded `t_c - t_anchor` used to panic under overflow checks and
 //! silently wrap in release.
 //!
@@ -46,15 +46,14 @@ fn wang(data: &[u8]) -> WangFingerprint {
     }
 }
 
-/// Build a Panako fingerprint from raw `(hash, t_anchor, t_b, t_c)` quads.
+/// Build a Panako fingerprint from raw `(hash, t_anchor, t_c)` triples.
 fn panako(data: &[u8]) -> PanakoFingerprint {
     let hashes = data
-        .chunks_exact(16)
+        .chunks_exact(12)
         .map(|c| PanakoHash {
             hash: u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
             t_anchor: u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
-            t_b: u32::from_le_bytes([c[8], c[9], c[10], c[11]]),
-            t_c: u32::from_le_bytes([c[12], c[13], c[14], c[15]]),
+            t_c: u32::from_le_bytes([c[8], c[9], c[10], c[11]]),
         })
         .collect();
     PanakoFingerprint {

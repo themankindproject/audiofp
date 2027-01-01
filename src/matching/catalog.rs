@@ -1,17 +1,17 @@
 //! The storage the three 1:N indexes share: a compact inverted index and
 //! the reference-id bookkeeping around it.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use super::maps::{HashMap, HashSet, hashmap_with_capacity, hashset_new};
+use super::maps::{HashMap, hashmap_with_capacity};
 
 /// One occurrence of a key in a reference, led by the reference id.
 ///
-/// Reference ids stay below `u32::MAX` (the indexes refuse to grow past
-/// that), so in a [`PostingMap`] slot a posting with that id is free to mean
-/// something else: that its second word is the number of a block of postings.
+/// Reference ids stay below [`MAX_REFS`], so in a [`PostingMap`] slot a first
+/// word with the top bit set is free to mean something else: that the slot
+/// stands for a list. The other bits are its length, and the second word says
+/// where it is.
 pub(super) trait Posting: Copy {
     /// The first two words; the reference id is the first.
     fn words(self) -> (u32, u32);
@@ -22,18 +22,33 @@ pub(super) trait Posting: Copy {
         self.words().0
     }
 
-    /// The slot value that stands for block `block`.
+    /// The slot value that stands for `list`.
     #[inline]
-    fn in_block(block: u32) -> Self {
-        Self::from_words(u32::MAX, block)
+    fn in_list(list: List) -> Self {
+        debug_assert!(list.len < IS_LIST, "a list holds at most 2^31 postings");
+        Self::from_words(IS_LIST | list.len, list.block)
     }
 
-    /// The block a slot value stands for, if it does.
+    /// The list a slot value stands for, if it does.
     #[inline]
-    fn block(self) -> Option<u32> {
-        let (first, second) = self.words();
-        (first == u32::MAX).then_some(second)
+    fn list(self) -> Option<List> {
+        let (first, block) = self.words();
+        (first & IS_LIST != 0).then_some(List {
+            block,
+            len: first & !IS_LIST,
+        })
     }
+}
+
+/// How many references an index can hold.
+pub(super) const MAX_REFS: usize = 1 << 31;
+const IS_LIST: u32 = 1 << 31;
+
+/// Postings in [`Blocks`]: the block they are in, and how many.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct List {
+    block: u32,
+    len: u32,
 }
 
 /// Wang and Haitsma: `(ref_id, frame)`.
@@ -61,56 +76,72 @@ impl Posting for (u32, u32, u32) {
 }
 
 /// Entries in the smallest block, and the unit block numbers count in.
-const UNIT: usize = 4;
+const UNIT: usize = 2;
 
 /// The posting lists too long for a slot, all in one allocation.
 ///
-/// A list lives in a block of `UNIT << class` entries. The first entry is a
-/// header, `(length, class)`, so a lookup reads the header and the postings
-/// together. A list that outgrows its block moves to one twice the size, and
-/// the old block waits in the free list of its class, chained through the
-/// headers.
+/// A list lives in a block of the smallest [size](Self::size) that holds it, so
+/// its length says how large its block is and nothing else is stored. A list
+/// that outgrows its block moves to one of the next size, and the old block
+/// waits in the free list of its class, chained through the first entries.
 #[derive(Clone, Debug)]
 struct Blocks<P> {
     entries: Vec<P>,
     /// First free block of each class, [`NO_BLOCK`] if there is none.
-    free: [u32; 32],
+    free: [u32; 64],
     /// Entries in free blocks.
     n_free: usize,
 }
 
 const NO_BLOCK: u32 = u32::MAX;
 
+/// The class of the block a list of `len` postings lives in. The sizes are 2, 4,
+/// 6, 8, 12, 16, 24 and so on: a power of two or one and a half of one.
+#[inline]
+fn class_of(len: u32) -> u32 {
+    if len <= 4 {
+        return u32::from(len > 2);
+    }
+    let log2 = (len - 1).ilog2();
+    2 * log2 - 2 + u32::from(len > 3 << (log2 - 1))
+}
+
 impl<P: Posting> Blocks<P> {
     fn new() -> Self {
         Self {
             entries: Vec::new(),
-            free: [NO_BLOCK; 32],
+            free: [NO_BLOCK; 64],
             n_free: 0,
         }
     }
 
-    /// Index of the header of `block`.
+    /// Entries in a block of `class`.
+    #[inline]
+    fn size(class: u32) -> usize {
+        match class {
+            0 | 1 => 2 << class,
+            _ if class.is_multiple_of(2) => 3 << (class / 2),
+            _ => 4 << (class / 2),
+        }
+    }
+
+    /// Index of the first entry of `block`.
     #[inline]
     fn start(block: u32) -> usize {
         block as usize * UNIT
     }
 
     #[inline]
-    fn list(&self, block: u32) -> &[P] {
-        let start = Self::start(block);
-        let len = self.entries[start].words().0 as usize;
-        &self.entries[start + 1..][..len]
+    fn get(&self, list: List) -> &[P] {
+        &self.entries[Self::start(list.block)..][..list.len as usize]
     }
 
-    /// An empty block of `class`.
+    /// A block of `class`, its contents left over from whatever was there.
     fn take(&mut self, class: u32) -> u32 {
-        let size = UNIT << class;
+        let size = Self::size(class);
         let block = self.free[class as usize];
         if block != NO_BLOCK {
-            let header = &mut self.entries[Self::start(block)];
-            self.free[class as usize] = header.words().0;
-            *header = P::from_words(0, class);
+            self.free[class as usize] = self.entries[Self::start(block)].words().0;
             self.n_free -= size;
             return block;
         }
@@ -121,69 +152,66 @@ impl<P: Posting> Blocks<P> {
             self.entries.reserve_exact(size.max(start / 4));
         }
         self.entries.resize(start + size, P::from_words(0, 0));
-        self.entries[start] = P::from_words(0, class);
         u32::try_from(start / UNIT)
             .ok()
             .filter(|&block| block != NO_BLOCK)
-            .expect("an index holds at most 2^34 shared postings; shard the catalog")
+            .expect("an index holds at most 2^33 shared postings; shard the catalog")
     }
 
-    fn release(&mut self, block: u32) {
-        let header = &mut self.entries[Self::start(block)];
-        let class = header.words().1;
-        *header = P::from_words(self.free[class as usize], class);
+    fn release(&mut self, block: u32, class: u32) {
+        self.entries[Self::start(block)] = P::from_words(self.free[class as usize], 0);
         self.free[class as usize] = block;
-        self.n_free += UNIT << class;
+        self.n_free += Self::size(class);
     }
 
-    /// Append to the list in `block`; returns the block it is in now and its
-    /// length.
+    /// A list of the two postings.
+    fn pair(&mut self, first: P, second: P) -> List {
+        let block = self.take(0);
+        let start = Self::start(block);
+        self.entries[start] = first;
+        self.entries[start + 1] = second;
+        List { block, len: 2 }
+    }
+
     #[inline]
-    fn push(&mut self, mut block: u32, posting: P) -> (u32, usize) {
-        let (len, class) = self.entries[Self::start(block)].words();
-        if len as usize == (UNIT << class) - 1 {
-            block = self.move_list(block, class + 1);
+    fn push(&mut self, mut list: List, posting: P) -> List {
+        let class = class_of(list.len + 1);
+        if class != class_of(list.len) {
+            list = self.move_list(list, class);
         }
-        let start = Self::start(block);
-        let class = self.entries[start].words().1;
-        self.entries[start] = P::from_words(len + 1, class);
-        self.entries[start + 1 + len as usize] = posting;
-        (block, len as usize + 1)
+        self.entries[Self::start(list.block) + list.len as usize] = posting;
+        list.len += 1;
+        list
     }
 
-    /// Move the list in `block` to a block of `class`, which must hold it.
-    fn move_list(&mut self, block: u32, class: u32) -> u32 {
-        let to = self.take(class);
-        let (from, start) = (Self::start(block), Self::start(to));
-        let len = self.entries[from].words().0;
+    /// Move `list` from the block its length asks for to one of `class`.
+    fn move_list(&mut self, list: List, class: u32) -> List {
+        let block = self.take(class);
+        let from = Self::start(list.block);
         self.entries
-            .copy_within(from + 1..from + 1 + len as usize, start + 1);
-        self.entries[start] = P::from_words(len, class);
-        self.release(block);
-        to
+            .copy_within(from..from + list.len as usize, Self::start(block));
+        self.release(list.block, class_of(list.len));
+        List { block, ..list }
     }
 
-    /// Delete the postings of `block` that `dead` selects, keeping the order
-    /// of the others, and return how many are left. Read-only until the first
-    /// one, because removing one reference touches few lists.
-    fn erase(&mut self, block: u32, dead: &impl Fn(P) -> bool) -> usize {
-        let list = self.list(block);
-        let len = list.len();
-        let Some(first) = list.iter().position(|&p| dead(p)) else {
-            return len;
+    /// Delete the postings of `list` that `dead` selects, keeping the order of
+    /// the others, and return how many are left. They stay in the block they are
+    /// in. Read-only until the first dead one, because removing one reference
+    /// touches few lists.
+    fn erase(&mut self, list: List, dead: &impl Fn(P) -> bool) -> u32 {
+        let start = Self::start(list.block);
+        let postings = &mut self.entries[start..][..list.len as usize];
+        let Some(first) = postings.iter().position(|&p| dead(p)) else {
+            return list.len;
         };
-        let start = Self::start(block);
         let mut kept = first;
-        for i in first + 1..len {
-            let posting = self.entries[start + 1 + i];
-            if !dead(posting) {
-                self.entries[start + 1 + kept] = posting;
+        for i in first + 1..postings.len() {
+            if !dead(postings[i]) {
+                postings[kept] = postings[i];
                 kept += 1;
             }
         }
-        let class = self.entries[start].words().1;
-        self.entries[start] = P::from_words(kept as u32, class);
-        kept
+        kept as u32
     }
 }
 
@@ -233,9 +261,9 @@ impl<P: Posting> PostingMap<P> {
     pub(super) fn get(&self, key: u32) -> &[P] {
         match self.slots.get(&key) {
             None => &[],
-            Some(slot) => match slot.block() {
+            Some(slot) => match slot.list() {
                 None => core::slice::from_ref(slot),
-                Some(block) => self.blocks.list(block),
+                Some(list) => self.blocks.get(list),
             },
         }
     }
@@ -243,10 +271,7 @@ impl<P: Posting> PostingMap<P> {
     /// Append a posting to `key` and return how many it then has.
     #[inline]
     fn push(&mut self, key: u32, posting: P) -> usize {
-        debug_assert!(
-            posting.block().is_none(),
-            "reference id u32::MAX is reserved"
-        );
+        debug_assert!(posting.list().is_none(), "reference id out of range");
         let mut is_new = false;
         let slot = self.slots.entry(key).or_insert_with(|| {
             is_new = true;
@@ -255,46 +280,36 @@ impl<P: Posting> PostingMap<P> {
         if is_new {
             return 1;
         }
-        let block = slot.block().unwrap_or_else(|| {
-            let block = self.blocks.take(0);
-            self.blocks.push(block, *slot).0
-        });
-        let (block, len) = self.blocks.push(block, posting);
-        *slot = P::in_block(block);
-        len
-    }
-
-    /// Drop `key` and its postings.
-    fn remove(&mut self, key: u32) {
-        if let Some(block) = self.slots.remove(&key).and_then(P::block) {
-            self.blocks.release(block);
-        }
-    }
-
-    /// Drop every key with more than `limit` postings and return them.
-    fn remove_longer_than(&mut self, limit: u32) -> HashSet<u32> {
-        let Self { slots, blocks } = self;
-        let mut removed = hashset_new();
-        slots.retain(|&key, slot| {
-            let block = slot.block();
-            let len = block.map_or(1, |block| blocks.list(block).len());
-            let keep = len <= limit as usize;
-            if !keep {
-                removed.insert(key);
-                if let Some(block) = block {
-                    blocks.release(block);
-                }
-            }
-            keep
-        });
-        removed
+        let list = match slot.list() {
+            Some(list) => self.blocks.push(list, posting),
+            None => self.blocks.pair(*slot, posting),
+        };
+        *slot = P::in_list(list);
+        list.len as usize
     }
 
     /// Delete every posting `dead` selects, and the keys that leaves without
     /// any. Visits each slot once and never rehashes.
+    ///
+    /// The slots come in no order, so going to the list of each would wait for
+    /// memory most of the time. All lists are read from front to back first, and
+    /// then only those with something dead near them are gone to. `dead` is also
+    /// asked about what is left in free blocks, where the answer does not matter.
     fn erase(&mut self, dead: impl Fn(P) -> bool) {
+        const NEAR: usize = 8;
         let Self { slots, blocks } = self;
-        slots.retain(|_, slot| keep_survivors(slot, blocks, &dead));
+        let any_dead = |some: &[P]| some.iter().fold(false, |any, &p| any | dead(p));
+        let near: Vec<bool> = blocks.entries.chunks(NEAR).map(any_dead).collect();
+        slots.retain(|_, slot| {
+            if let Some(list) = slot.list() {
+                let first = Blocks::<P>::start(list.block);
+                let last = first + list.len as usize - 1;
+                if !near[first / NEAR..=last / NEAR].contains(&true) {
+                    return true;
+                }
+            }
+            keep_survivors(slot, blocks, &dead)
+        });
     }
 
     /// [`erase`](Self::erase) for the postings of one key.
@@ -322,17 +337,69 @@ impl<P: Posting> PostingMap<P> {
         }
     }
 
-    /// Copy the blocks in use to a new allocation of exactly their size.
+    /// Close the gaps the free blocks leave, and give back what that saves.
+    ///
+    /// The slots and the entries are read from front to back, and where a block
+    /// goes follows from how much is in use before it. Going from slot to list
+    /// would wait for memory at each.
     fn pack_blocks(&mut self) {
-        let old = core::mem::replace(&mut self.blocks, Blocks::new());
-        let entries = &mut self.blocks.entries;
-        entries.reserve_exact(old.entries.len() - old.n_free);
+        const WORD: usize = 64;
+        let Blocks {
+            entries,
+            free,
+            n_free,
+        } = &mut self.blocks;
+        let n_units = entries.len() / UNIT;
+        // One bit for each unit in use, and how many there are before the word.
+        // A few free blocks are quicker to look up than all slots.
+        let few_free = *n_free < self.slots.len() / 8;
+        let all = if few_free { u64::MAX } else { 0 };
+        let mut words = alloc::vec![(all, 0_u32); n_units.div_ceil(WORD)];
+        let mut flip = |block: u32, class: u32| {
+            let first = block as usize;
+            for unit in first..first + Blocks::<P>::size(class) / UNIT {
+                words[unit / WORD].0 ^= 1 << (unit % WORD);
+            }
+        };
+        if few_free {
+            for (class, &first) in (0..).zip(free.iter()) {
+                let mut block = first;
+                while block != NO_BLOCK {
+                    flip(block, class);
+                    block = entries[Blocks::<P>::start(block)].words().0;
+                }
+            }
+        } else {
+            for list in self.slots.values().filter_map(|slot| slot.list()) {
+                flip(list.block, class_of(list.len));
+            }
+        }
+
+        let mut end = 0;
+        for (word, (used, before)) in words.iter_mut().enumerate() {
+            let units = word * WORD..n_units.min((word + 1) * WORD);
+            *before = end as u32;
+            if *used == u64::MAX {
+                entries.copy_within(units.start * UNIT..units.end * UNIT, end * UNIT);
+                end += units.len();
+                continue;
+            }
+            for unit in units.filter(|unit| *used >> (unit % WORD) & 1 != 0) {
+                entries.copy_within(unit * UNIT..(unit + 1) * UNIT, end * UNIT);
+                end += 1;
+            }
+        }
+        entries.truncate(end * UNIT);
+        entries.shrink_to_fit();
+        *free = [NO_BLOCK; 64];
+        *n_free = 0;
+
         for slot in self.slots.values_mut() {
-            if let Some(block) = slot.block() {
-                let start = Blocks::<P>::start(block);
-                let class = old.entries[start].words().1;
-                *slot = P::in_block((entries.len() / UNIT) as u32);
-                entries.extend_from_slice(&old.entries[start..][..UNIT << class]);
+            if let Some(List { block, len }) = slot.list() {
+                let (used, before) = words[block as usize / WORD];
+                let before_in_word = used & ((1 << (block as usize % WORD)) - 1);
+                let block = before + before_in_word.count_ones();
+                *slot = P::in_list(List { block, len });
             }
         }
     }
@@ -359,27 +426,31 @@ fn keep_survivors<P: Posting>(
     blocks: &mut Blocks<P>,
     dead: &impl Fn(P) -> bool,
 ) -> bool {
-    let Some(block) = slot.block() else {
+    let Some(list) = slot.list() else {
         return !dead(*slot);
     };
-    let before = blocks.list(block).len();
-    let left = blocks.erase(block, dead);
-    if left == before {
+    let left = blocks.erase(list, dead);
+    if left == list.len {
         return true;
     }
+    let class = class_of(list.len);
     if left <= 1 {
-        if let [only] = *blocks.list(block) {
-            *slot = only;
-        }
-        blocks.release(block);
+        *slot = blocks.entries[Blocks::<P>::start(list.block)];
+        blocks.release(list.block, class);
         return left == 1;
     }
-    let fits = ((left + 1).div_ceil(UNIT))
-        .next_power_of_two()
-        .trailing_zeros();
-    if fits < blocks.entries[Blocks::<P>::start(block)].words().1 {
-        *slot = P::in_block(blocks.move_list(block, fits));
+    let mut shorter = List { len: left, ..list };
+    let fits = class_of(left);
+    if fits != class {
+        let block = blocks.take(fits);
+        let from = Blocks::<P>::start(list.block);
+        blocks
+            .entries
+            .copy_within(from..from + left as usize, Blocks::<P>::start(block));
+        blocks.release(list.block, class);
+        shorter.block = block;
     }
+    *slot = P::in_list(shorter);
     true
 }
 
@@ -417,49 +488,30 @@ pub(super) struct Catalog<P> {
     vacant: Vec<u32>,
     /// Number of set bits in `live`.
     live_count: usize,
-    /// Keys dropped for having more postings than the limit. They stay
-    /// suppressed for the lifetime of the index, **including after the
-    /// references that pushed them over the limit are removed**: a later
-    /// reference carrying such a key is not matched on it. A lower limit on a
-    /// later insert stops only the keys that insert touches, and a higher one
-    /// does not bring stopped keys back.
-    stopped: HashSet<u32>,
 }
 
 impl<P: Posting> Catalog<P> {
-    /// A catalog of the references `fps` describes, with `postings` (about
-    /// `n_postings` of them) in reference order.
-    ///
-    /// # Panics
-    ///
-    /// Panics if there are more than `u32::MAX` references.
-    pub(super) fn build(
-        fps: Vec<f32>,
-        n_postings: usize,
-        postings: impl Iterator<Item = (u32, P)>,
-        limit: u32,
-    ) -> Self {
-        assert!(
-            fps.len() <= u32::MAX as usize,
-            "reference count exceeds u32::MAX"
-        );
-        let mut map = PostingMap::with_capacity(n_postings / 2);
-        for (key, posting) in postings {
-            map.push(key, posting);
-        }
-        let stopped = map.remove_longer_than(limit);
-        if map.blocks.n_free > map.blocks.entries.len() / 8 {
-            map.pack_blocks();
-        } else {
-            map.blocks.entries.shrink_to_fit();
-        }
+    /// An empty catalog with room for `n_refs` references that have
+    /// `n_postings` postings between them.
+    pub(super) fn with_capacity(n_refs: usize, n_postings: usize) -> Self {
         Self {
-            postings: map,
-            live: vec![true; fps.len()],
-            live_count: fps.len(),
-            fps,
+            postings: PostingMap::with_capacity(n_postings / 2),
+            fps: Vec::with_capacity(n_refs),
+            live: Vec::with_capacity(n_refs),
             vacant: Vec::new(),
-            stopped,
+            live_count: 0,
+        }
+    }
+
+    /// Give back what growing left over, once every reference is in.
+    pub(super) fn trim(&mut self) {
+        // Free entries worth the time it takes to close the gaps.
+        const MANY: usize = 1 << 16;
+        let blocks = &mut self.postings.blocks;
+        if blocks.n_free > MANY.min(blocks.entries.len() / 8) {
+            self.postings.pack_blocks();
+        } else {
+            blocks.entries.shrink_to_fit();
         }
     }
 
@@ -469,42 +521,45 @@ impl<P: Posting> Catalog<P> {
         self.postings.reserve(n_postings / 2);
     }
 
-    /// Append a reference and return its id: the most recently vacated one,
-    /// or the next new one. `postings` gives its `n_postings` entries for
-    /// the id it is handed.
+    /// Append a reference and return its id, the most recently vacated one or
+    /// the next new one. `postings` gives its entries for the id it is handed;
+    /// [`reserve`](Self::reserve) room for them first, once for many.
     ///
-    /// Stopped keys are skipped, and a key is stopped the moment a push takes
-    /// it over `limit`. Under a fixed limit every existing list satisfies it
-    /// and lists grow one posting at a time, so this leaves the same map as
-    /// pruning after the last push, without ever holding more than
-    /// `limit + 1` postings of a key.
+    /// A key that occurs more than `limit` times in the reference is left
+    /// out. The count is over this reference alone, so what is stored does not
+    /// depend on the rest of the catalog or on the order things were added in.
     ///
     /// # Panics
     ///
-    /// Panics if the catalog already holds `u32::MAX` live references.
+    /// Panics if the catalog already holds [`MAX_REFS`] references.
     pub(super) fn insert<I: Iterator<Item = (u32, P)>>(
         &mut self,
         fps: f32,
-        n_postings: usize,
         postings: impl FnOnce(u32) -> I,
         limit: u32,
     ) -> usize {
         let rid = self.vacant.pop().unwrap_or_else(|| {
-            assert!(
-                self.fps.len() < u32::MAX as usize,
-                "reference count exceeds u32::MAX"
-            );
+            assert!(self.fps.len() < MAX_REFS, "reference count exceeds 2^31");
             self.fps.len() as u32
         });
-        self.reserve(n_postings);
+        // The postings of this reference are the last of every list, so it has
+        // more than `limit` under a key when the one that many places before
+        // the last is its own. That is so for the first time when the one
+        // before that is not.
+        let mut too_many = Vec::new();
+        let limit = limit as usize;
         for (key, posting) in postings(rid) {
-            if self.stopped.contains(&key) {
-                continue;
+            let len = self.postings.push(key, posting);
+            if len > limit {
+                let list = self.postings.get(key);
+                let is_own = |back: usize| list[len - 1 - back].ref_id() == rid;
+                if is_own(limit) && (len == limit + 1 || !is_own(limit + 1)) {
+                    too_many.push(key);
+                }
             }
-            if self.postings.push(key, posting) > limit as usize {
-                self.postings.remove(key);
-                self.stopped.insert(key);
-            }
+        }
+        for key in too_many {
+            self.postings.erase_key(key, |p| p.ref_id() == rid);
         }
         let id = rid as usize;
         store_at(&mut self.fps, id, fps);
@@ -543,22 +598,36 @@ impl<P: Posting> Catalog<P> {
     ///
     /// Dropping emptied keys is what keeps enroll/erase churn from growing
     /// the map without bound.
-    pub(super) fn erase_vacated(&mut self) {
+    pub(super) fn erase_vacated(&mut self, dead: &[u32]) {
         let live = &self.live;
-        self.postings.erase(|p| !live[p.ref_id() as usize]);
+        match dead {
+            [] => return,
+            // Worth a loop of its own: it need not look anything up.
+            [only] => self.postings.erase(|p| p.ref_id() == *only),
+            _ => self
+                .postings
+                .erase(|p| live.get(p.ref_id() as usize) == Some(&false)),
+        }
         self.postings.shrink_if_sparse();
     }
 
-    /// [`erase_vacated`](Self::erase_vacated) when all their postings are
-    /// known to be under `keys`: visits those lists only.
-    ///
-    /// Each distinct key is visited once. Without the deduplication a
-    /// reference that repeats a key would re-scan its whole list per repeat.
-    pub(super) fn erase_vacated_keys(&mut self, mut keys: Vec<u32>) {
-        keys.sort_unstable();
-        keys.dedup();
+    /// [`erase_vacated`](Self::erase_vacated) when `keys` holds what each
+    /// reference has postings under, which loses the entries of `dead`: visits
+    /// those lists only, unless there are so many that one pass over the map is
+    /// cheaper.
+    pub(super) fn erase_vacated_keys(&mut self, dead: &[u32], keys: &mut [Vec<u32>]) {
+        let mut theirs = Vec::new();
+        for &rid in dead {
+            theirs.extend_from_slice(&core::mem::take(&mut keys[rid as usize]));
+        }
+        if theirs.len() > self.postings.len() / 4 {
+            self.erase_vacated(dead);
+            return;
+        }
+        theirs.sort_unstable();
+        theirs.dedup();
         let live = &self.live;
-        for key in keys {
+        for key in theirs {
             self.postings.erase_key(key, |p| !live[p.ref_id() as usize]);
         }
         self.postings.shrink_if_sparse();
@@ -571,15 +640,70 @@ impl<P: Posting> Catalog<P> {
 
     /// Heap bytes held.
     pub(super) fn heap_bytes(&self) -> usize {
-        #[cfg(feature = "std")]
-        let stopped = table_bytes::<u32>(self.stopped.capacity());
-        #[cfg(not(feature = "std"))]
-        let stopped = self.stopped.len() * (size_of::<u32>() + BTREEMAP_NODE_OVERHEAD);
         self.postings.heap_bytes()
-            + stopped
             + self.fps.capacity() * size_of::<f32>()
             + self.live.capacity() * size_of::<bool>()
             + self.vacant.capacity() * size_of::<u32>()
+    }
+}
+
+/// Longer lists than this are never read when a query is over its budget.
+const MAX_LENGTH: usize = 1 << 16;
+
+/// The posting lists a query reads, and how many of its keys that covers.
+pub(super) struct Lists<'a, P> {
+    /// `(index of the key in the query, its postings)` in query order, without
+    /// the empty ones.
+    pub(super) lists: Vec<(u32, &'a [P])>,
+    /// Keys looked up, found or not. Less than the query has only if its lists
+    /// were too long in total.
+    pub(super) n_keys: usize,
+}
+
+impl<P: Posting> Catalog<P> {
+    /// Look up `keys`. If they have more than `budget` postings altogether,
+    /// the longest lists are left out until the rest fits.
+    ///
+    /// On a large catalog that keeps the time and memory of a query bounded,
+    /// and drops the keys that say least: a key half the references share
+    /// hardly tells them apart.
+    pub(super) fn lists(
+        &self,
+        keys: impl ExactSizeIterator<Item = u32>,
+        budget: usize,
+    ) -> Lists<'_, P> {
+        let mut n_keys = keys.len();
+        let mut lists: Vec<(u32, &[P])> = Vec::with_capacity(n_keys);
+        let found = (0..).zip(keys.map(|key| self.postings.get(key)));
+        lists.extend(found.filter(|(_, list)| !list.is_empty()));
+        let total: usize = lists.iter().map(|(_, list)| list.len()).sum();
+        if total > budget {
+            // Postings in the lists of each length. Longer ones than this has
+            // room for do not fit.
+            let mut of_length = alloc::vec![0; budget.min(MAX_LENGTH) + 1];
+            for (_, list) in &lists {
+                if let Some(n) = of_length.get_mut(list.len()) {
+                    *n += list.len();
+                }
+            }
+            // All lists shorter than `cut` fit, and the first few as long.
+            let mut left = budget;
+            let mut cut = 0;
+            while let Some(&n) = of_length.get(cut)
+                && n <= left
+            {
+                left -= n;
+                cut += 1;
+            }
+            let all = lists.len();
+            lists.retain(|(_, list)| {
+                let at_cut = list.len() == cut && list.len() <= left;
+                left -= if at_cut { cut } else { 0 };
+                list.len() < cut || at_cut
+            });
+            n_keys -= all - lists.len();
+        }
+        Lists { lists, n_keys }
     }
 }
 
@@ -598,33 +722,60 @@ pub(super) fn store_at<T>(column: &mut Vec<T>, id: usize, value: T) {
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+    use alloc::vec;
 
     // The point of the layout: a slot is the key and one posting.
     const _: () = assert!(size_of::<(u32, (u32, u32))>() == 12);
     const _: () = assert!(size_of::<(u32, (u32, u32, u32))>() == 16);
 
+    /// However the free blocks are found, closing the gaps keeps every list.
+    #[test]
+    fn packing_keeps_every_list() {
+        // Lists that outgrew their blocks leave many free ones behind, next to
+        // few other keys or to very many.
+        for n_single in [0, 400_000] {
+            let mut map = PostingMap::<(u32, u32)>::with_capacity(0);
+            for posting in 0..40 {
+                for key in (0..500).filter(|key| posting < key % 41) {
+                    map.push(key, (key, posting));
+                }
+            }
+            (0..n_single).for_each(|i| assert_eq!(map.push(1_000 + i, (i, 0)), 1));
+            let n_free = map.blocks.n_free;
+            assert!(n_free > 1_000);
+            assert_eq!(n_free < map.slots.len() / 8, n_single > 0);
+
+            let n_entries = map.blocks.entries.len();
+            map.pack_blocks();
+            check_blocks(&map);
+            assert_eq!(map.blocks.n_free, 0);
+            assert_eq!(map.blocks.entries.len(), n_entries - n_free);
+            for key in 0..500 {
+                let expected: Vec<_> = (0..key % 41).map(|posting| (key, posting)).collect();
+                assert_eq!(map.get(key), expected, "key {key}");
+            }
+            (0..n_single).for_each(|i| assert_eq!(map.get(1_000 + i), [(i, 0)]));
+        }
+    }
+
     /// Every entry belongs to exactly one block, held by one slot or free.
     fn check_blocks<P: Posting>(map: &PostingMap<P>) {
         let blocks = &map.blocks;
         let mut owner = vec![0; blocks.entries.len()];
-        let mut claim = |block: u32| {
-            let start = Blocks::<P>::start(block);
-            let class = blocks.entries[start].words().1;
-            owner[start..start + (UNIT << class)]
-                .iter_mut()
-                .for_each(|n| *n += 1);
-            UNIT << class
+        let mut claim = |block: u32, class: u32| {
+            let (start, size) = (Blocks::<P>::start(block), Blocks::<P>::size(class));
+            owner[start..start + size].iter_mut().for_each(|n| *n += 1);
+            size
         };
-        for block in map.slots.values().filter_map(|slot| slot.block()) {
-            let size = claim(block);
-            let len = blocks.list(block).len();
-            assert!(len >= 2 && len < size, "{len} in {size}");
+        for list in map.slots.values().filter_map(|slot| slot.list()) {
+            assert!(list.len >= 2);
+            claim(list.block, class_of(list.len));
         }
         let mut n_free = 0;
-        for &first in &blocks.free {
+        for (class, &first) in (0..).zip(&blocks.free) {
             let mut block = first;
             while block != NO_BLOCK {
-                n_free += claim(block);
+                n_free += claim(block, class);
                 block = blocks.entries[Blocks::<P>::start(block)].words().0;
             }
         }
@@ -661,25 +812,6 @@ mod tests {
                             v.retain(|p| p.0 != gone);
                         }
                     }
-                    3 => {
-                        let key = next() % 12;
-                        map.remove(key);
-                        plain.remove(&key);
-                    }
-                    4 => {
-                        let limit = 4 + next() % 40;
-                        let removed = map.remove_longer_than(limit);
-                        let long: Vec<u32> = plain
-                            .iter()
-                            .filter(|(_, v)| v.len() > limit as usize)
-                            .map(|(&key, _)| key)
-                            .collect();
-                        assert_eq!(removed.len(), long.len());
-                        for key in long {
-                            assert!(removed.contains(&key));
-                            plain.remove(&key);
-                        }
-                    }
                     _ => {
                         let (key, posting) = (next() % 12, (next() % 5, next()));
                         let list = plain.entry(key).or_default();
@@ -697,6 +829,69 @@ mod tests {
                 check_blocks(&map);
             }
         }
+    }
+
+    /// A list lives in the smallest block that holds it, and a block of every
+    /// class starts at a whole unit.
+    #[test]
+    fn block_sizes_grow_by_half_or_a_third() {
+        type B = Blocks<(u32, u32)>;
+        assert_eq!([0, 1, 2, 3, 4, 5, 6].map(B::size), [2, 4, 6, 8, 12, 16, 24]);
+        for len in 2..5_000_u32 {
+            let class = class_of(len);
+            assert!(B::size(class) >= len as usize, "{len}");
+            assert!(class == 0 || B::size(class - 1) < len as usize, "{len}");
+            assert_eq!(B::size(class) % UNIT, 0);
+        }
+        assert!(class_of(IS_LIST - 1) < 64);
+    }
+
+    #[test]
+    fn a_key_one_reference_repeats_too_often_is_left_out_for_it() {
+        for limit in 0..5_u32 {
+            let mut catalog: Catalog<(u32, u32)> = Catalog::with_capacity(0, 0);
+            // Key 7 one to five times, key 9 always once.
+            for times in 1..=5 {
+                let keys = core::iter::repeat_n(7, times).chain([9]);
+                catalog.insert(62.5, |rid| keys.map(move |key| (key, (rid, 0))), limit);
+            }
+            let refs = |key| -> Vec<u32> {
+                let mut refs: Vec<u32> = catalog.postings.get(key).iter().map(|p| p.0).collect();
+                refs.dedup();
+                refs
+            };
+            assert_eq!(refs(7), (0..limit).collect::<Vec<_>>(), "limit {limit}");
+            let all = if limit == 0 { 0 } else { 5 };
+            assert_eq!(refs(9), (0..all).collect::<Vec<_>>(), "limit {limit}");
+            check_blocks(&catalog.postings);
+        }
+    }
+
+    #[test]
+    fn over_budget_a_query_reads_the_shortest_lists() {
+        let mut catalog: Catalog<(u32, u32)> = Catalog::with_capacity(0, 0);
+        // Key 1 has eight postings, key 2 has two and key 3 has one.
+        for r in 0..8 {
+            let keys: &[u32] = match r {
+                0 => &[1, 2, 3],
+                4 => &[1, 2],
+                _ => &[1],
+            };
+            catalog.insert(
+                62.5,
+                |rid| keys.iter().map(move |&key| (key, (rid, 0))),
+                100,
+            );
+        }
+        let read = |budget| {
+            let found = catalog.lists([1, 3, 4, 2].into_iter(), budget);
+            let read: Vec<u32> = found.lists.iter().map(|&(i, _)| i).collect();
+            (read, found.n_keys)
+        };
+        assert_eq!(read(11), (vec![0, 1, 3], 4));
+        assert_eq!(read(10), (vec![1, 3], 3));
+        assert_eq!(read(2), (vec![1], 2));
+        assert_eq!(read(0), (vec![], 1));
     }
 
     #[test]

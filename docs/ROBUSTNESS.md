@@ -91,14 +91,14 @@ For each algorithm (Wang, Panako, Haitsma):
 
 ## Published Numbers
 
-Measured on the Galway corpus (16 s), `audiofp` v0.3.x:
+Measured on the Galway corpus (16 s), `audiofp` v0.5.0:
 
 | Codec | Wang (Jaccard) | Panako (Jaccard) | Haitsma (bit-sim) |
 |-------|---------------|-----------------|-------------------|
 | WAV/FLAC (lossless) | 1.000 | — | 1.000 |
-| MP3 128 kbps | 0.40 | 0.45 | 0.93 |
-| OGG-Vorbis | 0.36 | 0.42 | 0.91 |
-| AAC (M4A) | 0.50 | 0.54 | 0.77 |
+| MP3 128 kbps | 0.40 | 0.49 | 0.93 |
+| OGG-Vorbis | 0.36 | 0.49 | 0.90 |
+| AAC (M4A) | 0.50 | 0.59 | 0.77 |
 | AIFF (lossless) | 1.000 | — | — |
 | **Cross-track (different song)** | **0.001** | — | — |
 
@@ -118,10 +118,40 @@ cargo test --test codec_extended --all-features -- --nocapture
 cargo test --all-features -- --nocapture 2>&1 | grep -E "(Jaccard|bit-sim|overlap)"
 ```
 
+### Recognition on 143 recordings
+
+The defaults of the matchers and the maps of `calibrated_score` come from 143
+recordings that are not part of the repository, one minute of each. A clip that
+starts 20.5 s in is changed and matched against its own recording, with the
+default settings. The tables give the percentage found, at the right place
+(within 0.6 s). *Speed* moves the pitch along, as on a record; *tempo* keeps it.
+Noise is white.
+
+Clips of 10 s, v0.5.0, and in brackets the commit before the new Panako hash,
+Haitsma bands, matchers and thresholds:
+
+| Matcher | unchanged | speed ±2 % | ±5 % | ±10 % | tempo ±2 % | ±5 % | noise 10 dB | 3 dB | MP3 |
+|---------|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Wang | 99 (99) | 0 (0) | 0 (0) | 0 (0) | 88 (1) | 0 (0) | 87 (57) | 66 (21) | 98 (90) |
+| Panako | 99 (99) | 100 (0) | 99 (0) | 99 (0) | 99 (87) | 100 (92) | 93 (68) | 78 (41) | 97 (85) |
+| Haitsma | 100 (100) | 41 (23) | 0 (0) | 0 (0) | 99 (95) | 33 (3) | 90 (87) | 66 (65) | 99 (99) |
+
+Clips of 5 s:
+
+| Matcher | unchanged | speed ±2 % | ±5 % | ±10 % | tempo ±2 % | ±5 % | noise 10 dB | 3 dB | MP3 |
+|---------|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Wang | 97 (97) | 0 (0) | 0 (0) | 0 (0) | 92 (44) | 10 (0) | 84 (53) | 64 (25) | 97 (87) |
+| Panako | 99 (97) | 98 (0) | 98 (0) | 97 (0) | 96 (85) | 98 (87) | 90 (62) | 70 (36) | 96 (76) |
+| Haitsma | 100 (100) | 30 (24) | 0 (0) | 0 (0) | 99 (99) | 98 (94) | 84 (85) | 55 (55) | 99 (99) |
+
+Every clip is also matched against the 142 other recordings: 284 284 comparisons
+per matcher and clip length, none of which matches. They come from 143
+recordings, so they are not that many independent trials.
+
 ### Threshold Calibration
 
-Issue #104 — matcher threshold defaults are calibrated against the full
-real-audio catalog (17 tracks, 29 files, same-track cross-codec pairs vs
+Issue #104 — the defaults must also hold on the real-audio catalog of the
+repository (17 tracks, 29 files, same-track cross-codec pairs vs
 cross-track pairs). The sweep lives in
 [`tests/threshold_calibration.rs`](../tests/threshold_calibration.rs):
 
@@ -130,18 +160,17 @@ cross-track pairs). The sweep lives in
 cargo test --test threshold_calibration --features all-codecs -- --ignored --nocapture
 ```
 
-Measured on the catalog (`audiofp` v0.4.1, 17-track corpus):
+Measured on the catalog (`audiofp` v0.5.0, 17-track corpus):
 
 | Matcher | Positives (n=24) score | Positives prom | Negatives (n=136) score | Negatives prom |
 |---------|------------------------|----------------|------------------------|----------------|
-| Wang | 0.405 – 1.00 | ≥ 263.5 | 0.000 – 0.001 | ≤ 3.8 |
-| Haitsma | 0.888 – 1.00 | ≥ 4.5 | 0.000 – 0.573 | ≤ 1.2 |
-| Panako | 0.394 – 1.00 | ≥ 6.9 | 0.000 – 0.003 | ≤ 1.0 |
+| Wang | 0.405 – 1.00 | ≥ 263.5 | 0.000 – 0.002 | ≤ 3.8 |
+| Haitsma | 0.888 – 1.00 | ≥ 50.8 | 0.000 – 0.530 | ≤ 2.4 |
+| Panako | 0.438 – 1.00 | ≥ 250.1 | 0.000 – 0.002 | ≤ 4.6 |
 
 Every positive pair clears the shipped defaults and every negative pair
 fails them (pinned by `*_defaults_separate_all_pairs` in the same file).
-Score margins are ≥ 0.35 in all three matchers, so the defaults are not
-tuned to the corpus edge — they sit a wide margin from the first FP/FN.
+Score margins are ≥ 0.35 in all three matchers.
 
 ### Speed and tempo changes
 
@@ -152,21 +181,19 @@ table gives how many of the 17 clips are found, at the right place:
 
 | Matcher | unchanged | speed −2 % | +2 % | −5 % | +5 % | tempo −2 % | +2 % | −5 % | +5 % |
 |---------|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Wang | 17 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| Panako | 17 | 0 | 0 | 0 | 0 | 16 | 16 | 16 | 15 |
-| Haitsma | 17 | 14 | 1 | 0 | 0 | 17 | 17 | 2 | 5 |
+| Wang | 17 | 0 | 0 | 0 | 0 | 17 | 17 | 1 | 1 |
+| Panako | 17 | 17 | 17 | 17 | 17 | 17 | 17 | 17 | 17 |
+| Haitsma | 17 | 11 | 9 | 0 | 0 | 17 | 17 | 9 | 9 |
 
-Panako copes with another tempo but not with another pitch, because its hash
-holds exact frequency differences. Haitsma copes with small changes, and with
-slower playback better than faster: its bands are a semitone wide, and in music
-tuned to A440 the notes lie nearer to the upper edge of theirs.
-[#160](https://github.com/themankindproject/audiofp/issues/160) has the plans
-for both.
+Panako's hash is made of ratios, of frequencies and of times, which neither kind
+of change alters, and its matcher reports the speed to within 0.4 %. Wang and
+Haitsma have no tempo model. They find a clip as long as enough of it lines up at
+one offset and the pitch stays where it was; Haitsma's bands, a semitone wide,
+also stand a small change of pitch.
 
 Every clip is also matched against the 16 other tracks. None of those 2 448
-pairs per matcher matches. The highest scores among them are 0.011 (Wang), 0.004
-(Panako) and 0.555 (Haitsma), against thresholds of 0.15, 0.15 and 0.65. The
-pairs come from 17 recordings, so they are not 2 448 independent trials.
+pairs per matcher matches. The highest scores among them are 0.011 (Wang), 0.005
+(Panako) and 0.556 (Haitsma), against thresholds of 0.05, 0.05 and 0.60.
 
 ```bash
 cargo test --features all-codecs --test speed -- --nocapture --test-threads 1
@@ -174,8 +201,8 @@ cargo test --features all-codecs --test speed -- --nocapture --test-threads 1
 
 ### Calibrated confidence (issue #136)
 
-Raw scores live in incompatible units per algorithm (landmark contrib
-ratio, `1 − BER`) and prominence has a different formula per
+Raw scores live in incompatible units per algorithm (share of landmarks
+found, `1 − BER`) and prominence has a different formula per
 matcher, so thresholds do not transfer and matchers cannot be fused
 without user-invented normalization. `calibrated_score` (one inherent
 method per matcher plus query-side helpers on `WangIndex` /
@@ -184,36 +211,22 @@ maps each algorithm's score through a closed-form two-parameter logistic
 onto one shared probability scale. Raw fields, configs, thresholds, and
 `is_match` semantics are untouched.
 
-Design note — why closed-form, not fitted: the corpus separates perfectly
-with wide margins (n=24 positives, n=136 negatives), so fitting logistic
-coefficients would be statistically meaningless (perfect separation gives
-degenerate infinite weights). Each map instead anchors `mid` at the
-measured score-gap midpoint with slope `k` taking the gap edges to
-≈0.01/0.99. Two auditable numbers per algorithm, versioned with the
-algorithm name (`WANG_V1_*`); a future `wang-v2` must not silently reuse
-`v1` calibration.
+The maps come from the scores of the 143 recordings above, as clips of 2.2 to
+10 s, against themselves and against each other. The highest score between two
+different recordings is 0.045 for Wang and 0.035 for Panako, both in clips of
+2.2 s (0.016 and 0.024 in clips of 10 s), and 0.57 for Haitsma, in clips of 5 s.
 
-Measured on the same catalog (`audiofp` v0.4.1, maps in this tree):
+| Matcher | Map | Default threshold | Highest wrong pair maps to |
+|---------|-----|---:|---:|
+| Wang | σ(200·(score − 0.05)) | 0.05 | 0.27 |
+| Panako | σ(200·(score − 0.05)) | 0.05 | 0.05 |
+| Haitsma | σ(80·(score − 0.60)) | 0.60 | 0.09 |
 
-| Matcher | Map | FPR @ 0.5 / 0.9 / 0.99 | TPR @ 0.5 / 0.9 / 0.99 |
-|---------|-----|------------------------|------------------------|
-| Wang (`mid` 0.20, `k` 22) | σ(22·(score − 0.20)) | 0/136 at all three | 24/24, 24/24, 23/24 |
-| Haitsma (`mid` 0.73, `k` 29) | σ(29·(score − 0.73)) | 0/136 at all three | 24/24, 24/24, 23/24 |
-| Panako (`mid` 0.24, `k` 19) | σ(19·(score − 0.24)) | 0/136 at all three | 24/24, 24/24, 22/24 |
-
-The sub-24/24 cells at the 0.99 cutoff are exact arithmetic, not a
-measurement gap: the weakest positives sit just under 0.99 by
-construction — Wang 0.405 → ≈0.989, Haitsma 0.888 → ≈0.990, Panako's new
-0.394 edge (an acidjazz ogg pair from the corpus expansion; the map was
-fit when the edge was 0.480) → ≈0.949. Every other positive maps above
-its row's cutoff. The maps are unchanged: all 24 positives still score
-≥ 0.94 and all 136 negatives ≤ 0.011, so separation is intact — the
-corpus grew under fixed constants, and the table reports that honestly
-rather than refitting a week after release.
-
-Caveats, stated plainly: the corpus is small (24 positives), so these
-tables confirm separation, not a fitted ROC — any threshold between the
-gap edges achieves the same perfect split.
+Even odds lie at the default threshold. That is deliberately careful: a logistic
+regression on the same scores puts them lower, between 0.008 and 0.029 for Wang
+and Panako, and makes the maps steeper. But 143 recordings are not every
+recording. The constants have a version of their own (`WANG_V2_*`), so a stored
+probability can be told from one of another map.
 
 Recalibration recipe (custom catalogs — skewed genres, dense remixes):
 
@@ -223,8 +236,7 @@ Recalibration recipe (custom catalogs — skewed genres, dense remixes):
 2. Read off the score gap: `neg_max` (highest negative score) and
    `pos_min` (lowest positive score).
 3. Set `mid = (neg_max + pos_min) / 2` and `k = 2·ln(99) / (pos_min −
-   neg_max)` (≈9.19 / gap width) — this maps the gap edges to 0.01/0.99
-   exactly as the shipped constants do.
+   neg_max)` (≈9.19 / gap width) — this maps the gap edges to 0.01/0.99.
 4. If the classes overlap (no clean gap), the closed form does not apply —
    fit a real logistic regression on your pair scores instead; the two
    coefficients slot into the same call sites.

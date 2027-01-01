@@ -77,6 +77,72 @@ For `DecodeLimits`, use `bytes`, `samples` or `both`, then `strict` and
 `CachedFingerprint` a `_` arm. With a `MelFilterBank`, write `fb.n_mels()` for
 `fb.n_mels`.
 
+### Fingerprints (breaking, 0.5.0)
+
+**Panako and Haitsma fingerprints made by 0.4 cannot be compared with those of
+0.5.** Extract the audio again.
+
+**Wang fingerprints stay valid.** 0.5 makes the same hashes as 0.4.9 to the bit
+(`wang-v1`), from samples and from files that it decodes and resamples, and reads
+the `.afp` files of 0.4. Compared on 323 files with 1.4 million hashes, offline
+and streaming. The one exception is a damaged file that loses audio while it is
+decoded; see "Decoded audio".
+
+- **Panako finds recordings played at another speed** (`panako-v3`). The hash
+  holds ratios of frequencies instead of differences in FFT bins, which a change
+  of speed moved. Peaks are interpolated between bins and frames first. Of 143
+  recordings, 99 to 100 % are found from a 10 s clip played 2, 5 or 10 % faster or
+  slower; it was none.
+- **`PanakoHash` has no `t_b`**, which nothing read, and is 12 bytes instead
+  of 16.
+- **Haitsma's bands start at 304.5 Hz** and end at 2030 (`haitsma-v2`), so that
+  notes tuned to A440 have about as much room above as below. Clips played 2 %
+  faster or slower: 41 % found instead of 23 %.
+- **`Peak` has `f_frac` and `t_frac`**, its position between bins and
+  frames, in place of the private padding, and the methods `bin_position` and
+  `frame_position`.
+- **`.afp` files of the old Panako and Haitsma are rejected** with an error that
+  names the algorithm. The new ones have their own ids (3 and 4).
+- **The Slaney mel scale has its constant to full precision**, which changes the
+  last bits of a log-mel spectrogram.
+
+### Matching (breaking, 0.5.0)
+
+- **Lower default thresholds.** `min_score` is 0.05 instead of 0.15 for Wang and
+  Panako; `max_ber` is 0.40 instead of 0.35 for Haitsma. In 284 284 comparisons
+  of different recordings per matcher none matches. In noise of 3 dB, Wang finds
+  66 % of 10 s clips instead of 21 %, and Panako 78 % instead of 41 %.
+  `docs/ROBUSTNESS.md` has the tables.
+- **`min_moments`**, new for Wang and Panako: the evidence must come from at least
+  2 different quarter seconds of the query. One drum hit can give dozens of
+  hashes that agree by themselves.
+- **`PanakoMatcher` fits the line by least squares** over the whole query instead
+  of RANSAC. It finds a long query at another tempo whole, not one part of it.
+  `ransac_refine` is gone. `score` counts query hashes, each once.
+  `prominence` compares the line with parallel ones.
+- **`PanakoIndex` gives the same result as `PanakoMatcher`**, including an
+  exact `time_scale`.
+- **`HaitsmaMatcher` picks the most significant alignment**: how many standard
+  deviations its error rate lies below chance. By the rate alone, one of many
+  short overlaps won by luck. `prominence` is that number, in the index as well,
+  and the new `min_significance` (6.0) is its threshold. `score` is lower than
+  `1 − BER` when only part of the shorter side overlaps.
+- **Silence shared by both sides is not evidence** for Haitsma. Two clips padded
+  with zeros matched on the padding.
+- **A hash is left out of an index only if one reference repeats it** more than
+  `max_postings_per_hash` times. All references used to count together, so the
+  more tracks an index had, the more of their hashes it lost.
+- **A query reads a limited number of postings**, those of its least common hashes:
+  for each of its hashes 64 on average with `WangIndex` and 32 with `PanakoIndex`,
+  and 16 384 in any case. That bounds the time on a large catalog. It takes the
+  place of the limit per hash over the whole catalog, and costs less: simulated
+  with 14 300 tracks and noise of 3 dB, Wang finds 64 % of 10 s clips instead of
+  43 %.
+- **`HaitsmaIndex` compares at most 4 096 references per query**, those with the
+  most hits.
+- **`calibrated_score` has new maps**, and the constants are named `*_V2_*`.
+  Even odds lie at the default threshold.
+
 ### Errors (breaking, 0.5.0)
 
 - **A decode failure keeps its kind.** The `IoError` had the kind `Other`
@@ -133,16 +199,37 @@ For `DecodeLimits`, use `bytes`, `samples` or `both`, then `strict` and
   abandons the others at the error rate it reaches: 1.5× faster (6.8 → 4.4 ms)
   for a query with one true match among 5 000 candidates. A query without a
   match, or for the ten best, takes up to 2 % longer. Results are the same.
-- `PanakoMatcher` stops counting a line's inliers once it cannot beat the best
-  line. Too small a gain to measure on real tracks.
+- **The indexes are faster and smaller.** Against the version before the new
+  hashes and matchers, on 143 recordings and on synthetic catalogs of 30 to
+  4 000 tracks:
+
+  | | `WangIndex` | `PanakoIndex` | `HaitsmaIndex` |
+  |---|---|---|---|
+  | Query, recordings | 31 % less time | 34 % less | 4 % less |
+  | Query, 30 to 100 tracks | 14 to 23 % less | the same | the same |
+  | Query, 800 to 4 000 tracks | 13 to 28 % less | 48 to 52 % less | 15 to 20 % less |
+  | `build` | 2 to 16 % less | 1 to 27 % less | 9 to 20 % less |
+  | `insert` and `remove` | 4 to 66 % less | 6 to 69 % less | up to 9 % less |
+  | Memory | 3 to 16 % less | 0.2 to 39 % less | 8 to 10 % less |
+
+  Posting lists have no header and sizes closer to their length. A query counts
+  the hits of each reference before it writes any down, and stops as soon as no
+  other can win. `remove` reads all lists in order instead of going from one to
+  the next.
+- **1:1 matching** of a 10 s clip with a recording of 60 s is 7 to 9 % faster with
+  `WangMatcher`, 6 % with `PanakoMatcher` and 27 % with `HaitsmaMatcher` if it is
+  the same recording, and 27 %, 18 % and up to 4 % faster if it is another.
+- **Wang extraction is up to 12 % faster**, and Panako's takes no longer than before
+  in spite of the interpolated peaks.
 
 ### Internal
 
 - `tests/speed.rs` pins how many of 17 real tracks each matcher finds from a
   10 s clip played 2 or 5 % slower or faster, with and without the pitch
   moving, and checks 2 448 pairs of different tracks per matcher for false
-  matches. Panako finds 15 or 16 with the pitch kept and none when it moves.
-  `docs/ROBUSTNESS.md` has the table.
+  matches. Panako finds all of them.
+- The `*_pitch1.wav` fixtures play 12 % faster as well as a semitone higher. The
+  note on them said the tempo was kept.
 - `USAGE.md`, `BENCHMARKS.md` and `ROBUSTNESS.md` moved to `docs/`.
   `BREAKING-PROPOSALS.md` is gone; what was still open in it is in #160.
 

@@ -119,7 +119,7 @@ pub(crate) fn check_peaks(peaks: &[Peak]) -> Result<()> {
 /// (≈ 110 KB) instead of three `n_frames × n_bins` buffers (≈ 39 MB per
 /// minute of audio). The picker compares powers and converts only the peaks
 /// to dB. They are bit-identical to those of the full dB spectrogram; see
-/// [`PowerDb`] and [`crate::dsp::simd::db_into_split`].
+/// [`PowerDb`].
 pub(crate) struct FrontEnd {
     stft: ShortTimeFFT,
     picker: PeakPicker,
@@ -266,17 +266,8 @@ impl FrontEnd {
             self.stft
                 .process_frames_power(&frames[..batch], rows)
                 .expect("rows hold batch * n_bins values and every frame is exactly n_fft");
-            for (f, row) in (first..).zip(rows.chunks_exact_mut(n_bins)) {
-                if f + 1 < n_frames {
-                    self.picker.push_power(scale, row);
-                } else {
-                    // The dB conversion once ran over the whole spectrogram
-                    // at a time, whose last `len % 8` cells took the scalar
-                    // path. Stored fingerprints depend on that rounding.
-                    let scalar_from = n_bins - n_frames * n_bins % 8;
-                    crate::dsp::simd::db_into_split(row, scale.floor, scale.factor, scalar_from);
-                    self.picker.push_last_db(scale, row);
-                }
+            for (f, row) in (first..).zip(rows.chunks_exact(n_bins)) {
+                self.picker.push_power(scale, row);
                 let done = f + 1;
                 if done % interval == 0 && done < n_frames {
                     progress(weight * (done as f32 / n_frames as f32));
@@ -284,7 +275,7 @@ impl FrontEnd {
             }
             first += batch;
         }
-        let peaks = self.picker.finish();
+        let peaks = self.picker.finish_power(scale);
         progress(weight);
         (n_frames, peaks)
     }

@@ -16,14 +16,20 @@ use alloc::collections::VecDeque;
 #[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use super::peak_scan::{PeakScan, Plain, PowerDb};
 
 /// One peak emitted by [`PeakPicker`].
 ///
-/// `repr(C)` plus an explicit `_pad` field keeps the layout deterministic
-/// (12 bytes, no implicit padding) so the struct is `bytemuck::Pod` and can
-/// be stored directly in mmap'd files or shipped over a C ABI.
+/// `repr(C)` with no implicit padding (12 bytes), so the struct is
+/// `bytemuck::Pod` and can be stored directly in mmap'd files or shipped over
+/// a C ABI.
+///
+/// `t_frame` and `f_bin` name the loudest cell. The peak itself lies between
+/// cells: a parabola through the cell and its two neighbours along each axis
+/// says where, and [`frame_position`](Self::frame_position) and
+/// [`bin_position`](Self::bin_position) add that fraction.
 ///
 /// **Units of [`Peak::mag`]** depend entirely on what the upstream STFT
 /// feeds into the picker — `PeakPicker` is a pure algorithm with no
@@ -46,12 +52,30 @@ pub struct Peak {
     pub t_frame: u32,
     /// FFT bin index of the peak.
     pub f_bin: u16,
-    /// Explicit padding so the struct has no implicit gaps (required for
-    /// `bytemuck::Pod`).
-    pub _pad: u16,
+    /// How far the peak lies above the centre of `f_bin`, in 1/256 bin
+    /// (-128 to 127). 0 when unknown.
+    pub f_frac: i8,
+    /// How far the peak lies after the centre of `t_frame`, in 1/256 frame
+    /// (-128 to 127). 0 when unknown: the first and the last row of a
+    /// spectrogram have only one neighbour.
+    pub t_frac: i8,
     /// Magnitude at the peak. See the [struct docs](Peak) for unit
     /// conventions used by the in-tree extractors.
     pub mag: f32,
+}
+
+impl Peak {
+    /// Frequency of the peak in bins, with the fraction.
+    #[must_use]
+    pub fn bin_position(&self) -> f32 {
+        f32::from(self.f_bin) + f32::from(self.f_frac) / 256.0
+    }
+
+    /// Time of the peak in frames, with the fraction.
+    #[must_use]
+    pub fn frame_position(&self) -> f64 {
+        f64::from(self.t_frame) + f64::from(self.t_frac) / 256.0
+    }
 }
 
 /// Configuration for [`PeakPicker`].
@@ -253,12 +277,14 @@ impl PeakPicker {
             self.scan
                 .push(Plain, row, min, |peak| self.chosen.accept(peak));
         }
-        self.finish()
+        self.scan
+            .finish(Plain, min, |peak| self.chosen.accept(peak));
+        self.chosen.finish()
     }
 
     /// Start a row-streaming pick over an `(n_frames, n_bins)` spectrogram.
     /// Feed exactly `n_frames` rows with [`push_power`](Self::push_power),
-    /// then call [`finish`](Self::finish).
+    /// then call [`finish_power`](Self::finish_power).
     ///
     /// Holds `O((neighborhood_t + 1) · n_bins)` floats of scratch instead of
     /// the whole spectrogram, so front-ends can compute rows on the fly.
@@ -311,17 +337,12 @@ impl PeakPicker {
             });
     }
 
-    /// Feed the last row of such a spectrogram, already converted to dB.
-    pub(crate) fn push_last_db(&mut self, scale: PowerDb, row: &[f32]) {
-        self.scan
-            .push_last(scale, row, self.cfg.min_magnitude_db, |peak| {
-                self.chosen.accept(peak);
-            });
-    }
-
-    /// Return the peaks, sorted by `(t_frame, f_bin)`.
-    pub(crate) fn finish(&mut self) -> Vec<Peak> {
-        self.scan.finish(|peak| self.chosen.accept(peak));
+    /// Return the peaks of the rows from [`push_power`](Self::push_power),
+    /// sorted by `(t_frame, f_bin)`.
+    pub(crate) fn finish_power(&mut self, scale: PowerDb) -> Vec<Peak> {
+        self.scan.finish(scale, self.cfg.min_magnitude_db, |peak| {
+            self.chosen.accept(peak);
+        });
         self.chosen.finish()
     }
 }
@@ -432,19 +453,21 @@ pub(super) fn has_nan(row: &[f32]) -> bool {
 /// `m + d <= buf.len()`.
 #[inline]
 fn max_shift_in_place<const NAN_FREE: bool>(buf: &mut [f32], d: usize, m: usize) {
-    use crate::dsp::simd::{load8, store8};
-    debug_assert!(m + d <= buf.len());
-    // Every index below is under `m + d`: one check here, none in the loop.
-    let buf = &mut buf[..m + d];
-    let mut i = 0;
-    while i + 8 <= m {
-        let v = lane_max::<NAN_FREE>(load8(buf, i), load8(buf, i + d));
-        store8(buf, i, v);
-        i += 8;
+    // As cells, the two ranges can be walked side by side without an index
+    // that would have to be checked.
+    let cells = Cell::from_mut(buf).as_slice_of_cells();
+    let (own, ahead) = (&cells[..m], &cells[d..][..m]);
+    let (own_chunks, own_tail) = own.as_chunks::<8>();
+    let (ahead_chunks, ahead_tail) = ahead.as_chunks::<8>();
+    let load = |chunk: &[Cell<f32>; 8]| wide::f32x8::from(chunk.each_ref().map(Cell::get));
+    for (own, ahead) in own_chunks.iter().zip(ahead_chunks) {
+        let max = lane_max::<NAN_FREE>(load(own), load(ahead)).to_array();
+        for (cell, max) in own.iter().zip(max) {
+            cell.set(max);
+        }
     }
-    while i < m {
-        buf[i] = buf[i].max(buf[i + d]);
-        i += 1;
+    for (own, ahead) in own_tail.iter().zip(ahead_tail) {
+        own.set(own.get().max(ahead.get()));
     }
 }
 
@@ -1169,7 +1192,8 @@ mod tests {
             .map(|f| Peak {
                 t_frame: 1,
                 f_bin: f,
-                _pad: 0,
+                f_frac: 0,
+                t_frac: 0,
                 mag: 5.0, // exact tie
             })
             .collect();
@@ -1601,7 +1625,8 @@ mod tests {
                     out.push(Peak {
                         t_frame: t as u32,
                         f_bin: f as u16,
-                        _pad: 0,
+                        f_frac: 0,
+                        t_frac: 0,
                         mag: v,
                     });
                 }
@@ -1612,6 +1637,15 @@ mod tests {
         }
         out.sort_unstable_by_key(|p| (p.t_frame, p.f_bin));
         out
+    }
+
+    /// `peaks` without the fractions, which the oracles do not know. (Those
+    /// are tested in `peak_scan`.)
+    fn whole_cells(mut peaks: Vec<Peak>) -> Vec<Peak> {
+        for peak in &mut peaks {
+            (peak.f_frac, peak.t_frac) = (0, 0);
+        }
+        peaks
     }
 
     /// Values drawn from a handful of levels, so exact magnitude ties and
@@ -1670,7 +1704,7 @@ mod tests {
             let mut picker = PeakPicker::new(cfg.clone());
             // Twice with the same picker: pass 2 must not see pass 1's bucket.
             for pass in 0..2 {
-                let got = picker.pick(&spec, nf, nb, fps);
+                let got = whole_cells(picker.pick(&spec, nf, nb, fps));
                 let want = legacy_pick(&cfg, &spec, nf, nb, fps);
                 assert_eq!(
                     got, want,
@@ -1722,7 +1756,10 @@ mod tests {
             assert!(picker.chosen.peaks.len() <= finished_buckets * k, "t={t}");
             assert!(picker.chosen.bucket_heap.len() <= k, "t={t}");
         }
-        let peaks = picker.finish();
+        picker.scan.finish(Plain, 0.0, |peak| {
+            picker.chosen.accept(peak);
+        });
+        let peaks = picker.chosen.finish();
         assert_eq!(peaks.len(), 10 * k);
         // All magnitudes tie, so the position tie-break keeps the first K
         // cells of each second.
@@ -1884,7 +1921,7 @@ mod tests {
             let spec = noisy_values(next(), nf * nb, -60.0, 30);
             let mut picker = PeakPicker::new(cfg.clone());
             for _ in 0..2 {
-                let got = picker.pick(&spec, nf, nb, 10.0);
+                let got = whole_cells(picker.pick(&spec, nf, nb, 10.0));
                 assert_eq!(
                     got,
                     legacy_pick(&cfg, &spec, nf, nb, 10.0),

@@ -24,8 +24,8 @@
 //! 1. Resample the input to 5 kHz mono *(caller's responsibility)*.
 //! 2. Take a Hann-windowed STFT with `n_fft = 2048`, `hop = 64`
 //!    (≈78.125 frames/s).
-//! 3. Sum power across **33 logarithmically-spaced bands** from 300 Hz
-//!    to 2000 Hz → `E[n][b]`.
+//! 3. Sum power across **33 logarithmically-spaced bands** from 304.5 Hz
+//!    to 2030 Hz → `E[n][b]`.
 //! 4. For each frame `n ≥ 1` and band index `b ∈ {0..=31}` emit one bit:
 //!
 //!    ```text
@@ -42,9 +42,9 @@
 //! "MSB-zero") is **not** the natural band-index order described in
 //! the Haitsma & Kalker 2002 paper. The paper packs bands in their
 //! natural index order. This is a deliberate, stable divergence — the
-//! `haitsma-v1` hash layout in [`Haitsma::name`] is part of the crate's
+//! `haitsma-v2` hash layout in [`Haitsma::name`] is part of the crate's
 //! versioned contract, and changing it would invalidate every
-//! persisted `haitsma-v1` fingerprint. Callers porting an existing
+//! persisted `haitsma-v2` fingerprint. Callers porting an existing
 //! Haitsma database must convert each 32-bit frame with
 //! `u32::reverse_bits()` (band 0 lands in bit 0); neither XOR with
 //! `0xFFFF_FFFF` nor `swap_bytes` produces the paper's natural order.
@@ -85,7 +85,7 @@ pub struct HaitsmaFingerprint {
     /// One `u32` per STFT frame from `n=1` onwards. Bit `31 - k` encodes
     /// the sign of `E[k](n) − E[k+1](n) − (E[k](n−1) − E[k+1](n−1))`.
     pub frames: Vec<u32>,
-    /// Frame rate of the underlying STFT — always 78.125 for `haitsma-v1`
+    /// Frame rate of the underlying STFT — always 78.125 for `haitsma-v2`
     /// (`5000 / 64`).
     pub frames_per_sec: f32,
 }
@@ -98,9 +98,13 @@ pub struct HaitsmaFingerprint {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct HaitsmaConfig {
-    /// Lowest band edge in Hz. Default 300.
+    /// Lowest band edge in Hz. Default 304.5.
+    ///
+    /// The bands are a semitone wide. From the 300 Hz of the paper, notes tuned
+    /// to A440 lie two thirds of the way up their band and leave it if the
+    /// playback is 2 % fast; 1.5 % higher they stand as much either way.
     pub fmin: f32,
-    /// Highest band edge in Hz. Default 2000.
+    /// Highest band edge in Hz. Default 2030.
     pub fmax: f32,
     /// Maximum input sample count accepted by [`extract`]. `None` disables
     /// the check. Default: 9_000_000 (30 minutes at 5 kHz).
@@ -115,8 +119,8 @@ pub struct HaitsmaConfig {
 impl Default for HaitsmaConfig {
     fn default() -> Self {
         Self {
-            fmin: 300.0,
-            fmax: 2_000.0,
+            fmin: 304.5,
+            fmax: 2_030.0,
             max_input_samples: Some(30 * 60 * HAITSMA_SR as usize),
             max_push_samples: None,
         }
@@ -355,7 +359,7 @@ impl Fingerprinter for Haitsma {
     type Config = HaitsmaConfig;
 
     fn name(&self) -> &'static str {
-        "haitsma-v1"
+        "haitsma-v2"
     }
 
     fn config(&self) -> &Self::Config {
@@ -1049,7 +1053,7 @@ mod tests {
     #[test]
     fn public_api_name_and_config_match_documented_values() {
         let fp = Haitsma::default();
-        assert_eq!(fp.name(), "haitsma-v1");
+        assert_eq!(fp.name(), "haitsma-v2");
         assert_eq!(fp.required_sample_rate(), SampleRate::HZ_5000);
         assert_eq!(fp.min_samples(), 10_000);
 

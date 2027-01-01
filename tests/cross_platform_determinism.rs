@@ -161,8 +161,8 @@ fn log_mel_is_bit_identical_across_targets() {
     check(
         &actual,
         &[
-            ("log_mel_from_power Slaney", 0x7fee_e90c_55dd_8944),
-            ("log_mel Slaney", 0x234c_e487_f850_33cd),
+            ("log_mel_from_power Slaney", 0x0b0e_9d98_eb7f_d6d0),
+            ("log_mel Slaney", 0x34b9_0f27_295d_0e76),
             ("log_mel_from_power Htk", 0xeee5_e3b6_be7a_71a2),
             ("log_mel Htk", 0x745f_1688_e969_2222),
         ],

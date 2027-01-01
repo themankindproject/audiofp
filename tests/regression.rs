@@ -129,14 +129,14 @@ fn wang_v1_golden() {
 }
 
 #[test]
-fn panako_v2_golden() {
+fn panako_v3_golden() {
     let samples = synth(0xCAFE, 8_000);
     let mut panako = Panako::default();
 
     let fp = panako.extract(&samples, SampleRate::HZ_8000).unwrap();
 
     let bytes = bytemuck::cast_slice::<PanakoHash, u8>(&fp.hashes);
-    let path = Path::new(GOLDEN_DIR).join("panako_v2.bin");
+    let path = Path::new(GOLDEN_DIR).join("panako_v3.bin");
 
     if std::env::var_os("UPDATE_GOLDENS").is_some() {
         write_golden(&path, &with_magic(MAGIC_PANAKO, bytes));
@@ -146,13 +146,13 @@ fn panako_v2_golden() {
 }
 
 #[test]
-fn haitsma_v1_golden() {
+fn haitsma_v2_golden() {
     let samples = synth(0xCAFE, 5_000);
     let mut h = Haitsma::default();
     let fp = h.extract(&samples, SampleRate::HZ_5000).unwrap();
 
     let bytes = bytemuck::cast_slice::<u32, u8>(&fp.frames);
-    let path = Path::new(GOLDEN_DIR).join("haitsma_v1.bin");
+    let path = Path::new(GOLDEN_DIR).join("haitsma_v2.bin");
 
     if std::env::var_os("UPDATE_GOLDENS").is_some() {
         write_golden(&path, &with_magic(MAGIC_HAITSMA, bytes));

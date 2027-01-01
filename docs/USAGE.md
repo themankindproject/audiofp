@@ -160,8 +160,8 @@ config/hash types, `AfpError`/`Result`, `SampleRate`/`TimestampMs`,
 ### What is an audio fingerprint?
 
 A **perceptual hash** of an audio recording — small enough to store and search
-at scale, yet stable across re-encoding, modest noise, and (for Panako) small
-tempo changes. Two recordings of the same song share many hashes; two
+at scale, yet stable across re-encoding, modest noise, and (for Panako) another
+speed or tempo. Two recordings of the same song share many hashes; two
 unrelated recordings do not.
 
 `audiofp` ships three classical fingerprinters and one keyed classical
@@ -170,7 +170,7 @@ watermark embedder/detector:
 | Algorithm  | Output          | Rate  | Frame rate | Storage / s        | When to use                            |
 | ---------- | --------------- | ----- | ---------- | ------------------ | -------------------------------------- |
 | `Wang`     | Landmark pairs  | 8 kHz | 62.5 fps   | ~2.4 KB (fan-out 10) | Music ID; "Shazam-style" matching    |
-| `Panako`   | Triplet hashes  | 8 kHz | 62.5 fps   | ~2.0 KB (fan-out 5)  | Tempo search via 2-D Hough (grid-tuned) |
+| `Panako`   | Triplet hashes  | 8 kHz | 62.5 fps   | ~1.5 KB (fan-out 5)  | Played faster, slower or at another tempo |
 | `Haitsma`  | 32 bits / frame | 5 kHz | 78.125 fps | 312 B               | Compact dense IDs; lowest latency    |
 | `QimBlock` / `LogHost` (classical watermark) | payload + CRC-32 | 16 kHz | — | — | Keyed provenance / asset IDs; blind detection |
 
@@ -220,7 +220,7 @@ power spectrogram  (|X|² per bin — the sqrt is skipped algebraically)
 
 Matching then looks for **agreement**: Wang votes on a constant time offset,
 Panako votes on a (time-scale, offset) line, Haitsma minimises a bit error
-rate over sliding alignments. Every matcher outputs the same
+rate over sliding alignments, relative to chance. Every matcher outputs the same
 [`MatchResult`](#matchresult-semantics) shape.
 
 ---
@@ -271,8 +271,8 @@ mix algorithm versions in one catalog:
 | Type      | `name()`       |
 | --------- | -------------- |
 | `Wang`    | `"wang-v1"`    |
-| `Panako`  | `"panako-v2"`  |
-| `Haitsma` | `"haitsma-v1"` |
+| `Panako`  | `"panako-v3"`  |
+| `Haitsma` | `"haitsma-v2"` |
 
 `extract` runs, in order: NaN/Inf rejection (`NonFiniteSample`), the
 `max_input_samples` check (`InputTooLarge`), the sample-rate check
@@ -530,10 +530,11 @@ zero hashes.
 
 ### Panako (triplet hashes)
 
-Joren Six's Panako algorithm (start-end fingerprinting). Each anchor is
-paired with **two** targets; the hash stores *ratios*, not absolute offsets,
-which is the basis for Panako's tempo search (default matcher grid spans
-roughly ±25 % stretch — not a guarantee against every tempo change).
+After Joren Six's Panako. Each anchor is paired with **two** later peaks, and
+the hash stores *ratios* of their frequencies and times. Playing a recording
+faster multiplies all its frequencies by one factor and divides all its times by
+it, which leaves the ratios alone; changing only the tempo does so too. The
+matcher then finds the factor (by default between 0.80 and 1.25).
 
 **Step-by-step:**
 
@@ -548,31 +549,32 @@ roughly ±25 % stretch — not a guarantee against every tempo change).
 3. Form candidate triplets `(a, b, c)` with `t_a < t_b < t_c` from the
    surviving targets and keep the top `fan_out = 5` by
    `mag(b) + mag(c)` (ties by position ascending).
-4. Pack:
+4. Interpolate the position of each peak from its neighbours, to 1/256 of a bin
+   and of a frame (`Peak::bin_position`, `Peak::frame_position`). At 100 Hz a
+   whole bin is more than a semitone.
+5. Pack, with `f` in bins and `t` in frames:
 
 ```text
-Δf_ab = clamp(f_b − f_a, −127, 127)      Δf_bc = clamp(f_c − f_b, −127, 127)
-sign    = (f_b ≥ f_a) | ((f_c ≥ f_b) << 1)          — 2 bits
-mag_ord = 0 if a largest | 1 if b largest | 2 if c largest   — 2 bits
-β       = clamp( round( (t_c − t_b) / (t_c − t_a) · 31 ), 0, 31 )  — 5 bits
+ratio(x, y) = clamp( round( 48 · log2(x / y) ), −255, 255 ) + 256      — 9 bits
+β           = round( 23 · (t_c − t_b) / (t_c − t_a) )                  — 0..=23
+mag_order   = 0 if a is loudest | 1 if b is | 2 if c is
+band        = floor( 2 · log2(f_a) ) mod 16        — half octave of the anchor
 
-hash = (sign    << 30)      — bits 31..30
-     | (mag_ord << 28)      — bits 29..28
-     | (β       << 23)      — bits 27..23
-     | ((Δf_ab as i8 as u8) << 15)   — bits 22..15 (two's complement byte)
-     | ((Δf_bc as i8 as u8) <<  7)   — bits 14.. 7
-                                    — bits  6.. 0 are zero (reserved)
+[31..23]  ratio(f_b, f_a)    9 bits
+[22..14]  ratio(f_c, f_b)    9 bits
+[13.. 9]  β                  5 bits
+[ 8.. 7]  mag_order          2 bits
+[ 6.. 3]  band               4 bits
+[ 2.. 0]  zero               3 bits
 ```
 
-5. The emitted struct keeps the raw frame indices `t_anchor`, `t_b`, `t_c`
-   alongside the packed hash — matching needs them to re-derive the local
-   time scale.
+6. Output is sorted by `(t_anchor, t_c, hash)`. A `PanakoHash` keeps the frames
+   `t_anchor` and `t_c` beside the packed hash: the matcher derives the time
+   scale from them.
 
-Why the divergences from Six's original: the original packs unsigned 6-bit
-`|Δf|` quantisations and a 4-bit sign/mag slot; this crate uses signed 8-bit
-`Δf` (clamped ±127) with the sign bits at the top. `target_zone_f` above 127
-collides distinct triplets onto the same clamped code — keep
-`target_zone_f ≤ 127` if you care (the default 96 is safe).
+`band` does depend on the pitch, but coarsely: a change of 5 % moves one anchor
+in seven into the next half octave. In return a hash is shared by far fewer
+unrelated triplets.
 
 ### Haitsma–Kalker (band-power sign bits)
 
@@ -584,11 +586,16 @@ compact (32 bits per frame) and extremely cheap to match (popcount).
 1. Resample to **5 kHz** mono. STFT with `n_fft = 2048`, `hop = 64` →
    78.125 fps, 1 025 bins.
 2. Build **34 band edges** (defining **33 bands**) logarithmically spaced
-   between `fmin = 300 Hz` and `fmax = 2000 Hz`:
+   between `fmin = 304.5 Hz` and `fmax = 2030 Hz`:
 
 ```text
-edge(k) = 300 · (2000 / 300)^(k / 33),      k = 0..=33
+edge(k) = 304.5 · (2030 / 304.5)^(k / 33),      k = 0..=33
 ```
+
+   A band is a semitone wide. The paper starts at 300 Hz, where notes tuned to
+   A440 lie close to the upper edge of their band, and playing them 2 % faster
+   moves them into the next one. From 304.5 Hz they have about as much room
+   above as below.
 
    Each FFT bin is assigned to the band whose edge-interval contains its
    centre frequency; band `b`'s energy `E[n][b]` is the sum of the power
@@ -619,7 +626,7 @@ bit-error rate, so it wants the whole frame sequence, not a hash set.
 | ---------------- | -------------------- | ---------------------------------------------- |
 | `WangMatcher`    | `WangFingerprint`    | Offset-histogram voter (Shazam-style)          |
 | `HaitsmaMatcher` | `HaitsmaFingerprint` | Sliding BER (+ optional sub-fingerprint LUT)   |
-| `PanakoMatcher`  | `PanakoFingerprint`  | 2-D Hough (scale × offset) + optional RANSAC   |
+| `PanakoMatcher`  | `PanakoFingerprint`  | 2-D Hough (scale × offset) + least-squares fit |
 
 All three implement the `Matcher` trait:
 
@@ -674,8 +681,8 @@ types**, do not threshold it with one global constant:
 | Matcher | `score` | `votes` | `prominence` | `time_scale` |
 | --- | --- | --- | --- | --- |
 | Wang | distinct contributing query hashes ÷ query hash count | consolidated peak (±tol window) | `peak / (mean_rest + 1)` on the consolidated offset histogram | `1.0` |
-| Haitsma | `1 − BER` at the best alignment | aligned frame count (overlap) | `median_BER / (BER + ε)` (matcher) — index path uses `0.5 / BER` | `1.0` |
-| Panako | inliers ÷ query hash count | RANSAC inliers (or Hough peak) | `peak / (mean_rest + 1)` on the consolidated 2-D Hough grid | `1 / fitted_scale`, clamped `[0.5, 2.0]` |
+| Haitsma | `0.5 + (0.5 − BER) · √(overlap ÷ possible overlap)`: `1 − BER` when the shorter side is covered whole | aligned frames, without those silent on both sides | how many standard deviations the BER lies below 0.5 | `1.0` |
+| Panako | distinct query hashes on the fitted line ÷ query hash count | hits on the line | `votes / (background + 1)`, the background being what a parallel line gets on average | `1 / fitted_scale`, clamped `[0.5, 2.0]` |
 
 `offset.frames` is positive when the query starts **later** in the reference
 (reference anchor at a larger frame index); `offset.ms` uses the *reference's*
@@ -735,7 +742,10 @@ true match spikes at one.
    true match is a sharp spike (≫ 10), random collisions are flat (~1).
 6. **Score** — count *distinct query hashes* with at least one vote within
    ±tol of the winning offset, divide by the query hash count; require
-   `≥ min_score` (0.15).
+   `≥ min_score` (0.05).
+7. **Moments** — the votes must come from at least `min_moments` (2) different
+   quarter seconds of the query. A single drum hit can give dozens of hashes that
+   agree by themselves.
 
 ```rust
 use audiofp::classical::{Wang, WangFingerprint};
@@ -810,9 +820,10 @@ fn main() {
 pub struct WangMatchConfig {
     pub offset_tolerance_frames: u32, // default 1
     pub min_votes: u32,               // default 5
-    pub min_score: f32,               // default 0.15
+    pub min_score: f32,               // default 0.05
     pub min_prominence: f32,          // default 5.0
     pub max_postings_per_hash: u32,   // default 100
+    pub min_moments: u32,             // default 2 (quarter seconds)
 }
 ```
 
@@ -822,21 +833,25 @@ pub struct WangMatchConfig {
 | `min_votes` | large catalogs (false positives cost more) | short queries (< 10 s) |
 | `min_score` | near-duplicate detection wants strictness | noisy phone-mic queries |
 | `min_prominence` | — | repetitive music (same hook twice) — the second hook is *background* for the first |
-| `max_postings_per_hash` | — | silence-heavy catalogs (stop-hash pruning) |
+| `max_postings_per_hash` | — | references that repeat one hash very often |
+| `min_moments` | very short sounds match (one hit, one word) | queries shorter than a second |
 
-The shipped defaults are calibrated on a real CC0 corpus
-(`tests/threshold_calibration.rs`): every same-track cross-codec pair is
-separated from every cross-track pair with the margins documented in
-`ROBUSTNESS.md`.
+The defaults come from 143 recordings; [ROBUSTNESS.md](ROBUSTNESS.md#recognition-on-143-recordings)
+has the figures.
 
 ### HaitsmaMatcher
 
-Haitsma is a dense per-frame 32-bit code; matching is **bit-error-rate (BER)
-minimisation** over alignments:
+Haitsma is a dense per-frame 32-bit code; matching compares the **bit error rate
+(BER)** of every alignment with the 0.5 of chance:
 
 ```text
-BER(δ) = hamming(query, reference aligned at δ) / (overlap(δ) · 32)
+BER(δ)          = hamming(query, reference aligned at δ) / (overlap(δ) · 32)
+significance(δ) = (0.5 − BER(δ)) / (1.5 / √(overlap(δ) · 32))
 ```
+
+The significance counts standard deviations: a rate means more the more frames it
+is taken over. (Independent bits would make it 0.5 instead of 1.5. Neighbouring
+frames are alike, and the paper measured that factor of three.) Frames that are silent on both sides are left out of both.
 
 **Two tiers:**
 
@@ -851,12 +866,10 @@ BER(δ) = hamming(query, reference aligned at δ) / (overlap(δ) · 32)
   the probes discover the true offset(s), which are then verified with the
   exact BER path. `O(Q + candidates·overlap)` instead of `O(Q·R)`.
 
-**Selection and pruning are BER-normalised.** The running best is compared
-by *rate*, not absolute Hamming totals, and the early-abort bound passed to
-each candidate is `best_BER × overlap × 32` — a short-overlap candidate with
-a small raw total but worse rate can no longer suppress a longer
-better-rate alignment. BER ties keep the first-found candidate; the exact
-path scans δ ascending, so ties resolve to the smallest offset.
+**Selection.** The alignment with the highest significance wins, and an equally
+significant one does not replace it; the exact path goes through δ in ascending
+order. Of many short overlaps one usually has a low rate by chance, and it no
+longer beats a long overlap with a slightly higher one.
 
 **Low-information guard.** Digital silence, a steady tone or a short repeating
 pattern is bit-identical to itself at many alignments, so a BER near zero on
@@ -873,10 +886,11 @@ early-abort bound, the exact path (`use_lut = false`, or references of ≤ 512
 frames) does more work on inputs with long silent stretches; the default LUT
 path is unaffected.
 
-**Decision:** `is_match = BER ≤ max_ber (0.35) && overlap ≥
-min_overlap_frames (256)`. `score = 1 − BER`. Prominence samples ~40 offsets
-across the range to estimate a median background BER and reports
-`median_BER / (BER + ε)`.
+**Decision:** `is_match = BER ≤ max_ber (0.40) && significance ≥
+min_significance (6.0) && overlap ≥ min_overlap_frames (256)`. The significance is
+reported as `prominence`. At the default minimum of 256 frames the two agree: a
+BER of 0.40 is 6.0 deviations there. With a smaller `min_overlap_frames`,
+`min_significance` asks for a lower rate, 0.275 at 50 frames.
 
 #### `HaitsmaMatchConfig`
 
@@ -884,7 +898,8 @@ across the range to estimate a median background BER and reports
 // Reference definition (src/matching/haitsma.rs).
 #[non_exhaustive]
 pub struct HaitsmaMatchConfig {
-    pub max_ber: f32,             // default 0.35 (the paper's block threshold)
+    pub max_ber: f32,             // default 0.40
+    pub min_significance: f32,    // default 6.0 standard deviations
     pub min_overlap_frames: u32,  // default 256 (~3.3 s at 78.125 fps)
     pub use_lut: bool,            // default true; LUT for refs > 512 frames
     pub probe_bit_flips: u8,      // default 0; 1 = +32 probes, 2 = +528 probes
@@ -924,39 +939,38 @@ fn main() {
 
 ### PanakoMatcher
 
-The only matcher that produces a meaningful `time_scale`. Matching proceeds
-in five stages:
+The only matcher that produces a meaningful `time_scale`. Played at another
+speed, a recording lines up along `t_ref = s · t_query + b`. The matcher looks for
+that line in five steps:
 
-1. **Index the reference** triplets by packed hash (posting cap
-   `max_postings_per_hash = 100`).
-2. **Vote into a 2-D Hough accumulator.** For each query triplet that hits
-   a reference triplet, compute the local scale and offset:
+1. **Look up** every query triplet in the reference (posting cap
+   `max_postings_per_hash = 100`). Each hit gives an estimate of `s` from its two
+   time spans, good to a few percent, and one point the line goes through.
+2. **Vote.** The query is cut into windows of about ten seconds. Each hit votes
+   for its scale and for the reference frame at the *middle* of its window:
 
 ```text
-s = (t_c_ref − t_a_ref) / max(1, t_c_query − t_a_query)    — local time scale
-b = t_a_ref − s · t_a_query                                — predicted offset
-s_bin = clamp( floor((s − scale_min) / scale_per_bin), 0, scale_bins − 1 )
-off_key = round(b)                                         — 1-frame granularity
-vote (s_bin, off_key) += 1
+s = (t_c_ref − t_a_ref) / (t_c_query − t_a_query)          — local time scale
+b = t_a_ref − s · (t_a_query − middle)                     — predicted frame
 ```
 
-   The default grid is `s ∈ [0.80, 1.25]` over 24 bins (~2 % resolution),
-   i.e. the query may run up to 25 % slower / 20 % faster than the
-   reference and still match. Offset keys are 1-frame precise; the
-   consolidation window (±1 scale bin, ±`offset_tolerance_frames` offset
-   bins) is therefore exactly ±tol *frames*.
+   An error in `s` moves `b` in proportion to the distance from the middle, so
+   it stays within a few frames however long the query is. The default grid has
+   24 scale bins over `s ∈ [0.80, 1.25]`: the query may play from 0.80 to 1.25
+   times as fast as the reference.
+3. **Peak.** The cell with the most votes, counting its neighbours (±1 scale bin,
+   ±`offset_tolerance_frames`), must have `min_votes` (5).
+4. **Fit.** A least-squares line through the hits near that cell gives `s` far
+   more precisely than any one hit, which brings hits further away into reach. A
+   few rounds take in the whole query. On real clips `time_scale` is within
+   0.4 % of the truth (`tests/speed.rs`).
+5. **Decide.** The hits within `offset_tolerance_frames + 1` of the line are the
+   `votes`; the distinct query hashes among them, divided by the query's hashes,
+   the `score`. It is a match with `min_votes` (5), `min_score` (0.05),
+   `min_prominence` (5.0) and hits from `min_moments` (2) different quarter
+   seconds of the query.
 
-3. **Consolidate & peak** — neighbourhood-sum the accumulator
-   (±1 scale bin × ±tol offset), find the max (first in sorted
-   `(s_bin, off_key)` order on ties), require `≥ min_votes` (5).
-4. **Prominence** — same `peak / (mean_rest + 1)` formula on the
-   consolidated grid; require `≥ min_prominence` (5.0).
-5. **RANSAC refinement** (`ransac_refine = true`, default) — the
-   `(t_query, t_ref)` anchor pairs collected during voting are re-fit with
-   a deterministic RANSAC (seed derived from the data, so results are
-   reproducible): sample 2 pairs, fit `t_ref = s·t_query + b`, count
-   inliers within ±tol frames, keep the best fit. The final `votes` is the
-   inlier count; `time_scale = 1/s` clamped to `[0.5, 2.0]`.
+`PanakoIndex` runs the same code, so it gives the same result.
 
 ```rust
 use audiofp::classical::{PanakoConfig, PanakoFingerprint, PanakoHash};
@@ -970,9 +984,9 @@ fn main() {
     let mut q = Vec::new();
     for i in 0..10_u32 {
         let t = 100 + i * 10;
-        r.push(PanakoHash { hash: 1_000 + i, t_anchor: t, t_b: t + 5, t_c: t + 10 });
+        r.push(PanakoHash { hash: 1_000 + i, t_anchor: t, t_c: t + 10 });
         let tq = t - 7;
-        q.push(PanakoHash { hash: 1_000 + i, t_anchor: tq, t_b: tq + 5, t_c: tq + 10 });
+        q.push(PanakoHash { hash: 1_000 + i, t_anchor: tq, t_c: tq + 10 });
     }
     let reference = PanakoFingerprint { hashes: r, frames_per_sec: 62.5 };
     let query = PanakoFingerprint { hashes: q, frames_per_sec: 62.5 };
@@ -980,7 +994,7 @@ fn main() {
     let m = PanakoMatcher::new(PanakoMatchConfig::default())
         .match_one(&query, &reference);
     assert!(m.is_match);
-    assert_eq!(m.offset.frames, 7); // frame-precise, RANSAC-refined
+    assert_eq!(m.offset.frames, 7); // frame-precise
     assert!((m.time_scale - 1.0).abs() < 1e-3);
     let _ = (PanakoConfig::default(), SampleRate::HZ_8000); // imports exercised
 }
@@ -999,15 +1013,15 @@ pub struct PanakoMatchConfig {
     pub scale_bins: u32,               // default 24 (~2% resolution)
     pub offset_tolerance_frames: u32,  // default 1
     pub min_votes: u32,                // default 5
-    pub min_score: f32,                // default 0.15
+    pub min_score: f32,                // default 0.05
     pub min_prominence: f32,           // default 5.0
     pub max_postings_per_hash: u32,    // default 100
-    pub ransac_refine: bool,           // default true
+    pub min_moments: u32,              // default 2 (quarter seconds)
 }
 ```
 
-Widen `scale_min`/`scale_max` (and rebuild your catalog) to tolerate bigger
-tempo changes; `time_scale` reported to callers is `1/s` clamped to
+Widen `scale_min`/`scale_max` to tolerate bigger changes, with `scale_bins` in
+proportion (the fingerprints stay as they are); `time_scale` reported to callers is `1/s` clamped to
 `[0.5, 2.0]` regardless of the search grid, so genuine large stretches are
 visible even when saturated.
 
@@ -1027,7 +1041,6 @@ fn fp(offset: u32) -> PanakoFingerprint {
             .map(|i| PanakoHash {
                 hash: 500 + i,
                 t_anchor: 100 + i * 10 + offset,
-                t_b: 105 + i * 10 + offset,
                 t_c: 110 + i * 10 + offset,
             })
             .collect(),
@@ -1054,10 +1067,10 @@ fn main() {
 ### Tuning match thresholds
 
 The shipped defaults (`WangMatchConfig`, `HaitsmaMatchConfig`,
-`PanakoMatchConfig`) are calibrated on a real CC0 corpus
-(`tests/threshold_calibration.rs`, margins in
-[ROBUSTNESS.md](ROBUSTNESS.md#threshold-calibration)): every same-track
-cross-codec pair clears them and every cross-track pair fails them,
+`PanakoMatchConfig`) come from 143 recordings, matched with clips of themselves
+and of each other ([ROBUSTNESS.md](ROBUSTNESS.md#recognition-on-143-recordings)).
+The test suite checks them on 17 more (`tests/threshold_calibration.rs`): every
+same-track cross-codec pair clears them and every cross-track pair fails them,
 with score margins ≥ 0.35. Recalibrate on your own catalog when your
 audio differs (short clips, phone-mic noise, genre skew) — the
 procedure is the same one the test uses:
@@ -1179,7 +1192,7 @@ matcher (`WangMatcher` / `PanakoMatcher` /
 corresponding matcher), and the free functions
 (`audiofp::matching::calibrated_wang`, `calibrated_panako`,
 `calibrated_haitsma`) plus the versioned
-constants (`WANG_V1_MID`, `WANG_V1_SLOPE`, …) for fusion code that
+constants (`WANG_V2_MID`, `WANG_V2_SLOPE`, …) for fusion code that
 doesn't hold a matcher instance.
 
 Which knob to move follows the margin shape: positives scoring low
@@ -1240,7 +1253,7 @@ fn main() {
     // --- Panako: hash → [(ref_id, t_a, t_c)] ----------------------------
     let p_refs = vec![PanakoFingerprint {
         hashes: vec![audiofp::classical::PanakoHash {
-            hash: 9, t_anchor: 10, t_b: 15, t_c: 20,
+            hash: 9, t_anchor: 10, t_c: 20,
         }],
         frames_per_sec: 62.5,
     }];
@@ -1254,8 +1267,8 @@ Build/query cost and semantics:
 | Index | Build | Query | Notes |
 | ----- | ----- | ----- | ----- |
 | `WangIndex` | `O(Σ hashes)` | `O(Q × postings + C)` | per-reference offset histogram + consolidation, same formulas as the matcher; prominence uses the matcher's dense-range semantics |
-| `HaitsmaIndex` | `O(Σ frames)` | `O(Q + C × overlap)` | probes exact frames only (no bit-flips); verifies up to **8** most-hit offsets per reference with BER-normalized bounds |
-| `PanakoIndex` | `O(Σ hashes)` | `O(Q × postings + C)` | per-reference 2-D Hough; RANSAC **not** applied (coarse peak gives `time_scale`) |
+| `HaitsmaIndex` | `O(Σ frames)` | `O(Q + C × overlap)` | probes exact frames only (no bit-flips); verifies the 4 096 references with the most hits, up to **8** offsets each |
+| `PanakoIndex` | `O(Σ hashes)` | `O(Q × postings + C)` | the matcher's own vote and fit, so the same result as `match_one` |
 
 Guarantees worth knowing:
 
@@ -1265,9 +1278,20 @@ Guarantees worth knowing:
   references, best first; `query` is its first entry. Comparing the first two
   scores tells a clear answer from a close call, such as two masters of one
   recording.
-- **Index vs matcher parity:** scores/prominence can differ marginally from
-  a direct `match_one` (sparse vs dense histograms); the *acceptance*
-  thresholds are the same. For exact 1:1 scores use the matcher.
+- **A growing catalog hides nothing:** how many references share a hash does not
+  decide whether it is stored. A query reads the postings of its least common
+  hashes first and stops at a limit, for each of its hashes 64 on average with
+  `WangIndex` and 32 with `PanakoIndex`, and 16 384 in any case. Scores count only
+  the hashes that were looked up. In a simulation with 143 recordings the limit
+  cost nothing among 4 000 one-minute tracks, apart from two points in heavy noise,
+  and up to six points among 14 000.
+- **Index vs matcher parity:** `PanakoIndex` gives exactly what `match_one`
+  does. For Wang and Haitsma, scores and prominence can differ marginally; the
+  thresholds are the same.
+- **Query time** grows with the catalog until the query reaches that limit. For a
+  10 s clip, `WangIndex` takes about 0.08 ms and `PanakoIndex` 0.15 ms among 143
+  one-minute recordings, and 0.32 and 0.21 ms among 4 000 synthetic tracks of 30 s
+  (one core of an i5-1135G7).
 - **Memory:** a hash that occurs once costs one table slot, 15–30 bytes for
   Wang and Haitsma and 20–39 for Panako depending on how full the table is.
   Further occurrences cost 8 and 12 bytes each plus the slack of their block.
@@ -1339,10 +1363,10 @@ Semantics worth knowing:
   `live_count()` for the catalog track count.
 - `estimated_bytes()` is `O(map size)` — call rarely (capacity
   planning, shard-split decisions), not per query.
-- Same stop-hash policy as `build` on every path: a hash with more than
-  `max_postings_per_hash` postings is dropped, so a pathological insert
-  can't blow up one posting list. Postings are counted, not references: a
-  reference that repeats a hash counts once per repeat.
+- Same stop-hash policy on every path: a hash that **one reference** repeats more
+  than `max_postings_per_hash` times is left out for that reference. How many
+  references share a hash does not count. (Up to 0.4 it did, and as a catalog
+  grew, its tracks lost their common hashes and then their matches.)
 
 ### Parallel 1:N matching (rayon)
 
@@ -1577,15 +1601,19 @@ shipping enrolment artifacts to the matcher process.
 offset  size  field
 0       8     magic       b"AUDIOFP\0"
 8       1     version     1
-9       1     alg_id      0 = Wang, 1 = Panako, 2 = Haitsma
+9       1     alg_id      0 = wang-v1, 3 = panako-v3, 4 = haitsma-v2
 10      4     hash_count  u32, little-endian
 14      4     fps         f32, little-endian
 18      …     payload     bytemuck-cast Pod hash structs, packed
 ```
 
 The payload is the raw `#[repr(C)]` little-endian representation of each
-hash struct (`WangHash` = 8 bytes, `PanakoHash` = 16 bytes, Haitsma frame =
+hash struct (`WangHash` = 8 bytes, `PanakoHash` = 12 bytes, Haitsma frame =
 4 bytes). On little-endian hosts deserialisation is a single aligned copy.
+
+Ids 1 and 2 are the `panako-v2` and `haitsma-v1` of releases before 0.5. Their
+hashes mean something else, so reading one is an error that names the algorithm;
+extract the audio again.
 
 **Validation on read:** wrong magic, unsupported version, algorithm-ID
 mismatch, truncated payload (`checked_mul` sizing — no 32-bit wrap), and
@@ -1637,7 +1665,7 @@ fn main() {
 // Reference definition (src/serial.rs).
 #[non_exhaustive]
 pub struct FingerprintEnvelope {
-    pub algorithm: &'static str,     // "wang-v1" | "panako-v2" | "haitsma-v1"
+    pub algorithm: &'static str,     // "wang-v1" | "panako-v3" | "haitsma-v2"
     pub crate_version: &'static str, // the READER's audiofp::VERSION (v1 blobs
                                      // do not persist the producer version)
     pub sample_rate: u32,            // algorithm's native rate
@@ -2485,9 +2513,9 @@ fn main() {
    plan, window table, and scratch; recreating per file wastes all of it.
    Same for `Panako`, `Haitsma`, and the peak picker.
 
-2. **Pick the algorithm for the workload.** Wang for music ID; Panako when
-   the tempo may differ slightly but the pitch does not; Haitsma for smallest fingerprints and lowest
-   streaming latency.
+2. **Pick the algorithm for the workload.** Wang for music ID; Panako when the
+   speed or the tempo may differ, or the clip is noisy; Haitsma for the smallest
+   fingerprints and the lowest streaming latency.
 
 3. **Tune `fan_out` / `peaks_per_sec` to your index.** Wang 5–10 is the
    useful range (3 for tight storage, ≥ 15 wastes index space). Halving
@@ -2519,8 +2547,8 @@ fn main() {
    Fingerprints are bit-identical either way (the kernels never use FMA
    and fix their reduction order — see
    [Determinism Guarantees](#determinism-guarantees)). Measure before
-   adopting — the win is workload-dependent (Haitsma BER and RANSAC
-   inlier counting benefit most).
+   adopting — the win is workload-dependent (Haitsma's bit counting benefits
+   most).
 
    ```bash
    RUSTFLAGS="-C target-cpu=native" cargo build --release
@@ -2634,11 +2662,13 @@ fn fingerprint_here(samples: &[f32]) -> audiofp::Result<audiofp::classical::Wang
 - **Stable algorithm IDs.** `name()` returns a versioned string
   (`"wang-v1"`); a future change to hash bytes bumps the suffix.
 - **Stable hash layouts.** Bit positions in `WangHash::hash`,
-  `PanakoHash::hash`, Haitsma frames, and the v1 serialisation format are
-  stable across patch and minor versions inside `0.x`.
-- **Serialisation is self-describing** and validated on read; blobs written
-  by any 0.4.x reader remain readable (trailing bytes are ignored for
-  forward compatibility).
+  `PanakoHash::hash`, Haitsma frames, and the v1 serialisation format do not
+  change in a patch release. A minor release that changes one says so and gives
+  the algorithm a new name, as 0.5 did for Panako and Haitsma.
+- **Serialisation is self-describing** and validated on read (trailing bytes are
+  ignored for forward compatibility). Wang blobs written by 0.4.x remain readable;
+  a Panako or Haitsma blob of that age is an error, since its hashes could not
+  match today's.
 
 ---
 

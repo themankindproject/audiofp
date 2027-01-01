@@ -31,7 +31,6 @@ struct WangHashInput {
 struct PanakoHashInput {
     hash: u32,
     t_anchor: u32,
-    t_b: u32,
     t_c: u32,
 }
 
@@ -105,7 +104,6 @@ fuzz_target!(|data: &[u8]| {
             .map(|h| PanakoHash {
                 hash: h.hash,
                 t_anchor: h.t_anchor,
-                t_b: h.t_b,
                 t_c: h.t_c,
             })
             .collect(),

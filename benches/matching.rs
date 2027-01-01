@@ -213,21 +213,15 @@ fn bench_panako_pathological_row(c: &mut Criterion) {
         q.hashes.push(PanakoHash {
             hash: i as u32,
             t_anchor: 100,
-            t_b: 150,
             t_c: 200,
         });
         r.hashes.push(PanakoHash {
             hash: i as u32,
             t_anchor: 100 + (i as u32) * 4,
-            t_b: 150 + (i as u32) * 4,
             t_c: 200 + (i as u32) * 4,
         });
     }
-    let matcher = PanakoMatcher::new(
-        PanakoMatchConfig::default()
-            .with_min_prominence(0.0)
-            .with_ransac_refine(false),
-    );
+    let matcher = PanakoMatcher::new(PanakoMatchConfig::default().with_min_prominence(0.0));
 
     let mut g = c.benchmark_group("matching/panako_dense_row");
     g.throughput(Throughput::Elements(q.hashes.len() as u64));

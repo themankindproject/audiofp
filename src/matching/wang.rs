@@ -31,7 +31,8 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::classical::WangFingerprint;
+use crate::classical::{WangFingerprint, WangHash};
+use crate::matching::consolidate::MomentCount;
 use crate::matching::maps::{KeyFilter, SortedPostings};
 use crate::matching::{
     MatchResult, Matcher, TimeOffset, clamp_score, compute_prominence, frames_per_sec_compatible,
@@ -45,7 +46,10 @@ pub struct WangMatchConfig {
     pub offset_tolerance_frames: u32,
     /// Absolute floor on peak vote count. Default 5.
     pub min_votes: u32,
-    /// Decision threshold on the normalised score in `[0, 1]`. Default 0.15.
+    /// Decision threshold on the normalised score in `[0, 1]`. Default 0.05.
+    ///
+    /// `docs/ROBUSTNESS.md` has the scores of unrelated recordings it was set
+    /// from.
     pub min_score: f32,
     /// Peak ÷ background floor (false-positive guard). Default 5.0.
     pub min_prominence: f32,
@@ -55,6 +59,10 @@ pub struct WangMatchConfig {
     /// [`WangIndex`](super::WangIndex) takes its limit as an argument to
     /// `build` / `insert` instead, and its `query` ignores this field.
     pub max_postings_per_hash: u32,
+    /// How many different moments of the query must support the match, in
+    /// quarter seconds. Default 2. One drum hit gives many hashes and is one
+    /// moment.
+    pub min_moments: u32,
 }
 
 impl Default for WangMatchConfig {
@@ -62,9 +70,10 @@ impl Default for WangMatchConfig {
         Self {
             offset_tolerance_frames: 1,
             min_votes: 5,
-            min_score: 0.15,
+            min_score: 0.05,
             min_prominence: 5.0,
             max_postings_per_hash: 100,
+            min_moments: 2,
         }
     }
 }
@@ -75,6 +84,7 @@ crate::setters::impl_setters!(WangMatchConfig {
     with_min_score => min_score: f32,
     with_min_prominence => min_prominence: f32,
     with_max_postings_per_hash => max_postings_per_hash: u32,
+    with_min_moments => min_moments: u32,
 });
 
 /// Prebuilt single-reference index for [`WangMatcher`].
@@ -182,7 +192,7 @@ impl Matcher for WangMatcher {
         // query carries can be looked up, so only those are indexed: sorting
         // a whole track to match a short clip against it was most of the
         // cost of this call.
-        let wanted = KeyFilter::new(query.hashes.iter().map(|h| h.hash), 16);
+        let wanted = KeyFilter::new(query.hashes.iter().map(|h| h.hash), 64);
         match WangRefIndex::build_for(reference, &self.cfg, Some(&wanted)) {
             Some(index) => self.match_one_prebuilt(query, &index),
             None => MatchResult::NONE,
@@ -192,13 +202,13 @@ impl Matcher for WangMatcher {
 
 impl WangMatcher {
     /// Estimated P(same recording | Wang evidence) for a `match_one` /
-    /// `match_one_prebuilt` result: logistic map of the contrib-ratio
-    /// score, versioned `wang-v1` (see `matching::calibration`).
+    /// `match_one_prebuilt` result: logistic map of the
+    /// score, map version 2 (see `matching::calibration`).
     ///
     /// Raw fields are untouched — this maps them onto the shared
     /// cross-matcher probability scale so thresholds transfer and
     /// matchers compose (cascades, ensembles). `MatchResult::NONE`
-    /// maps to ≈0.012 (a small value, not exactly 0).
+    /// maps to ≈5e-5 (a small value, not exactly 0).
     #[must_use]
     pub fn calibrated_score(&self, r: &MatchResult) -> f32 {
         super::calibration::calibrated_wang(r)
@@ -348,8 +358,7 @@ impl WangMatcher {
         // previous O(P) linear scan over every posting.
         let tol_i64 = cfg.offset_tolerance_frames as i64;
         let delta_star = peak_idx as i64 + dmin;
-        let mut contrib_count: u32 = 0;
-        for h in &query.hashes {
+        let contributes = |h: &&WangHash| {
             let postings = index.get(h.hash);
             // t_ref must satisfy |(t_ref − q_t) − δ*| ≤ tol, i.e.
             // t_ref ∈ [q_t + δ* − tol, q_t + δ* + tol].
@@ -357,15 +366,27 @@ impl WangMatcher {
             let lo = centre - tol_i64;
             let hi = centre + tol_i64;
             let start = postings.partition_point(|&tr| (tr as i64) < lo);
-            if start < postings.len() && (postings[start] as i64) <= hi {
-                contrib_count += 1;
-            }
+            postings
+                .get(start)
+                .is_some_and(|&t_ref| i64::from(t_ref) <= hi)
+        };
+        let mut contrib_count: u32 = 0;
+        let mut moments = MomentCount::default();
+        for h in query.hashes.iter().filter(contributes) {
+            contrib_count += 1;
+            moments.add(h.t_anchor);
         }
 
         let denom = query.hashes.len().max(1) as f32;
         let score = clamp_score(contrib_count as f32 / denom);
 
-        if super::below_threshold(score, cfg.min_score) {
+        let all_anchors = || {
+            let contributing = query.hashes.iter().filter(contributes);
+            contributing.map(|h| h.t_anchor).collect()
+        };
+        if super::below_threshold(score, cfg.min_score)
+            || moments.finish(all_anchors) < cfg.min_moments
+        {
             return MatchResult::NONE;
         }
 
@@ -477,7 +498,7 @@ mod tests {
         let c = WangMatchConfig::default();
         assert_eq!(c.offset_tolerance_frames, 1);
         assert_eq!(c.min_votes, 5);
-        assert!((c.min_score - 0.15).abs() < 1e-6);
+        assert!((c.min_score - 0.05).abs() < 1e-6);
         assert_eq!(c.max_postings_per_hash, 100);
     }
 

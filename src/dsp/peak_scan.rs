@@ -31,8 +31,14 @@ pub(crate) trait Scale: Copy {
     /// Whether [`cells`](Self::cells) of `row` are free of NaNs.
     fn nan_free(self, row: &[f32]) -> bool;
 
-    /// The magnitude of a cell. Must not decrease as the cell grows.
-    fn magnitude(self, cell: f32) -> f32;
+    /// The magnitudes of eight cells. Must not decrease as a cell grows.
+    fn magnitudes(self, cells: f32x8) -> f32x8;
+
+    /// The magnitude of one cell.
+    #[inline]
+    fn magnitude(self, cell: f32) -> f32 {
+        self.magnitudes(f32x8::splat(cell)).to_array()[0]
+    }
 
     /// A cell below this has no magnitude above `magnitude`.
     fn least_cell(self, magnitude: f32) -> f32;
@@ -57,8 +63,8 @@ impl Scale for Plain {
     }
 
     #[inline(always)]
-    fn magnitude(self, cell: f32) -> f32 {
-        cell
+    fn magnitudes(self, cells: f32x8) -> f32x8 {
+        cells
     }
 
     fn least_cell(self, magnitude: f32) -> f32 {
@@ -67,8 +73,7 @@ impl Scale for Plain {
 }
 
 /// Power cells whose peaks are reported in dB:
-/// `factor · log2(max(cell, floor))`, as
-/// [`db_into_split`](super::simd::db_into_split) computes it on its vector path.
+/// `factor · log2(max(cell, floor))`, with the crate's own [`log2_lanes`].
 ///
 /// That function never decreases from one `f32` to the next (checked for all
 /// of them from 1e-14 up; [`log2_lanes`] gives the same bits on every target),
@@ -96,9 +101,8 @@ impl Scale for PowerDb {
     }
 
     #[inline]
-    fn magnitude(self, cell: f32) -> f32 {
-        let db = f32x8::splat(self.factor) * log2_lanes(f32x8::splat(cell));
-        db.to_array()[0]
+    fn magnitudes(self, cells: f32x8) -> f32x8 {
+        f32x8::splat(self.factor) * log2_lanes(cells)
     }
 
     fn least_cell(self, magnitude: f32) -> f32 {
@@ -116,22 +120,54 @@ fn beats<S: Scale>(scale: S, other: f32, cell: f32) -> bool {
             || scale.magnitude(other) > scale.magnitude(cell))
 }
 
-/// A peak so far, waiting for the rows after it.
+/// A peak so far, waiting for the rows after it. Few make it, so nothing is
+/// converted to a magnitude before one does.
 #[derive(Clone, Copy)]
 struct Candidate {
-    peak: Peak,
+    t_frame: u32,
+    f_bin: u16,
     cell: f32,
+    /// The cells next to it, by bin and by row; NaN if there is none.
+    by_bin: [f32; 2],
+    by_row: [f32; 2],
 }
 
 impl Candidate {
-    fn new(t: usize, f: usize, mag: f32, cell: f32) -> Self {
-        let peak = Peak {
-            t_frame: t as u32,
-            f_bin: f as u16,
-            _pad: 0,
-            mag,
+    /// The peak this is, unless it is no louder than `min`.
+    #[inline]
+    fn peak<S: Scale>(&self, scale: S, min: f32) -> Option<Peak> {
+        let ([below, above], [before, after]) = (self.by_bin, self.by_row);
+        let cells = [self.cell, below, above, before, after, 0.0, 0.0, 0.0];
+        let magnitudes = scale.magnitudes(f32x8::from(cells)).to_array();
+        let mag = magnitudes[0];
+        let neighbour = |i: usize| {
+            if cells[i].is_nan() {
+                f32::NAN
+            } else {
+                magnitudes[i]
+            }
         };
-        Self { peak, cell }
+        (mag > min).then(|| Peak {
+            t_frame: self.t_frame,
+            f_bin: self.f_bin,
+            f_frac: vertex(neighbour(1), mag, neighbour(2)),
+            t_frac: vertex(neighbour(3), mag, neighbour(4)),
+            mag,
+        })
+    }
+}
+
+/// Where the parabola through three neighbouring magnitudes has its top,
+/// relative to the middle one, in 1/256 of their distance. The middle one is
+/// the largest, so the top is within half a step of it. 0 if a neighbour is
+/// missing (NaN) or all three are equal.
+fn vertex(before: f32, at: f32, after: f32) -> i8 {
+    let bend = before - 2.0 * at + after;
+    let top = 0.5 * (before - after) / bend;
+    if bend < 0.0 && top.is_finite() {
+        libm::floorf(top * 256.0 + 0.5).clamp(-128.0, 127.0) as i8
+    } else {
+        0
     }
 }
 
@@ -145,6 +181,8 @@ pub(crate) struct PeakScan {
     maxima: Vec<f32>,
     /// The row being worked on, with `kf` cells of `-inf` at either end.
     padded: Vec<f32>,
+    /// The newest row as it was given.
+    newest: Vec<f32>,
     /// In `(t_frame, f_bin)` order.
     waiting: Vec<Candidate>,
     /// Rows pushed so far. Overflows after 2^32 of them (a debug panic, a wrap
@@ -162,6 +200,7 @@ impl PeakScan {
             n_bins: 0,
             maxima: Vec::new(),
             padded: Vec::new(),
+            newest: Vec::new(),
             waiting: Vec::new(),
             n_rows: 0,
         }
@@ -173,6 +212,7 @@ impl PeakScan {
         self.n_bins = n_bins;
         self.maxima.resize((self.kt + 1) * n_bins, 0.0);
         self.padded.resize(n_bins + 2 * self.kf, 0.0);
+        self.newest.resize(n_bins, 0.0);
         self.waiting.clear();
         self.waiting.reserve(n_bins / (self.kf + 1) + 1);
         self.n_rows = 0;
@@ -199,25 +239,34 @@ impl PeakScan {
         mut emit: impl FnMut(Peak),
     ) {
         let t = self.take_row(scale, row);
-        self.settle(t, |max, waiting| beats(scale, max, waiting.cell), &mut emit);
+        self.settle(scale, t, row, min, &mut emit);
 
         let Self {
             kt,
             n_bins,
             maxima,
             waiting,
+            newest,
             ..
         } = self;
+        let cell_at = |row: &[f32], f: usize| {
+            let value = row.get(f);
+            value.map_or(f32::NAN, |&value| one_cell(scale, value))
+        };
         let least = scale.least_cell(min);
         let mut check = |f: usize, cell: f32| {
             let mut above = rows_back(t, *kt).map(|row| maxima[row * *n_bins + f]);
             if above.any(|max| beats(scale, max, cell)) {
                 return;
             }
-            let mag = scale.magnitude(cell);
-            if mag > min {
-                waiting.push(Candidate::new(t, f, mag, cell));
-            }
+            let before = if t == 0 { f32::NAN } else { cell_at(newest, f) };
+            waiting.push(Candidate {
+                t_frame: t as u32,
+                f_bin: f as u16,
+                cell,
+                by_bin: [cell_at(row, f.wrapping_sub(1)), cell_at(row, f + 1)],
+                by_row: [before, f32::NAN],
+            });
         };
         // Most cells are far below the maximum of their own row or of the one
         // before, and eight at a time are ruled out here. (Row 0 has none
@@ -246,43 +295,20 @@ impl PeakScan {
                 check(f, cell);
             }
         }
+        newest.copy_from_slice(row);
         if *kt == 0 {
-            self.finish(emit);
-        }
-    }
-
-    /// [`push`](Self::push) for the last row of a spectrogram, given as
-    /// magnitudes. No row may follow it.
-    ///
-    /// For the offline extractors, which take the dB values of the last few
-    /// cells of all from another `log2` than the rest (see
-    /// [`db_into_split`](super::simd::db_into_split)). Powers do not order
-    /// those among the others.
-    pub(crate) fn push_last<S: Scale>(
-        &mut self,
-        scale: S,
-        magnitudes: &[f32],
-        min: f32,
-        mut emit: impl FnMut(Peak),
-    ) {
-        let t = self.take_row(Plain, magnitudes);
-        self.settle(t, |max, waiting| max > waiting.peak.mag, &mut emit);
-        for (f, &mag) in magnitudes.iter().enumerate() {
-            let mut rows = rows_back(t, self.kt).map(|row| self.maxima[row * self.n_bins + f]);
-            let own = rows.next().is_some_and(|max| max > mag);
-            if mag > min && !own && !rows.any(|max| scale.magnitude(max) > mag) {
-                self.waiting.push(Candidate::new(t, f, mag, mag));
-            }
+            self.finish(scale, min, emit);
         }
     }
 
     /// Emit the peaks still waiting for rows, at the end of a spectrogram or
     /// at a pause in it. Rows pushed after a pause are compared with those
     /// before it as if there had been none.
-    pub(crate) fn finish(&mut self, mut emit: impl FnMut(Peak)) {
-        for waiting in self.waiting.drain(..) {
-            emit(waiting.peak);
-        }
+    pub(crate) fn finish<S: Scale>(&mut self, scale: S, min: f32, emit: impl FnMut(Peak)) {
+        let peaks = self.waiting.drain(..);
+        peaks
+            .filter_map(|waiting| waiting.peak(scale, min))
+            .for_each(emit);
     }
 
     /// Write the horizontal maxima of the next row and return its index.
@@ -315,21 +341,28 @@ impl PeakScan {
     /// Drop the candidates that a cell of the new row `t` beats, and emit
     /// those that have now seen `kt` rows.
     #[inline(always)]
-    fn settle(
+    fn settle<S: Scale>(
         &mut self,
+        scale: S,
         t: usize,
-        beaten: impl Fn(f32, &Candidate) -> bool,
+        row: &[f32],
+        min: f32,
         emit: &mut impl FnMut(Peak),
     ) {
         let kt = self.kt;
         let maxima = &self.maxima[t % (kt + 1) * self.n_bins..][..self.n_bins];
-        self.waiting.retain(|waiting| {
-            if beaten(maxima[usize::from(waiting.peak.f_bin)], waiting) {
+        self.waiting.retain_mut(|waiting| {
+            let f = usize::from(waiting.f_bin);
+            if beats(scale, maxima[f], waiting.cell) {
                 return false;
             }
-            let ripe = t - waiting.peak.t_frame as usize >= kt;
-            if ripe {
-                emit(waiting.peak);
+            let age = t - waiting.t_frame as usize;
+            if age == 1 {
+                waiting.by_row[1] = one_cell(scale, row[f]);
+            }
+            let ripe = age >= kt;
+            if ripe && let Some(peak) = waiting.peak(scale, min) {
+                emit(peak);
             }
             !ripe
         });
@@ -355,7 +388,6 @@ fn one_cell<S: Scale>(scale: S, value: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::dsp::DB_LOG2_FACTOR;
-    use crate::dsp::simd::db_into;
 
     const SCALE: PowerDb = PowerDb {
         floor: 1e-12,
@@ -405,11 +437,43 @@ mod tests {
                         .any(|&other| other > mag)
                 });
                 if mag > min && !louder {
-                    peaks.push(Candidate::new(t, f, mag, mag).peak);
+                    let cell = |t: usize, f: usize| {
+                        if t < n_rows && f < n_bins {
+                            spec[t * n_bins + f]
+                        } else {
+                            f32::NAN
+                        }
+                    };
+                    let t_frac = if kt == 0 {
+                        0
+                    } else {
+                        vertex(cell(t.wrapping_sub(1), f), mag, cell(t + 1, f))
+                    };
+                    peaks.push(Peak {
+                        t_frame: t as u32,
+                        f_bin: f as u16,
+                        f_frac: vertex(cell(t, f.wrapping_sub(1)), mag, cell(t, f + 1)),
+                        t_frac,
+                        mag,
+                    });
                 }
             }
         }
         peaks
+    }
+
+    #[test]
+    fn the_vertex_is_where_the_parabola_has_its_top() {
+        // -(x - 0.25)² at -1, 0 and 1.
+        let at = |x: f32| -(x - 0.25) * (x - 0.25);
+        assert_eq!(vertex(at(-1.0), at(0.0), at(1.0)), 64);
+        assert_eq!(vertex(at(1.0), at(0.0), at(-1.0)), -64);
+        // Level with one neighbour: half way, as far as an `i8` goes.
+        assert_eq!(vertex(0.0, 1.0, 1.0), 127);
+        assert_eq!(vertex(1.0, 1.0, 0.0), -128);
+        assert_eq!(vertex(1.0, 1.0, 1.0), 0);
+        assert_eq!(vertex(f32::NAN, 1.0, 0.0), 0);
+        assert_eq!(vertex(f32::NEG_INFINITY, 1.0, 0.0), 0);
     }
 
     const SHAPES: [(usize, usize, usize, usize); 8] = [
@@ -428,15 +492,11 @@ mod tests {
         let mut total = 0;
         for seed in 0..24 {
             for (n_rows, n_bins, kt, kf) in SHAPES {
-                // The cells `db_into` converts on its scalar path must lie in
-                // the last row, as they do for the 513 bins of the extractors.
-                if n_rows * n_bins % 8 > n_bins {
-                    continue;
-                }
                 let power = powers(seed + 1, n_rows * n_bins, 1 + seed % 9);
-                // One conversion of the whole buffer, as it was first done.
-                let mut db = power.clone();
-                db_into(&mut db, SCALE.floor, SCALE.factor);
+                let db: Vec<f32> = power
+                    .iter()
+                    .map(|&cell| SCALE.magnitude(one_cell(SCALE, cell)))
+                    .collect();
                 for min in [f32::NEG_INFINITY, -120.0, -31.0, 5.0, f32::NAN] {
                     let mut scan = PeakScan::new(kt, kf);
                     let mut got = Vec::new();
@@ -444,12 +504,10 @@ mod tests {
                     for _ in 0..2 {
                         got.clear();
                         scan.begin(n_bins);
-                        let last = (n_rows - 1) * n_bins;
-                        for row in power[..last].chunks_exact(n_bins) {
+                        for row in power.chunks_exact(n_bins) {
                             scan.push(SCALE, row, min, |peak| got.push(peak));
                         }
-                        scan.push_last(SCALE, &db[last..], min, |peak| got.push(peak));
-                        scan.finish(|peak| got.push(peak));
+                        scan.finish(SCALE, min, |peak| got.push(peak));
                     }
                     let want = brute_force(&db, n_bins, kt, kf, min);
                     assert_eq!(
@@ -478,7 +536,7 @@ mod tests {
                     for row in spec.chunks_exact(n_bins) {
                         scan.push(Plain, row, min, |peak| got.push(peak));
                     }
-                    scan.finish(|peak| got.push(peak));
+                    scan.finish(Plain, min, |peak| got.push(peak));
                     let want = brute_force(&spec, n_bins, kt, kf, min);
                     assert_eq!(
                         got, want,
@@ -503,12 +561,12 @@ mod tests {
             for row in head.chunks_exact(n_bins) {
                 scan.push(Plain, row, 0.0, |peak| got.push(peak));
             }
-            scan.finish(|peak| got.push(peak));
-            scan.finish(|_| panic!("nothing waits any more"));
+            scan.finish(Plain, 0.0, |peak| got.push(peak));
+            scan.finish(Plain, 0.0, |_| panic!("nothing waits any more"));
             for row in tail.chunks_exact(n_bins) {
                 scan.push(Plain, row, 0.0, |peak| got.push(peak));
             }
-            scan.finish(|peak| got.push(peak));
+            scan.finish(Plain, 0.0, |peak| got.push(peak));
             let mut want = brute_force(head, n_bins, kt, kf, 0.0);
             let whole = brute_force(&spec, n_bins, kt, kf, 0.0);
             want.extend(whole.iter().filter(|peak| peak.t_frame as usize >= pause));

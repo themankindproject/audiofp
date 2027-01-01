@@ -210,7 +210,6 @@ fn pipeline_tempo_speedup_105x_panako() {
         PanakoMatchConfig::default()
             .with_scale_min(0.80)
             .with_scale_max(1.20)
-            .with_ransac_refine(true)
             .with_min_votes(3)
             .with_min_prominence(1.5)
             .with_min_score(0.03),

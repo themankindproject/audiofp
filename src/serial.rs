@@ -14,7 +14,7 @@
 //! ```
 //!
 //! Every hash type is plain `u32` fields in declaration order (`WangHash`:
-//! `hash, t_anchor`; `PanakoHash`: `hash, t_anchor, t_b, t_c`; Haitsma: one
+//! `hash, t_anchor`; `PanakoHash`: `hash, t_anchor, t_c`; Haitsma: one
 //! `u32` per frame), and the payload stores each field little-endian, like
 //! the header. On little-endian hosts that is byte-for-byte the in-memory
 //! `bytemuck` layout (so blobs written by earlier releases read unchanged);
@@ -49,17 +49,38 @@ const FORMAT_VERSION: u8 = 1;
 const HEADER_SIZE: usize = 8 + 1 + 1 + 4 + 4;
 
 pub(crate) const ALG_WANG: u8 = 0;
-pub(crate) const ALG_PANAKO: u8 = 1;
-pub(crate) const ALG_HAITSMA: u8 = 2;
+pub(crate) const ALG_PANAKO: u8 = 3;
+pub(crate) const ALG_HAITSMA: u8 = 4;
 
 /// The single algorithm table: wire id to `(name, expected sample rate in Hz)`.
 const fn alg_info(alg_id: u8) -> Option<(&'static str, u32)> {
     match alg_id {
         ALG_WANG => Some(("wang-v1", 8_000)),
-        ALG_PANAKO => Some(("panako-v2", 8_000)),
-        ALG_HAITSMA => Some(("haitsma-v1", 5_000)),
+        ALG_PANAKO => Some(("panako-v3", 8_000)),
+        ALG_HAITSMA => Some(("haitsma-v2", 5_000)),
         _ => None,
     }
+}
+
+/// The name of an algorithm that earlier releases wrote and this one no longer
+/// has.
+const fn retired_name(alg_id: u8) -> Option<&'static str> {
+    match alg_id {
+        1 => Some("panako-v2"),
+        2 => Some("haitsma-v1"),
+        _ => None,
+    }
+}
+
+/// The error for a blob whose algorithm id is not one of ours.
+fn unknown_algorithm(alg_id: u8) -> AfpError {
+    AfpError::Deserialize(match retired_name(alg_id) {
+        Some(name) => format!(
+            "{name} fingerprint from an earlier release: it cannot be compared with \
+             today's, extract the audio again"
+        ),
+        None => format!("unknown algorithm id: {alg_id}"),
+    })
 }
 
 /// Metadata envelope for a serialized fingerprint.
@@ -86,7 +107,7 @@ const fn alg_info(alg_id: u8) -> Option<(&'static str, u32)> {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct FingerprintEnvelope {
-    /// Algorithm name string (e.g. `"wang-v1"`, `"panako-v2"`, `"haitsma-v1"`).
+    /// Algorithm name string (e.g. `"wang-v1"`, `"panako-v3"`, `"haitsma-v2"`).
     pub algorithm: &'static str,
     /// Version of the **reading** crate. The v1 wire format does not
     /// persist the producer's version, so after a
@@ -124,8 +145,7 @@ impl FingerprintEnvelope {
     /// callers can dispatch on it without re-matching the name string.
     pub(crate) fn peek_with_id(bytes: &[u8]) -> Result<(u8, Self)> {
         let (alg_id, hash_count, fps) = read_header(bytes, None)?;
-        let (algorithm, sample_rate) = alg_info(alg_id)
-            .ok_or_else(|| AfpError::Deserialize(format!("unknown algorithm id: {alg_id}")))?;
+        let (algorithm, sample_rate) = alg_info(alg_id).ok_or_else(|| unknown_algorithm(alg_id))?;
         Ok((
             alg_id,
             FingerprintEnvelope {
@@ -178,6 +198,9 @@ fn read_header(bytes: &[u8], expected_alg: Option<u8>) -> Result<(u8, u32, f32)>
     if let Some(expected) = expected_alg
         && alg_id != expected
     {
+        if retired_name(alg_id).is_some() {
+            return Err(unknown_algorithm(alg_id));
+        }
         return Err(AfpError::Deserialize(format!(
             "algorithm mismatch: blob has id {alg_id}, expected {expected}"
         )));
@@ -373,13 +396,12 @@ mod tests {
             hashes: vec![PanakoHash {
                 hash: 0x1234_5678,
                 t_anchor: 10,
-                t_b: 15,
                 t_c: 20,
             }],
             frames_per_sec: 62.5,
         };
         let bytes = fp.to_bytes();
-        assert_eq!(bytes.len(), HEADER_SIZE + 16); // 1 hash × 16 bytes
+        assert_eq!(bytes.len(), HEADER_SIZE + 12); // 1 hash × 12 bytes
         let fp2 = PanakoFingerprint::from_bytes(&bytes).unwrap();
         assert_eq!(fp.hashes, fp2.hashes);
         assert_eq!(fp.frames_per_sec, fp2.frames_per_sec);
@@ -485,7 +507,7 @@ mod tests {
             frames_per_sec: 62.5,
         };
         let env = fp.envelope();
-        assert_eq!(env.algorithm, "panako-v2");
+        assert_eq!(env.algorithm, "panako-v3");
         assert_eq!(env.sample_rate, 8_000);
         assert_eq!(env.hash_count, 0);
     }
@@ -497,7 +519,7 @@ mod tests {
             frames_per_sec: 78.125,
         };
         let env = fp.envelope();
-        assert_eq!(env.algorithm, "haitsma-v1");
+        assert_eq!(env.algorithm, "haitsma-v2");
         assert_eq!(env.sample_rate, 5_000);
         assert_eq!(env.hash_count, 100);
     }
@@ -511,7 +533,6 @@ mod tests {
             hashes: vec![PanakoHash {
                 hash: 0x0102_0304,
                 t_anchor: 0x0506_0708,
-                t_b: 0x090A_0B0C,
                 t_c: 0x0D0E_0F10,
             }],
             frames_per_sec: 62.5,
@@ -519,9 +540,7 @@ mod tests {
         let blob = fp.to_bytes();
         assert_eq!(
             &blob[HEADER_SIZE..],
-            &[
-                4, 3, 2, 1, 8, 7, 6, 5, 0xC, 0xB, 0xA, 9, 0x10, 0xF, 0xE, 0xD
-            ]
+            &[4, 3, 2, 1, 8, 7, 6, 5, 0x10, 0xF, 0xE, 0xD]
         );
         let mut shifted = vec![0u8];
         shifted.extend_from_slice(&blob);
@@ -598,6 +617,28 @@ mod tests {
         header_only.truncate(HEADER_SIZE);
         let env2 = FingerprintEnvelope::peek(&header_only).unwrap();
         assert_eq!(env2.hash_count, 1);
+    }
+
+    /// A fingerprint of a hash that has since changed would load and never
+    /// match anything.
+    #[test]
+    fn fingerprints_of_retired_algorithms_are_named_in_the_error() {
+        for (id, name) in [(1, "panako-v2"), (2, "haitsma-v1")] {
+            let mut bytes = WangFingerprint {
+                hashes: Vec::new(),
+                frames_per_sec: 62.5,
+            }
+            .to_bytes();
+            bytes[9] = id;
+            for err in [
+                PanakoFingerprint::from_bytes(&bytes).unwrap_err(),
+                HaitsmaFingerprint::from_bytes(&bytes).unwrap_err(),
+                WangFingerprint::from_bytes(&bytes).unwrap_err(),
+                FingerprintEnvelope::peek(&bytes).unwrap_err(),
+            ] {
+                assert!(err.to_string().contains(name), "{err}");
+            }
+        }
     }
 
     #[test]

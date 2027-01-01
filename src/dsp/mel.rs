@@ -31,7 +31,7 @@ const SLANEY_F_SP: f32 = 200.0 / 3.0;
 const SLANEY_MIN_LOG_HZ: f32 = 1000.0;
 /// log(6.4) / 27 ≈ 0.068751965 — precomputed once instead of calling
 /// `libm::logf` + division every time `hz_to_mel` / `mel_to_hz` is called.
-const SLANEY_LOGSTEP: f32 = 0.068_751_97_f32;
+const SLANEY_LOGSTEP: f32 = 0.068_751_78_f32;
 const SLANEY_MIN_LOG_MEL: f32 = SLANEY_MIN_LOG_HZ / SLANEY_F_SP;
 
 impl MelScale {

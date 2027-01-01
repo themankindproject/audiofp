@@ -77,11 +77,14 @@ fn f04_panako_adjacent_scale_neighbors_not_skipped() {
         frames_per_sec: 62.5,
     };
     let mut r = q.clone();
+    // (reference anchor, reference span, how many). The first and the last
+    // agree on the anchor and are one scale bin apart; the two between them
+    // are 100 frames away.
     let shapes = [
-        (1u32, 125u32, 3usize),
-        (101, 125, 1),
-        (101, 225, 1),
-        (201, 225, 3),
+        (125u32, 125u32, 3usize),
+        (225, 125, 1),
+        (225, 225, 1),
+        (125, 225, 3),
     ];
     for (ra, span, n) in shapes {
         for _ in 0..n {
@@ -89,31 +92,14 @@ fn f04_panako_adjacent_scale_neighbors_not_skipped() {
             q.hashes.push(PanakoHash {
                 hash,
                 t_anchor: 100,
-                t_b: 150,
                 t_c: 200,
             });
             r.hashes.push(PanakoHash {
                 hash,
                 t_anchor: ra,
-                t_b: ra + span / 2,
                 t_c: ra + span,
             });
         }
-    }
-    for (i, h) in r.hashes.iter_mut().enumerate() {
-        let span = h.t_c - h.t_anchor;
-        let ra = if i < 3 {
-            125
-        } else if i == 3 {
-            225
-        } else if i == 4 {
-            125
-        } else {
-            225
-        };
-        h.t_anchor = ra;
-        h.t_b = ra + span / 2;
-        h.t_c = ra + span;
     }
 
     let cfg = PanakoMatchConfig::default()
@@ -122,8 +108,8 @@ fn f04_panako_adjacent_scale_neighbors_not_skipped() {
         .with_scale_bins(2)
         .with_min_votes(5)
         .with_min_score(0.01)
-        .with_min_prominence(0.0)
-        .with_ransac_refine(false);
+        .with_min_moments(1)
+        .with_min_prominence(0.0);
     let matcher = PanakoMatcher::new(cfg.clone());
     let with_blockers = matcher.match_one(&q, &r);
     assert!(
@@ -144,76 +130,96 @@ fn f04_panako_adjacent_scale_neighbors_not_skipped() {
     assert_eq!(indexed, Some(direct));
 }
 
+/// Every hash three times.
+fn repetitive_wang() -> WangFingerprint {
+    wang_fp(&(0..24).map(|i| (i % 8, i * 40)).collect::<Vec<_>>())
+}
+
+/// The limit on postings counts within one reference. A hash above it is left
+/// out however the reference got into the index, and one that many references
+/// share is not.
 #[test]
-fn f05_stop_hashes_no_resurrection_all_algorithms() {
-    let w = WangFingerprint {
-        hashes: (0..8)
-            .map(|i| WangHash {
-                hash: i,
-                t_anchor: i * 10,
-            })
-            .collect(),
-        frames_per_sec: 62.5,
-    };
+fn f05_stop_hashes_are_left_out_by_build_and_insert_alike() {
+    let w = repetitive_wang();
     let p = PanakoFingerprint {
-        hashes: (0..8)
+        hashes: (0..24)
             .map(|i| PanakoHash {
-                hash: i,
-                t_anchor: i * 10,
-                t_b: i * 10 + 2,
-                t_c: i * 10 + 5,
+                hash: i % 8,
+                t_anchor: i * 40,
+                t_c: i * 40 + 30,
             })
             .collect(),
         frames_per_sec: 62.5,
     };
     let h = HaitsmaFingerprint {
-        frames: (0..300).map(|i| i * 7919).collect(),
+        frames: (0..900u32)
+            .map(|i| (i % 300 + 1).wrapping_mul(2_654_435_761))
+            .collect(),
         frames_per_sec: 78.125,
     };
 
-    let rebuilt_w = WangIndex::build(&vec![w.clone(); 4], 2).query(&w, &WangMatchConfig::default());
-    let rebuilt_p =
-        PanakoIndex::build(&vec![p.clone(); 4], 2).query(&p, &PanakoMatchConfig::default());
-    let rebuilt_h =
-        HaitsmaIndex::build(&vec![h.clone(); 4], 2).query(&h, &HaitsmaMatchConfig::default());
-    assert!(rebuilt_w.is_none());
-    assert!(rebuilt_p.is_none());
-    assert!(rebuilt_h.is_none());
-
-    let mut wi = WangIndex::build(&[], 2);
-    let mut pi = PanakoIndex::build(&[], 2);
-    let mut hi = HaitsmaIndex::build(&[], 2);
-    for _ in 0..4 {
-        wi.insert(&w, 2);
-        pi.insert(&p, 2);
-        hi.insert(&h, 2);
+    for (limit, found) in [(2, None), (3, Some(0))] {
+        let mut wi = WangIndex::build(&[], limit);
+        let mut pi = PanakoIndex::build(&[], limit);
+        let mut hi = HaitsmaIndex::build(&[], limit);
+        for _ in 0..4 {
+            wi.insert(&w, limit);
+            pi.insert(&p, limit);
+            hi.insert(&h, limit);
+        }
+        for index in [WangIndex::build(&vec![w.clone(); 4], limit), wi] {
+            let hit = index.query(&w, &WangMatchConfig::default());
+            assert_eq!(hit.map(|(id, _)| id), found, "Wang, limit {limit}");
+        }
+        for index in [PanakoIndex::build(&vec![p.clone(); 4], limit), pi] {
+            let hit = index.query(&p, &PanakoMatchConfig::default());
+            assert_eq!(hit.map(|(id, _)| id), found, "Panako, limit {limit}");
+        }
+        for index in [HaitsmaIndex::build(&vec![h.clone(); 4], limit), hi] {
+            let hit = index.query(&h, &HaitsmaMatchConfig::default());
+            assert_eq!(hit.map(|(id, _)| id), found, "Haitsma, limit {limit}");
+        }
     }
-    assert!(wi.query(&w, &WangMatchConfig::default()).is_none());
-    assert!(pi.query(&p, &PanakoMatchConfig::default()).is_none());
-    assert!(hi.query(&h, &HaitsmaMatchConfig::default()).is_none());
 }
 
 #[test]
 fn f05_stop_hash_remove_and_reinsert_stays_suppressed() {
-    let w = WangFingerprint {
-        hashes: (0..8)
-            .map(|i| WangHash {
-                hash: i,
-                t_anchor: i * 10,
-            })
-            .collect(),
-        frames_per_sec: 62.5,
-    };
+    let w = repetitive_wang();
+    let cfg = WangMatchConfig::default();
     let mut index = WangIndex::build(&[], 2);
     for _ in 0..3 {
         index.insert(&w, 2);
     }
-    assert!(index.query(&w, &WangMatchConfig::default()).is_none());
+    assert!(index.query(&w, &cfg).is_none());
     assert!(index.remove(0));
     assert!(index.remove(1));
     let id = index.insert(&w, 2);
     assert_eq!(id, 1);
-    assert!(index.query(&w, &WangMatchConfig::default()).is_none());
+    assert!(index.query(&w, &cfg).is_none());
+}
+
+/// A recording that is in the catalog many times over is found all the same,
+/// whether the query reads all its postings or, having too many, only some.
+#[test]
+fn f05_other_references_do_not_hide_one() {
+    let cfg = WangMatchConfig::default();
+    for (n_hashes, reads_all) in [(8, true), (100, false)] {
+        let w = wang_fp(&(0..n_hashes).map(|i| (i, i * 40)).collect::<Vec<_>>());
+        let mut index = WangIndex::build(std::slice::from_ref(&w), 2);
+        let alone = index.query(&w, &cfg);
+        assert!(alone.is_some());
+        for _ in 0..500 {
+            index.insert(&w, 2);
+        }
+        let among_others = index.query(&w, &cfg);
+        assert_eq!(among_others.map(|(id, m)| (id, m.score)), Some((0, 1.0)));
+        assert_eq!(among_others == alone, reads_all);
+        for id in 1..=500 {
+            assert!(index.remove(id));
+        }
+        assert_eq!(index.len(), n_hashes as usize);
+        assert_eq!(index.query(&w, &cfg), alone);
+    }
 }
 
 #[test]

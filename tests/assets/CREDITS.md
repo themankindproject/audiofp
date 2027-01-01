@@ -32,7 +32,8 @@ http://creativecommons.org/licenses/by/3.0/
 Adversarial degradations synthesized locally from the WAV masters above
 (ffmpeg + seeded Gaussian noise; deterministic, reproducible):
 - `*_fast2.wav`: +2% playback speed (asetrate 1.02)
-- `*_pitch1.wav`: +1 semitone, tempo-compensated
+- `*_pitch1.wav`: +1 semitone, and 12 % faster (measured: 100 cents up, 15.83 s
+  became 14.12 s; an earlier version of this note called it tempo-compensated)
 - `*_noisy15.wav`: white noise overlay at 15 dB SNR (seed 7), peak-normalized
 Used for drift characterisation only — speed/pitch variants are NOT
 expected to match (landmark/frame methods are not tempo/pitch invariant).

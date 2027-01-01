@@ -199,8 +199,8 @@ fn real_audio_streaming_equivalence() {
 
     let mut a_panako = off_panako;
     let mut b_panako = online_panako;
-    a_panako.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
-    b_panako.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
+    a_panako.sort_unstable_by_key(|h| (h.t_anchor, h.t_c, h.hash));
+    b_panako.sort_unstable_by_key(|h| (h.t_anchor, h.t_c, h.hash));
     assert_eq!(a_panako, b_panako);
 
     // --- Haitsma ---

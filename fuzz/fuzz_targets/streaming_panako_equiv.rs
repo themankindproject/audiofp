@@ -43,7 +43,7 @@ fuzz_target!(|data: &[u8]| {
 
     let mut a = off.hashes;
     let mut b = online;
-    a.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
-    b.sort_unstable_by_key(|h| (h.t_anchor, h.t_b, h.t_c, h.hash));
+    a.sort_unstable_by_key(|h| (h.t_anchor, h.t_c, h.hash));
+    b.sort_unstable_by_key(|h| (h.t_anchor, h.t_c, h.hash));
     assert_eq!(a, b);
 });

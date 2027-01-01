@@ -17,13 +17,13 @@ Audio fingerprinting library for Rust with **classical landmark and band-power a
 | Method | Use Case | Sample Rate | Frame Rate | Output Size |
 |--------|----------|-------------|------------|-------------|
 | **Wang** | Music ID, Shazam-style matching | 8 kHz | 62.5 fps | ~2.4 KB/s (fan-out 10) |
-| **Panako** | Music ID on triplets, with a tempo search[^tempo] | 8 kHz | 62.5 fps | ~2.0 KB/s (fan-out 5) |
+| **Panako** | Music ID at another speed or tempo[^tempo], or in noise | 8 kHz | 62.5 fps | ~1.5 KB/s (fan-out 5) |
 | **Haitsma** | Compact dense IDs, fastest extraction | 5 kHz | 78.125 fps | 312 B/s |
 | **Matching** | In-memory ID (`WangMatcher`, `HaitsmaMatcher`, …) | — | — | — |
 | **Streaming** | Real-time hash emission | (per algorithm) | (per algorithm) | Bit-exact offline parity |
 | **Classical watermark** | Keyed embed + blind detect | 16 kHz | — | Payload + CRC-32 |
 
-[^tempo]: The time ratio in each hash does not depend on tempo and the matcher searches for a scale, but frequency differences are hashed exactly. In the test suite, 10 s clips of 15 or 16 of the 17 tracks are found with the tempo changed by 2 or 5 % and the pitch kept, and none when the pitch moves too. See [#160](https://github.com/themankindproject/audiofp/issues/160).
+[^tempo]: From 0.80 to 1.25 times as fast, with the pitch moving along or not. Of 143 recordings, 99 to 100 % are found from a 10 s clip played 2, 5 or 10 % faster or slower. See [ROBUSTNESS.md](docs/ROBUSTNESS.md#recognition-on-143-recordings).
 
 Perfect for:
 - Music identification ("what is this song?")
@@ -33,8 +33,8 @@ Perfect for:
 
 ## Features
 
-- **Three Classical Algorithms** - Wang (landmark pairs) + Panako (triplet hashes with tempo β) + Haitsma–Kalker (32-bit/frame band sign)
-- **In-Memory Matching** - `WangMatcher` / `HaitsmaMatcher` / `PanakoMatcher` (tempo-invariant 2-D Hough + RANSAC) plus `match_best` / `match_ranked` and transient `WangIndex` / `HaitsmaIndex` / `PanakoIndex` accelerators for 1:N identification (`query` for the best reference, `query_top_k` for a ranking). No persistence or DB adapters.
+- **Three Classical Algorithms** - Wang (landmark pairs) + Panako (triplet hashes made of ratios) + Haitsma–Kalker (32-bit/frame band sign)
+- **In-Memory Matching** - `WangMatcher` / `HaitsmaMatcher` / `PanakoMatcher` (finds the speed as well as the place) plus `match_best` / `match_ranked` and transient `WangIndex` / `HaitsmaIndex` / `PanakoIndex` accelerators for 1:N identification (`query` for the best reference, `query_top_k` for a ranking). No persistence or DB adapters.
 - **Truly Incremental Streaming** - Per-push CPU proportional to new samples, not total stream length. Incremental peak picking + per-bucket finalisation + per-anchor target accumulator. Bit-exact parity with offline `extract` when you finalise with `flush_complete` (legacy `flush` is retained for byte-identical older streams).
 - **Bit-Exact Determinism** - Same input always produces the same hashes, on every CPU (tested on x86_64 with and without FMA/AVX2/AVX-512, aarch64, and 32-bit ARM); verified down to 1-sample-per-push streaming chunks
 - **`bytemuck::Pod` Hash Types** - Persist hashes directly to mmap'd files or ship over a C ABI without serialization
@@ -221,7 +221,7 @@ Matching (`cargo bench -p audiofp-benches --bench matching`, 5 s synthetic finge
 |--------------------------------|:----------:|--------------------------------------------|
 | `WangMatcher` 1:1 self-match  | ~28 µs     | Offset-histogram voting + prominence       |
 | `HaitsmaMatcher` 1:1 exact    | ~56 µs     | Exhaustive BER at best alignment           |
-| `PanakoMatcher` 1:1           | ~37 µs     | 2-D Hough + RANSAC line-fitting            |
+| `PanakoMatcher` 1:1           | ~37 µs     | 2-D Hough + least-squares line fit         |
 | `WangIndex` N=100 query       | ~20 µs     | Inverted index + sliding-window peak       |
 
 Latency budget (per 10 s query against 30 s synthetic tracks, default configs,
@@ -229,14 +229,14 @@ one core of an Intel i5-1135G7):
 
 | Catalog size | `WangIndex` query | Throughput  |
 |:------------:|:-----------------:|:-----------:|
-| 100 tracks   | ~25 µs            | ~40 000 q/s |
-| 1 500 tracks | ~140 µs           | ~7 100 q/s  |
-| 4 000 tracks | ~290 µs           | ~3 400 q/s  |
+| 100 tracks   | ~60 µs            | ~17 000 q/s |
+| 1 500 tracks | ~220 µs           | ~4 500 q/s  |
+| 4 000 tracks | ~320 µs           | ~3 100 q/s  |
 
-> Index query scales approximately linearly with catalog size (one
-> candidate-scoring pass per reference with hash hits). For catalogs
-> above ~10 000 tracks, use `min_votes` / `min_score` pre-filters or
-> shard the index.
+> The time grows with the catalog until the query reads as many postings as
+> it may (see [`docs/USAGE.md`](docs/USAGE.md)), and after that with the number
+> of references that have enough hits. For catalogs above ~10 000 tracks, raise
+> `min_votes` / `min_score` or shard the index.
 
 Run benchmarks for your own host:
 ```bash
@@ -252,9 +252,9 @@ cargo bench -p audiofp-benches --bench extract -- --save-baseline main   # save 
   | Codec | Wang (Jaccard) | Panako (Jaccard) | Haitsma (bit-sim) |
   |-------|---------------|-----------------|-------------------|
   | WAV/FLAC (lossless) | 1.000 | — | 1.000 |
-  | MP3 128 kbps | 0.40 | 0.45 | 0.93 |
-  | OGG-Vorbis | 0.36 | 0.42 | 0.91 |
-  | AAC (M4A) | 0.50 | 0.54 | 0.77 |
+  | MP3 128 kbps | 0.40 | 0.49 | 0.93 |
+  | OGG-Vorbis | 0.36 | 0.49 | 0.90 |
+  | AAC (M4A) | 0.50 | 0.59 | 0.77 |
   | AIFF (lossless) | 1.000 | — | — |
   | **Cross-track (different song)** | **0.001** | — | — |
 
@@ -271,7 +271,7 @@ cargo bench -p audiofp-benches --bench extract -- --save-baseline main   # save 
 |---------|-----|------------------|-----------------|
 | Pure Rust | Yes | No (FFI to C lib) | No |
 | Wang landmarks | Yes | No | Yes |
-| Panako triplets (tempo search) | Yes | No | No |
+| Panako triplets (other speeds and tempos) | Yes | No | No |
 | Haitsma–Kalker | Yes | No | No |
 | Streaming variants | Yes | Limited | No |
 | Bit-exact streaming/offline parity | Yes | No | N/A |

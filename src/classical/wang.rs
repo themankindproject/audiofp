@@ -690,7 +690,8 @@ mod tests {
         let peak = |t_frame, f_bin, mag| Peak {
             t_frame,
             f_bin,
-            _pad: 0,
+            f_frac: 0,
+            t_frac: 0,
             mag,
         };
         stream::PendingAnchor {
@@ -761,13 +762,15 @@ mod tests {
             Peak {
                 t_frame: 100,
                 f_bin: 50,
-                _pad: 0,
+                f_frac: 0,
+                t_frac: 0,
                 mag: -10.0
             },
             Peak {
                 t_frame: 110,
                 f_bin: 70,
-                _pad: 0,
+                f_frac: 0,
+                t_frac: 0,
                 mag: -12.0
             },
         ];
@@ -795,13 +798,15 @@ mod tests {
             Peak {
                 t_frame: 0,
                 f_bin: 50,
-                _pad: 0,
+                f_frac: 0,
+                t_frac: 0,
                 mag: -10.0
             },
             Peak {
                 t_frame: 20_000,
                 f_bin: 70,
-                _pad: 0,
+                f_frac: 0,
+                t_frac: 0,
                 mag: -12.0
             },
         ];
@@ -982,35 +987,40 @@ mod tests {
             Peak {
                 t_frame: 0,
                 f_bin: 100,
-                _pad: 0,
+                f_frac: 0,
+                t_frac: 0,
                 mag: 0.0
             },
             // Same time → skipped (Δt < 1).
             Peak {
                 t_frame: 0,
                 f_bin: 200,
-                _pad: 0,
+                f_frac: 0,
+                t_frac: 0,
                 mag: 0.0
             },
             // Δt = 70 > target_zone_t (63) → skipped.
             Peak {
                 t_frame: 70,
                 f_bin: 100,
-                _pad: 0,
+                f_frac: 0,
+                t_frac: 0,
                 mag: 0.0
             },
             // Inside zone.
             Peak {
                 t_frame: 5,
                 f_bin: 110,
-                _pad: 0,
+                f_frac: 0,
+                t_frac: 0,
                 mag: 0.0
             },
             // |Δf| = 200 > 64 → skipped.
             Peak {
                 t_frame: 5,
                 f_bin: 300,
-                _pad: 0,
+                f_frac: 0,
+                t_frac: 0,
                 mag: 0.0
             },
         ];

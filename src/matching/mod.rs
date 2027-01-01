@@ -13,7 +13,7 @@
 //! | Matcher | Fingerprint | Strategy |
 //! |---|---|---|
 //! | [`WangMatcher`] | [`WangFingerprint`](crate::classical::WangFingerprint) | Offset-histogram voter (Shazam-style) |
-//! | [`PanakoMatcher`] | [`PanakoFingerprint`](crate::classical::PanakoFingerprint) | 2-D Hough + optional RANSAC (tempo-invariant) |
+//! | [`PanakoMatcher`] | [`PanakoFingerprint`](crate::classical::PanakoFingerprint) | 2-D Hough + least-squares fit (any tempo and pitch within ±25 %) |
 //! | [`HaitsmaMatcher`] | [`HaitsmaFingerprint`](crate::classical::HaitsmaFingerprint) | BER sliding + sub-fingerprint LUT |
 //!
 //! # Quick example
@@ -48,11 +48,12 @@ pub use wang::{WangMatchConfig, WangMatcher, WangRefIndex};
 
 mod calibration;
 pub use calibration::{
-    HAITSMA_V1_MID, HAITSMA_V1_SLOPE, PANAKO_V1_MID, PANAKO_V1_SLOPE, WANG_V1_MID, WANG_V1_SLOPE,
+    HAITSMA_V2_MID, HAITSMA_V2_SLOPE, PANAKO_V2_MID, PANAKO_V2_SLOPE, WANG_V2_MID, WANG_V2_SLOPE,
     calibrated_haitsma, calibrated_panako, calibrated_wang,
 };
 
 mod panako;
+mod panako_align;
 pub use panako::{PanakoMatchConfig, PanakoMatcher, PanakoRefIndex};
 
 mod haitsma;
@@ -133,8 +134,8 @@ pub struct MatchResult {
     /// Normalised confidence in `[0.0, 1.0]`, algorithm-agnostic
     /// (higher = more likely the same recording).
     pub score: f32,
-    /// Raw aligned-evidence count (landmark votes, aligned Haitsma
-    /// frames, or RANSAC inlier count).
+    /// Raw aligned-evidence count: landmark votes at the reported alignment, or
+    /// aligned Haitsma frames.
     pub votes: u32,
     /// Peak prominence: peak evidence divided by background floor.
     ///
@@ -144,11 +145,11 @@ pub struct MatchResult {
     ///
     /// # Semantics differ by matcher
     ///
-    /// - **Wang / Panako**: `peak_consolidated / (mean_rest + 1)` on the
-    ///   offset or `(scale, offset)` histogram.
-    /// - **Haitsma**: BER-derived proxy, **not** comparable to Wang/Panako
-    ///   prominence. The matcher reports `median_BER / (BER + ε)`; the
-    ///   index path reports `0.5 / BER`.
+    /// - **Wang / Panako**: `votes / (background + 1)`, where the background
+    ///   is what an offset (Wang) or a line at another offset (Panako) gets
+    ///   on average.
+    /// - **Haitsma**: how many standard deviations the bit error rate lies
+    ///   below the 0.5 of chance. **Not** comparable to Wang/Panako prominence.
     ///
     /// Do not threshold prominence with a single constant across matcher
     /// types.
@@ -158,7 +159,7 @@ pub struct MatchResult {
     /// Estimated time-scale: `query_duration / reference_duration`.
     ///
     /// 1.0 for algorithms with no tempo model (Wang, Haitsma).
-    /// Panako reports the reciprocal of the internal Hough/RANSAC scale
+    /// Panako reports the reciprocal of the internal scale
     /// `s = ref_span / query_span` (i.e. `1/s`), clamped to `[0.5, 2.0]`.
     /// Note that [`PanakoMatchConfig::scale_min`] /
     /// [`PanakoMatchConfig::scale_max`] bound the *internal* search grid

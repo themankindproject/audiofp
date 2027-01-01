@@ -93,7 +93,7 @@ fn wang_speech_golden() {
 fn panako_piano_golden() {
     assert_golden_panako(
         "tests/assets/piano.ogg",
-        "tests/goldens/panako_v2_piano.bin",
+        "tests/goldens/panako_v3_piano.bin",
     );
 }
 
@@ -101,7 +101,7 @@ fn panako_piano_golden() {
 fn panako_speech_golden() {
     assert_golden_panako(
         "tests/assets/speech.ogg",
-        "tests/goldens/panako_v2_speech.bin",
+        "tests/goldens/panako_v3_speech.bin",
     );
 }
 
@@ -109,7 +109,7 @@ fn panako_speech_golden() {
 fn haitsma_piano_golden() {
     assert_golden_haitsma(
         "tests/assets/piano.ogg",
-        "tests/goldens/haitsma_v1_piano.bin",
+        "tests/goldens/haitsma_v2_piano.bin",
     );
 }
 
@@ -117,6 +117,6 @@ fn haitsma_piano_golden() {
 fn haitsma_speech_golden() {
     assert_golden_haitsma(
         "tests/assets/speech.ogg",
-        "tests/goldens/haitsma_v1_speech.bin",
+        "tests/goldens/haitsma_v2_speech.bin",
     );
 }

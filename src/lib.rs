@@ -27,12 +27,12 @@
 //!   [`StreamingFingerprinter`] for incremental extraction. Every
 //!   algorithm in the crate implements both.
 //! - **Classical fingerprinters** — [`classical::Wang`] (Shazam-style
-//!   landmark pairs), [`classical::Panako`] (tempo-invariant triplets),
+//!   landmark pairs), [`classical::Panako`] (triplets, at any speed),
 //!   [`classical::Haitsma`] (Philips robust hash bands), each with a
 //!   streaming sibling.
 //! - **Matching** — [`matching`] identifies recordings from fingerprints
-//!   in memory (`WangMatcher`, `HaitsmaMatcher`, `PanakoMatcher` with
-//!   tempo-invariant 2-D Hough + RANSAC), plus
+//!   in memory (`WangMatcher`, `HaitsmaMatcher`, and `PanakoMatcher`, which
+//!   finds the speed as well), plus
 //!   `WangIndex` / `HaitsmaIndex` / `PanakoIndex` 1:N accelerators.
 //! - **DSP primitives** — [`dsp`] exposes STFT, mel filterbank, peak
 //!   picker, resampler, and tapered windows for users building their

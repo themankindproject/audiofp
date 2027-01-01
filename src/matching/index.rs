@@ -19,88 +19,221 @@
 //! [`PanakoIndex`]) which amortise one inverted-index build across many
 //! queries.
 
-use crate::matching::catalog::{Catalog, store_at};
+use alloc::vec::Vec;
+use core::cmp::Reverse;
+
+use crate::matching::catalog::{Catalog, Lists, Posting, store_at};
+use crate::matching::consolidate::{Crowding, MAX_VOTES_PER_QUERY, distinct_moments, votes_needed};
+use crate::matching::panako_align::{Aligner, Hit};
 use crate::matching::{MatchResult, Matcher};
 
-use alloc::vec::Vec;
-
-use crate::matching::consolidate::{MAX_VOTES_PER_QUERY, ScaleGrid, push_capped};
-
-/// The fewest votes in one peak that can still be a match: `min_votes`, or
-/// what `min_score` asks for if that is more, since a score is at most
-/// `peak votes / query hashes`.
-fn votes_needed(min_votes: u32, min_score: f32, query_hashes: usize) -> u32 {
-    // Rounded down by more than the `f32` division of the real check can be
-    // off. The cast sends NaN and negative values to 0.
-    let by_score = f64::from(min_score) * query_hashes as f64 * (1.0 - 1e-6);
-    min_votes.max(libm::ceil(by_score) as u32)
+/// Postings a query of `n_hashes` hashes may read, given how many for each of
+/// them on average.
+///
+/// On a large catalog this bounds the time a query takes. The lists read are the
+/// shortest, so what is left out are the hashes most references share and that
+/// say least. A query of few hashes takes little time either way, and may read
+/// more for each: a recording that is in the catalog hundreds of times has only
+/// such hashes.
+fn budget(n_hashes: usize, per_hash: usize) -> usize {
+    const ALWAYS: usize = 1 << 14;
+    n_hashes
+        .saturating_mul(per_hash)
+        .clamp(ALWAYS, MAX_VOTES_PER_QUERY)
 }
 
-/// Drop the votes of every reference that cannot have `needed` votes within
-/// `tol` frames of one offset, keeping the others in order. `key` reads a
-/// vote's reference id, which must be below `n_refs`, and its offset.
-///
-/// The vote-counting queries would reject such a reference anyway, once its
-/// votes are sorted and consolidated, and a reference's result depends only
-/// on its own votes. So this changes no result; it spares the sort the votes
-/// nobody reads. On a large catalog that is most of them: chance hash
-/// collisions leave a few votes at scattered offsets on nearly every
-/// reference.
-///
-/// Two passes, cheapest first: votes per reference, then votes per
-/// neighbourhood of offsets.
-fn drop_hopeless_votes<T>(
-    votes: &mut Vec<T>,
-    n_refs: usize,
-    needed: u32,
-    tol: i64,
-    key: impl Fn(&T) -> (u32, i64),
-) {
-    // When the catalog has far more slots than there are votes, zeroing a
-    // counter per slot costs more than sorting the few votes would.
-    if needed <= 1 || n_refs / 16 > votes.len() {
-        return;
-    }
-    let mut counts = alloc::vec![0_u32; n_refs];
-    for vote in votes.iter() {
-        counts[key(vote).0 as usize] += 1;
-    }
-    votes.retain(|vote| counts[key(vote).0 as usize] >= needed);
+/// [`budget`] for Wang and for Panako, whose hashes take fewer values. Simulated
+/// with 143 recordings, that costs no recall among 4 000 one-minute tracks but
+/// two points in heavy noise, and among 14 000 up to four points for Wang and
+/// six for Panako.
+const WANG_POSTINGS_PER_HASH: usize = 64;
+const PANAKO_POSTINGS_PER_HASH: usize = 32;
 
-    const WORTH_A_SECOND_PASS: usize = 1024;
-    if votes.len() < WORTH_A_SECOND_PASS {
-        return;
+/// The postings a query reads, in the order of its hashes.
+enum Postings<'a, P> {
+    /// Each with the index of its hash in the query.
+    Flat(Vec<(u32, P)>),
+    /// Those of one hash after the other.
+    Lists(Vec<(u32, &'a [P])>),
+}
+
+impl<'a, P: Posting> Postings<'a, P> {
+    /// Up to this many are copied. Most lists are short, and then the end of
+    /// each is guessed wrong every time the lists are read.
+    const MAX_FLAT: usize = 1 << 14;
+
+    /// Adds how many there are of each reference to `table`.
+    fn count(lists: Vec<(u32, &'a [P])>, table: &mut [u32]) -> Self {
+        let n = lists.iter().map(|(_, list)| list.len()).sum();
+        let mut count = |posting: P| table[posting.ref_id() as usize] += 1;
+        if n > Self::MAX_FLAT {
+            for (_, list) in &lists {
+                list.iter().for_each(|&posting| count(posting));
+            }
+            return Self::Lists(lists);
+        }
+        let mut flat = Vec::with_capacity(n);
+        for (query, list) in lists {
+            flat.extend(list.iter().map(|&posting| {
+                count(posting);
+                (query, posting)
+            }));
+        }
+        Self::Flat(flat)
     }
-    // Offsets fall into buckets at least as wide as a window, so the votes of
-    // any window lie in two adjacent ones. Buckets share counters by hash,
-    // which can only make a count too high, and counters stop at 255.
-    let bucket_bits = (2 * tol + 1)
-        .unsigned_abs()
-        .next_power_of_two()
-        .trailing_zeros();
-    let mask = (votes.len() * 4).next_power_of_two().min(1 << 24) - 1;
-    let slot = |vote: &T| {
-        let (ref_id, offset) = key(vote);
-        let bucket = (offset >> bucket_bits) as usize;
-        (ref_id.wrapping_mul(0x9E37_79B1) as usize).wrapping_add(bucket) & mask
-    };
-    let mut table = alloc::vec![0_u8; mask + 1];
-    for vote in votes.iter() {
-        let count = &mut table[slot(vote)];
-        *count = count.saturating_add(1);
-    }
-    let needed = needed.min(255);
-    let mut can_match = alloc::vec![false; n_refs];
-    for vote in votes.iter() {
-        let at = slot(vote);
-        let here = u32::from(table[at]);
-        let below = u32::from(table[at.wrapping_sub(1) & mask]);
-        let above = u32::from(table[(at + 1) & mask]);
-        if here + below.max(above) >= needed {
-            can_match[key(vote).0 as usize] = true;
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Flat(flat) => flat.len(),
+            Self::Lists(lists) => lists.iter().map(|(_, list)| list.len()).sum(),
         }
     }
-    votes.retain(|vote| can_match[key(vote).0 as usize]);
+
+    #[inline(always)]
+    fn for_each(&self, mut f: impl FnMut(u32, P)) {
+        match self {
+            Self::Flat(flat) => flat.iter().for_each(|&(query, posting)| f(query, posting)),
+            Self::Lists(lists) => {
+                for &(query, list) in lists {
+                    list.iter().for_each(|&posting| f(query, posting));
+                }
+            }
+        }
+    }
+}
+
+/// The references a query has enough hits in, most first and then by id.
+///
+/// On a large catalog most references have a few hits by chance. Counting first
+/// means that those are never written down, and that nothing has to be sorted.
+struct Candidates {
+    refs: Vec<Candidate>,
+    /// How many of them [`gather`](Self::gather) has returned.
+    done: usize,
+    /// Scratch, one entry for each reference of the catalog.
+    table: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Candidate {
+    ref_id: u32,
+    /// Where its hits start among those gathered with it.
+    start: u32,
+    len: u32,
+}
+
+impl Candidate {
+    fn hits<'a, H>(&self, gathered: &'a mut [H]) -> &'a mut [H] {
+        &mut gathered[self.start as usize..][..self.len as usize]
+    }
+
+    /// Whether the reference, and so any after it, scores too low for `top`: a
+    /// score is at most the hits per query hash.
+    fn is_beaten(&self, top: &Top, n_keys: usize) -> bool {
+        let at_most = crate::matching::clamp_score(self.len as f32 / n_keys.max(1) as f32);
+        top.kth().is_some_and(|worst| at_most < worst.score)
+    }
+}
+
+impl Candidates {
+    /// The references with at least `needed` of the postings in `lists`, and
+    /// those postings.
+    fn count<P: Posting>(
+        lists: Vec<(u32, &[P])>,
+        n_refs: usize,
+        needed: u32,
+    ) -> (Self, Postings<'_, P>) {
+        let mut table = alloc::vec![0_u32; n_refs];
+        let postings = Postings::count(lists, &mut table);
+        let needed = needed.max(1);
+        let mut refs: Vec<Candidate> = (0..)
+            .zip(&table)
+            .filter(|&(_, &len)| len >= needed)
+            .map(|(ref_id, &len)| Candidate {
+                ref_id,
+                start: 0,
+                len,
+            })
+            .collect();
+        refs.sort_unstable_by_key(|c| (Reverse(c.len), c.ref_id));
+        let candidates = Self {
+            refs,
+            done: 0,
+            table,
+        };
+        (candidates, postings)
+    }
+
+    /// The next candidates to score, none once all others are beaten. Replaces
+    /// `hits` by what `hit` makes of their postings, in the same order.
+    ///
+    /// If only the best match is wanted and one reference stands out, it comes
+    /// alone: it nearly always is the match and beats the others, which then need
+    /// not be gathered.
+    fn gather<P: Posting, H: Clone + Default>(
+        &mut self,
+        postings: &Postings<'_, P>,
+        top: &Top,
+        n_keys: usize,
+        hits: &mut Vec<H>,
+        hit: impl Fn(u32, P) -> H,
+    ) -> &[Candidate] {
+        hits.clear();
+        let left = &mut self.refs[self.done..];
+        let stands_out = match left {
+            [first, second, ..] => self.done == 0 && top.k == 1 && first.len / 2 >= second.len,
+            _ => false,
+        };
+        let n = if stands_out {
+            1
+        } else {
+            left.iter()
+                .take_while(|c| !c.is_beaten(top, n_keys))
+                .count()
+        };
+        self.done += n;
+        let batch = &mut left[..n];
+
+        if let [only] = batch {
+            if postings.len() / 8 > only.len as usize {
+                postings.for_each(|query, posting| {
+                    if posting.ref_id() == only.ref_id {
+                        hits.push(hit(query, posting));
+                    }
+                });
+            } else {
+                // So many are its own that a branch would be guessed wrong too
+                // often. The next hit takes the place of one that is not, and
+                // there is room for one after the last.
+                hits.resize(only.len as usize + 1, H::default());
+                let mut end = 0;
+                postings.for_each(|query, posting| {
+                    hits[end] = hit(query, posting);
+                    end += usize::from(posting.ref_id() == only.ref_id);
+                });
+                hits.truncate(end);
+            }
+        } else if !batch.is_empty() {
+            // Where the next hit of each reference goes.
+            const NOWHERE: u32 = u32::MAX;
+            self.table.fill(NOWHERE);
+            let mut end = 0;
+            for candidate in &mut *batch {
+                candidate.start = end;
+                self.table[candidate.ref_id as usize] = end;
+                end += candidate.len;
+            }
+            hits.resize(end as usize, H::default());
+            postings.for_each(|query, posting| {
+                let next = &mut self.table[posting.ref_id() as usize];
+                if *next != NOWHERE {
+                    hits[*next as usize] = hit(query, posting);
+                    *next += 1;
+                }
+            });
+        }
+        batch
+    }
 }
 
 /// Find the single best-matching reference.
@@ -267,6 +400,14 @@ impl Top {
         }
     }
 
+    /// The result the next one has to beat, once there are `k`.
+    fn kth(&self) -> Option<&MatchResult> {
+        (self.ranked.len() == self.k)
+            .then(|| self.ranked.last())
+            .flatten()
+            .map(|(_, result)| result)
+    }
+
     fn best(self) -> Option<(usize, MatchResult)> {
         self.ranked.into_iter().next()
     }
@@ -328,42 +469,34 @@ impl core::fmt::Debug for WangIndex {
 impl WangIndex {
     /// Build an index from a slice of Wang fingerprints.
     ///
-    /// Only hashes with at most `max_postings_per_hash` postings across the
-    /// whole catalog are kept (TF-IDF-style stop-hash removal applied
-    /// globally). Postings are counted, not references: a reference that
-    /// repeats a hash contributes one per repeat.
+    /// The same as inserting them one after the other into an empty index.
+    /// `max_postings_per_hash` is explained at [`insert`](Self::insert).
     ///
     /// # Panics
     ///
-    /// Panics if `refs.len()` exceeds `u32::MAX` (reference ids are stored
-    /// as `u32`).
+    /// Panics if `refs.len()` exceeds 2^31.
     #[must_use]
     pub fn build(refs: &[crate::classical::WangFingerprint], max_postings_per_hash: u32) -> Self {
-        Self {
-            catalog: Catalog::build(
-                refs.iter().map(|r| r.frames_per_sec).collect(),
-                refs.iter().map(|r| r.hashes.len()).sum(),
-                (0..).zip(refs).flat_map(|(rid, fp)| {
-                    fp.hashes.iter().map(move |h| (h.hash, (rid, h.t_anchor)))
-                }),
-                max_postings_per_hash,
-            ),
-            r_max: refs.iter().map(max_anchor).collect(),
+        let mut index = Self {
+            catalog: Catalog::with_capacity(refs.len(), refs.iter().map(|r| r.hashes.len()).sum()),
+            r_max: Vec::with_capacity(refs.len()),
+        };
+        for fp in refs {
+            index.push(fp, max_postings_per_hash);
         }
+        index.catalog.trim();
+        index
     }
 
     /// Append one fingerprint to the catalog, returning its stable `ref_id`.
     ///
-    /// Applies the same stop-hash policy as [`WangIndex::build`] to the
-    /// posting lists this fingerprint touches: appending only grows lists, so
-    /// pruning touched lists yields exactly the map state a full
-    /// `build` + `retain` would produce for the same input sequence **with
-    /// the same `max_postings_per_hash` on every call** (pinned by the
-    /// `insert_matches_build_parity` test). Parity does not survive a
-    /// changed limit — a lower one prunes only the keys this insert touches
-    /// — or interleaved `remove` calls, after which stop-hash tombstones
-    /// can outlive the references that caused them (see the `stopped`
-    /// field); call [`WangIndex::build`] on the survivors to re-derive.
+    /// A hash that occurs more than `max_postings_per_hash` times in `fp` is
+    /// left out, as [`WangMatcher`](super::WangMatcher) does with the limit of
+    /// the same name: it comes from silence, a steady tone or a loop. The
+    /// limit counts within this fingerprint only, so a hash that many
+    /// *references* share stays searchable however large the catalog grows.
+    /// (Up to 0.4 the limit counted across the catalog, and recall fell as it
+    /// grew.)
     ///
     /// Reuses the most-recently-vacated id when [`WangIndex::remove`] has
     /// freed one (documented LIFO reuse); otherwise appends. Ids of live
@@ -371,23 +504,29 @@ impl WangIndex {
     ///
     /// # Performance
     ///
-    /// `O(H)` amortised for `H` hashes: one map lookup per hash, plus one
-    /// more for a key this insert pushes over the stop-hash limit (rare).
-    /// The map is pre-reserved, so steady-state insertion performs no
-    /// allocation beyond posting pushes (and rare map growth).
+    /// `O(H)` for `H` hashes: one map lookup each.
     ///
     /// # Panics
     ///
-    /// Panics if the catalog already holds `u32::MAX` live references (same
+    /// Panics if the catalog already holds 2^31 references (same
     /// bound [`WangIndex::build`] enforces).
     pub fn insert(
         &mut self,
         fp: &crate::classical::WangFingerprint,
         max_postings_per_hash: u32,
     ) -> usize {
+        self.catalog.reserve(fp.hashes.len());
+        self.push(fp, max_postings_per_hash)
+    }
+
+    /// [`insert`](Self::insert) without making room first.
+    fn push(
+        &mut self,
+        fp: &crate::classical::WangFingerprint,
+        max_postings_per_hash: u32,
+    ) -> usize {
         let ref_id = self.catalog.insert(
             fp.frames_per_sec,
-            fp.hashes.len(),
             |rid| fp.hashes.iter().map(move |h| (h.hash, (rid, h.t_anchor))),
             max_postings_per_hash,
         );
@@ -407,38 +546,26 @@ impl WangIndex {
     ///
     /// # Performance
     ///
-    /// `O(P)` where `P` = total postings: one in-place `retain` scan per
-    /// posting list (memmove-compressed, no allocation), with keys the
-    /// removal empties dropped from the map (see [`WangIndex::len`]).
-    ///
-    /// Lists are pre-scanned read-only for the id first: a single-ref
-    /// remove touches only a small fraction of lists, so the rest pay a
-    /// vectorized read pass (no write traffic) instead of a read+write
-    /// `retain`.
+    /// One pass over the whole map: the index does not keep a list of each
+    /// reference's hashes, which would cost it 4 bytes for every one. Erase many
+    /// references with one [`remove_many`](Self::remove_many). Keys the removal
+    /// empties are dropped from the map (see [`WangIndex::len`]).
     pub fn remove(&mut self, ref_id: usize) -> bool {
         self.remove_many(&[ref_id]) == 1
     }
 
-    /// Erase many references in a SINGLE map pass. Returns the number of ids
-    /// actually erased (out-of-range / already-vacant ids are skipped).
+    /// Erase many references at once. Returns the number of ids actually
+    /// erased (out-of-range / already-vacant ids are skipped).
     ///
-    /// One `remove` call scans the whole map (`O(P)`); erasing `K` refs one
-    /// by one costs `K × O(P)`. This batches them: each posting list is
-    /// visited once and compacted once. Membership is one read of the
-    /// liveness flags, whatever `K` is. Vacated ids are stacked largest
-    /// first, so the SMALLEST erased id is reused first by a later `insert`
-    /// (documented; use single `remove` for strict LIFO).
-    ///
-    /// Prefer this over looped `remove` for takedown batches, retention
-    /// purges, and catalog churn.
+    /// One pass over the map however many ids there are. Vacated ids are stacked
+    /// largest first, so the SMALLEST erased id is reused first by a later
+    /// `insert` (documented; use single `remove` for strict LIFO).
     pub fn remove_many(&mut self, ref_ids: &[usize]) -> usize {
         let dead = self.catalog.vacate(ref_ids);
-        if !dead.is_empty() {
-            self.catalog.erase_vacated();
-        }
         for &rid in &dead {
             self.r_max[rid as usize] = 0;
         }
+        self.catalog.erase_vacated(&dead);
         dead.len()
     }
 
@@ -460,7 +587,7 @@ impl WangIndex {
             .reserve(fps.iter().map(|f| f.hashes.len()).sum());
         let mut ids = Vec::with_capacity(fps.len());
         for fp in fps {
-            ids.push(self.insert(fp, max_postings_per_hash));
+            ids.push(self.push(fp, max_postings_per_hash));
         }
         ids
     }
@@ -476,7 +603,7 @@ impl WangIndex {
     }
 
     /// Estimated P(same recording | evidence) for a [`WangIndex::query`]
-    /// result: same `wang-v1` map as [`WangMatcher::calibrated_score`](super::WangMatcher::calibrated_score).
+    /// result: same map as [`WangMatcher::calibrated_score`](super::WangMatcher::calibrated_score).
     ///
     /// The index computes prominence on a sparse per-reference tally while
     /// the matcher uses a dense consolidated histogram, so the two paths
@@ -494,8 +621,8 @@ impl WangIndex {
     /// O(map size) — call rarely (capacity planning, shard-split decisions),
     /// not per query.
     ///
-    /// The hash tables (including the stop-hash tombstones) are sized from
-    /// their real layout, so the estimate tracks the heap to within allocator
+    /// The hash table is sized from its real layout, so the estimate tracks
+    /// the heap to within allocator
     /// rounding on `std`; the `no_std` `BTreeMap` term is coarser. Use for
     /// alerting and sharding, not billing.
     #[must_use]
@@ -544,50 +671,22 @@ impl WangIndex {
             return Vec::new();
         }
 
-        // Votes as one flat `(ref_id, offset δ, query-hash index)` list,
-        // sorted by `(ref_id, δ)`, instead of a `HashMap<u32, Vec<_>>`.
-        //
-        // The map allocated one `Vec` per candidate reference (≈ one
-        // allocation per reference in the catalog per query — the dominant
-        // remaining per-query allocation, audit §4.2 #8), plus its own table.
-        // A flat list is one allocation, is contiguous for the scoring pass,
-        // and needs no hashing. Sorting by offset too makes each reference's
-        // per-offset counts a run-length pass and its contributor window a
-        // binary search, so scoring needs no per-candidate map either.
-        //
-        // Pre-size to the common case (each query hash hits a small handful
-        // of postings) so the list does not pay repeated doubling
-        // reallocations. An underestimate simply grows as usual.
-        let mut flat: Vec<(u32, i64, u32)> = Vec::with_capacity(
-            query
-                .hashes
-                .len()
-                .saturating_mul(2)
-                .min(MAX_VOTES_PER_QUERY),
+        let Lists { lists, n_keys } = self.catalog.lists(
+            query.hashes.iter().map(|h| h.hash),
+            budget(query.hashes.len(), WANG_POSTINGS_PER_HASH),
         );
-        'outer: for (qi, h) in query.hashes.iter().enumerate() {
-            let q_t = h.t_anchor as i64;
-            for &(ref_id, tr) in self.catalog.postings.get(h.hash) {
-                let vote = (ref_id, tr as i64 - q_t, qi as u32);
-                if !push_capped(&mut flat, vote, MAX_VOTES_PER_QUERY) {
-                    break 'outer;
-                }
-            }
-        }
+        let needed = votes_needed(cfg.min_votes, cfg.min_score, n_keys);
         let tol = cfg.offset_tolerance_frames as i64;
-        drop_hopeless_votes(
-            &mut flat,
-            self.catalog.fps.len(),
-            votes_needed(cfg.min_votes, cfg.min_score, query.hashes.len()),
-            tol,
-            |vote| (vote.0, vote.1),
-        );
-        // Unstable: the outputs below (bin counts, the contributor set)
-        // do not depend on order within a `(ref_id, δ)` key, and the
-        // in-place sort needs no `n/2` scratch buffer (24 MB at 1M votes).
-        flat.sort_unstable_by_key(|&(r, d, _)| (r, d));
+        // Each vote is an offset and the query hash it comes from.
+        let vote = |query_hash, (_, t_ref): (u32, u32)| {
+            let t_query = query.hashes[query_hash as usize].t_anchor;
+            (i64::from(t_ref) - i64::from(t_query), query_hash)
+        };
+        let (mut candidates, postings) = Candidates::count(lists, self.catalog.fps.len(), needed);
+        let mut gathered: Vec<(i64, u32)> = Vec::new();
+        let mut crowding = Crowding::default();
 
-        let q_len = query.hashes.len().max(1) as f32;
+        let q_len = n_keys.max(1) as f32;
         let mut top = Top::new(k);
 
         // Loop-invariant: the query's largest anchor frame. The prominence
@@ -602,105 +701,109 @@ impl WangIndex {
         let mut bin_vec: Vec<(i64, u32)> = Vec::new();
         let mut contrib_indices: Vec<u32> = Vec::new();
 
-        // Deterministic candidate order: walk the flat list in ascending
-        // `ref_id` order (guaranteed by the sort above), not in HashMap
-        // order, so exact (score, prominence) ties always resolve to the
-        // lowest reference id regardless of hasher state (audit 67-1
-        // follow-up).
-        let mut group_start = 0usize;
-        while group_start < flat.len() {
-            let ref_id = flat[group_start].0;
-            let mut group_end = group_start + 1;
-            while group_end < flat.len() && flat[group_end].0 == ref_id {
-                group_end += 1;
+        // Most votes first, so that a clear winner ends the search early. Which
+        // of two equal results wins is `Top`'s business and does not depend on
+        // the order.
+        loop {
+            let batch = candidates.gather(&postings, &top, n_keys, &mut gathered, vote);
+            if batch.is_empty() {
+                break;
             }
-            let votes = &flat[group_start..group_end];
-            group_start = group_end;
-            // `matching/mod.rs` documents that a frame-rate mismatch returns
-            // `MatchResult::NONE` in all builds. The index stores per-reference
-            // rates, so enforce the same rule per candidate — otherwise the
-            // `offset.ms` below is converted with the reference rate while the
-            // query claims a different one.
-            let fps = self
-                .catalog
-                .fps
-                .get(ref_id as usize)
-                .copied()
-                .unwrap_or(62.5);
-            if !crate::matching::frames_per_sec_compatible(query.frames_per_sec, fps) {
-                continue;
-            }
-            // Quick pre-filter: if the total raw vote count for this
-            // reference is below min_votes, the consolidated peak can
-            // never reach the threshold either (consolidation can only
-            // redistribute votes, not create them). Skip the expensive
-            // binning + consolidation entirely.
-            if (votes.len() as u32) < cfg.min_votes {
-                continue;
-            }
-
-            // Raw per-offset bin counts (sparse), in offset order — a
-            // run-length pass over the δ-sorted votes, so every downstream
-            // step (peak search, prominence, plateau selection) is
-            // independent of hasher state (audit 67-1).
-            bin_vec.clear();
-            for &(_, d, _) in votes {
-                match bin_vec.last_mut() {
-                    Some((last, n)) if *last == d => *n += 1,
-                    _ => bin_vec.push((d, 1)),
+            for candidate in batch {
+                if candidate.is_beaten(&top, n_keys) {
+                    break;
                 }
+                let ref_id = candidate.ref_id;
+                let votes = candidate.hits(&mut gathered);
+                if !crowding.reaches(needed, tol, votes.iter().map(|&(offset, _)| offset)) {
+                    continue;
+                }
+                // Unstable: nothing below depends on the order within an offset.
+                votes.sort_unstable_by_key(|&(offset, _)| offset);
+                let votes = &*votes;
+                // `matching/mod.rs` documents that a frame-rate mismatch returns
+                // `MatchResult::NONE` in all builds. The index stores per-reference
+                // rates, so enforce the same rule per candidate — otherwise the
+                // `offset.ms` below is converted with the reference rate while the
+                // query claims a different one.
+                let fps = self
+                    .catalog
+                    .fps
+                    .get(ref_id as usize)
+                    .copied()
+                    .unwrap_or(62.5);
+                if !crate::matching::frames_per_sec_compatible(query.frames_per_sec, fps) {
+                    continue;
+                }
+                // Raw per-offset bin counts (sparse), in offset order — a
+                // run-length pass over the δ-sorted votes, so every downstream
+                // step (peak search, prominence, plateau selection) is
+                // independent of hasher state (audit 67-1).
+                bin_vec.clear();
+                for &(d, _) in votes {
+                    match bin_vec.last_mut() {
+                        Some((last, n)) if *last == d => *n += 1,
+                        _ => bin_vec.push((d, 1)),
+                    }
+                }
+
+                // Box-consolidate over every integer centre in the dense span
+                // `[-q_max, +r_max]`, including unoccupied offsets (audit F03).
+                let r_max = self.r_max.get(ref_id as usize).copied().unwrap_or(0);
+                let dmin = -(q_max as i64);
+                let dmax = r_max as i64;
+                let (peak_votes, peak_off, mode_off, dense_total) =
+                    super::consolidate::sparse_wang_box_peak(&bin_vec, tol, dmin, dmax);
+
+                if peak_votes < cfg.min_votes {
+                    continue;
+                }
+
+                // Dense-range prominence within the sparse index's full span:
+                // background mean divides by the full `[-q_max, +r_max]` width,
+                // not just occupied-bin centres. Unlike the dense matcher, the
+                // sparse index need not truncate spans beyond 10M bins. Retaining
+                // those matches preserves the historical long-span index behavior.
+                let dense_bins = (q_max as u64 + r_max as u64 + 1) as f32;
+                let sum_rest: u64 = dense_total - peak_votes as u64;
+                let mean_rest = sum_rest as f32 / (dense_bins - 1.0).max(1.0);
+                let prominence = peak_votes as f32 / (mean_rest + 1.0);
+                if super::below_threshold(prominence, cfg.min_prominence) {
+                    continue;
+                }
+
+                // Contrib count: distinct query-hash indices near peak — the
+                // δ-sorted votes within `peak_off ± tol` are one contiguous run.
+                let lo = votes.partition_point(|&(d, _)| d < peak_off - tol);
+                let hi = votes.partition_point(|&(d, _)| d <= peak_off + tol);
+                contrib_indices.clear();
+                contrib_indices.extend(votes[lo..hi].iter().map(|&(_, qi)| qi));
+                contrib_indices.sort_unstable();
+                contrib_indices.dedup();
+                let score = clamp_score(contrib_indices.len() as f32 / q_len);
+                if super::below_threshold(score, cfg.min_score) {
+                    continue;
+                }
+                for qi in &mut contrib_indices {
+                    *qi = query.hashes[*qi as usize].t_anchor;
+                }
+                if distinct_moments(&mut contrib_indices) < cfg.min_moments {
+                    continue;
+                }
+
+                // fps was fetched and compatibility-checked above; the 62.5
+                // fallback is defensive only.
+                let result = MatchResult {
+                    is_match: true,
+                    score,
+                    votes: peak_votes,
+                    prominence,
+                    offset: TimeOffset::from_frames(mode_off, fps),
+                    time_scale: 1.0,
+                };
+
+                top.offer(ref_id as usize, result);
             }
-
-            // Box-consolidate over every integer centre in the dense span
-            // `[-q_max, +r_max]`, including unoccupied offsets (audit F03).
-            let r_max = self.r_max.get(ref_id as usize).copied().unwrap_or(0);
-            let dmin = -(q_max as i64);
-            let dmax = r_max as i64;
-            let (peak_votes, peak_off, mode_off, dense_total) =
-                super::consolidate::sparse_wang_box_peak(&bin_vec, tol, dmin, dmax);
-
-            if peak_votes < cfg.min_votes {
-                continue;
-            }
-
-            // Dense-range prominence within the sparse index's full span:
-            // background mean divides by the full `[-q_max, +r_max]` width,
-            // not just occupied-bin centres. Unlike the dense matcher, the
-            // sparse index need not truncate spans beyond 10M bins. Retaining
-            // those matches preserves the historical long-span index behavior.
-            let dense_bins = (q_max as u64 + r_max as u64 + 1) as f32;
-            let sum_rest: u64 = dense_total - peak_votes as u64;
-            let mean_rest = sum_rest as f32 / (dense_bins - 1.0).max(1.0);
-            let prominence = peak_votes as f32 / (mean_rest + 1.0);
-            if super::below_threshold(prominence, cfg.min_prominence) {
-                continue;
-            }
-
-            // Contrib count: distinct query-hash indices near peak — the
-            // δ-sorted votes within `peak_off ± tol` are one contiguous run.
-            let lo = votes.partition_point(|&(_, d, _)| d < peak_off - tol);
-            let hi = votes.partition_point(|&(_, d, _)| d <= peak_off + tol);
-            contrib_indices.clear();
-            contrib_indices.extend(votes[lo..hi].iter().map(|&(_, _, qi)| qi));
-            contrib_indices.sort_unstable();
-            contrib_indices.dedup();
-            let score = clamp_score(contrib_indices.len() as f32 / q_len);
-            if super::below_threshold(score, cfg.min_score) {
-                continue;
-            }
-
-            // fps was fetched and compatibility-checked above; the 62.5
-            // fallback is defensive only.
-            let result = MatchResult {
-                is_match: true,
-                score,
-                votes: peak_votes,
-                prominence,
-                offset: TimeOffset::from_frames(mode_off, fps),
-                time_scale: 1.0,
-            };
-
-            top.offer(ref_id as usize, result);
         }
 
         top.ranked
@@ -783,68 +886,66 @@ impl core::fmt::Debug for HaitsmaIndex {
 impl HaitsmaIndex {
     /// Build from a slice of Haitsma fingerprints.
     ///
-    /// `max_postings_per_hash` caps the size of each sub-fingerprint's
-    /// posting list. Hashes that appear in more than this many positions
-    /// (silence / DC / highly repetitive content) are dropped entirely —
-    /// the same TF-IDF-style stop-hash pruning used by [`WangIndex`] and
-    /// [`PanakoIndex`]. This keeps query-time memory and work bounded on
-    /// pathological catalogs (audit B7 / A1).
+    /// The same as inserting them one after the other into an empty index.
+    /// `max_postings_per_hash` is explained at [`insert`](Self::insert).
     ///
     /// # Panics
     ///
-    /// Panics if `refs.len()` exceeds `u32::MAX` (reference ids are stored
-    /// as `u32`).
+    /// Panics if `refs.len()` exceeds 2^31.
     #[must_use]
     pub fn build(
         refs: &[crate::classical::HaitsmaFingerprint],
         max_postings_per_hash: u32,
     ) -> Self {
-        Self {
-            // Silence/DC frames produce enormous posting lists; the limit
-            // keeps memory and query time bounded.
-            catalog: Catalog::build(
-                refs.iter().map(|r| r.frames_per_sec).collect(),
-                refs.iter().map(|r| r.frames.len()).sum(),
-                (0..)
-                    .zip(refs)
-                    .flat_map(|(rid, fp)| frame_postings(rid, &fp.frames)),
-                max_postings_per_hash,
-            ),
-            frames: refs.iter().map(|r| r.frames.clone()).collect(),
+        let mut index = Self {
+            catalog: Catalog::with_capacity(refs.len(), refs.iter().map(|r| r.frames.len()).sum()),
+            frames: Vec::with_capacity(refs.len()),
+        };
+        for fp in refs {
+            index.push(fp, max_postings_per_hash);
         }
+        index.catalog.trim();
+        index
     }
 
     /// Append one fingerprint to the catalog, returning its stable `ref_id`.
     ///
-    /// Same stop-hash parity contract as [`WangIndex::insert`]: pruning the
-    /// touched LUT lists yields exactly the map state a full `build` +
-    /// `retain` would produce for the same append-only input sequence
-    /// (pinned by the `insert_matches_build_parity` test; parity is over
-    /// append-only histories — interleaved `remove` calls physically delete
-    /// postings, which `build` has no equivalent for).
+    /// A sub-fingerprint that occurs more than `max_postings_per_hash` times
+    /// in `fp` (silence, DC, a steady tone) cannot start an alignment; the
+    /// limit counts within this fingerprint only, as in [`WangIndex::insert`].
+    /// It still counts in the bit error rate of an alignment found through
+    /// other frames.
     ///
-    /// The reference's full frame vector is cloned for BER verification
-    /// (same as `build`); on vacated-slot reuse the old vector is replaced,
-    /// freeing the previous allocation. Ids of live references never change.
+    /// The reference's full frame vector is cloned for BER verification;
+    /// on vacated-slot reuse the old vector is replaced, freeing the previous
+    /// allocation. Ids of live references never change.
     ///
     /// # Performance
     ///
-    /// `O(F)` amortised for `F` frames: one LUT lookup per frame.
-    /// Pre-reserved map capacity keeps steady-state insertion free of
-    /// allocation beyond posting pushes (and rare map growth).
+    /// `O(F log F)` for `F` frames: a sort to count them and one LUT lookup
+    /// each.
     ///
     /// # Panics
     ///
-    /// Panics if the catalog already holds `u32::MAX` live references (same
+    /// Panics if the catalog already holds 2^31 references (same
     /// bound [`HaitsmaIndex::build`] enforces).
     pub fn insert(
         &mut self,
         fp: &crate::classical::HaitsmaFingerprint,
         max_postings_per_hash: u32,
     ) -> usize {
+        self.catalog.reserve(fp.frames.len());
+        self.push(fp, max_postings_per_hash)
+    }
+
+    /// [`insert`](Self::insert) without making room first.
+    fn push(
+        &mut self,
+        fp: &crate::classical::HaitsmaFingerprint,
+        max_postings_per_hash: u32,
+    ) -> usize {
         let ref_id = self.catalog.insert(
             fp.frames_per_sec,
-            fp.frames.len(),
             |rid| frame_postings(rid, &fp.frames),
             max_postings_per_hash,
         );
@@ -880,13 +981,7 @@ impl HaitsmaIndex {
     /// stacked largest first (smallest reused first — documented).
     pub fn remove_many(&mut self, ref_ids: &[usize]) -> usize {
         let dead = self.catalog.vacate(ref_ids);
-        let mut keys = Vec::new();
-        for &rid in &dead {
-            keys.append(&mut core::mem::take(&mut self.frames[rid as usize]));
-        }
-        if !dead.is_empty() {
-            self.catalog.erase_vacated_keys(keys);
-        }
+        self.catalog.erase_vacated_keys(&dead, &mut self.frames);
         dead.len()
     }
 
@@ -902,7 +997,7 @@ impl HaitsmaIndex {
             .reserve(fps.iter().map(|f| f.frames.len()).sum());
         let mut ids = Vec::with_capacity(fps.len());
         for fp in fps {
-            ids.push(self.insert(fp, max_postings_per_hash));
+            ids.push(self.push(fp, max_postings_per_hash));
         }
         ids
     }
@@ -915,13 +1010,10 @@ impl HaitsmaIndex {
     }
 
     /// Estimated P(same recording | evidence) for a
-    /// [`HaitsmaIndex::query`] result: same `haitsma-v1` map as
+    /// [`HaitsmaIndex::query`] result: same map as
     /// [`HaitsmaMatcher::calibrated_score`](super::HaitsmaMatcher::calibrated_score).
     ///
-    /// Both paths report `score = 1 − BER`; their prominence formulas
-    /// differ (`0.5/BER` here vs `median_BER/(ber+ε)` in the matcher) —
-    /// see `calibrated_haitsma` for the bounded-error discussion. Raw
-    /// fields untouched.
+    /// Raw fields untouched.
     #[must_use]
     pub fn calibrated_score(&self, r: &super::MatchResult) -> f32 {
         super::calibration::calibrated_haitsma(r)
@@ -995,16 +1087,16 @@ impl HaitsmaIndex {
         //    group. This replaces a `(ref, delta) → hits` map plus a
         //    `ref → Vec` map (one allocation per candidate reference).
         type Candidate = (u32, i64, u32);
-        let mut candidates: Vec<Candidate> = Vec::with_capacity(q_len.min(MAX_VOTES_PER_QUERY));
-
-        'outer: for (q_pos, &q_frame) in q_frames.iter().enumerate() {
-            for &(ref_id, r_pos) in self.catalog.postings.get(q_frame) {
-                let delta = r_pos as i64 - q_pos as i64;
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(q_len);
+        let found = self
+            .catalog
+            .lists(q_frames.iter().copied(), MAX_VOTES_PER_QUERY);
+        for (q_pos, list) in found.lists {
+            for &(ref_id, r_pos) in list {
+                let delta = i64::from(r_pos) - i64::from(q_pos);
                 let overlap = overlap_at(q_len, self.frames[ref_id as usize].len(), delta);
-                if overlap >= min_overlap
-                    && !push_capped(&mut candidates, (ref_id, delta, 1), MAX_VOTES_PER_QUERY)
-                {
-                    break 'outer;
+                if overlap >= min_overlap {
+                    candidates.push((ref_id, delta, 1));
                 }
             }
         }
@@ -1044,29 +1136,29 @@ impl HaitsmaIndex {
             .collect();
         groups.sort_unstable_by_key(|&(hits, group)| (core::cmp::Reverse(hits), group[0].0));
 
+        // Without a match every candidate is verified, and on a large catalog
+        // most share a single frame with the query by chance. One true match
+        // in 14 shares no more than that either (measured on 143 recordings at
+        // ten seconds), so they cannot be skipped outright; but past this many
+        // references the ones with the fewest hits are.
+        const MAX_VERIFIED: usize = 4096;
+        groups.truncate(MAX_VERIFIED);
+
         let mut top = Top::new(k);
-        // An alignment is of use only if its BER is within `max_ber` and no
-        // worse than the `k`-th best reference so far, so verification starts
-        // from the lower of the two instead of from nothing. Results are compared
-        // on `f32` rates, which can order two nearly equal `f64` rates the
-        // other way round; the slack is several times that rounding.
-        const RATE_SLACK: f64 = 1.0 + 1e-6;
-        // Rates up to 1e-6 share one prominence and can round to one score, so
-        // they are all let through and `Top` ranks them.
-        const RATE_FLOOR: f64 = 1.1e-6;
-        let mut ber_limit = f64::from(cfg.max_ber.next_up()) * RATE_SLACK;
-        // The `k` lowest rates found so far, ascending.
-        let mut rates: Vec<f64> = Vec::new();
+        // An alignment is of use only if it is a match and scores no lower
+        // than the `k`-th best reference so far, so verification starts from
+        // those limits instead of from nothing. Results are compared as `f32`;
+        // the slack is several times that rounding, and `Top` decides.
+        const SLACK: f64 = 1e-6;
+        let max_ber = f64::from(cfg.max_ber) * (1.0 + SLACK);
         let mut deltas: Vec<(i64, u32)> = Vec::new();
 
         for (_, group) in groups {
-            let ref_id = group[0].0;
+            let ref_id = group[0].0 as usize;
+            let r_frames = &self.frames[ref_id];
             // The matcher contract (matching/mod.rs) requires both
-            // fingerprints to share a frame rate; a mismatch returns
-            // `MatchResult::NONE`. The index holds per-reference rates, so
-            // enforce it per candidate rather than converting offsets with
-            // the wrong rate.
-            let ref_fps = self.catalog.fps[ref_id as usize];
+            // fingerprints to share a frame rate; a mismatch is no match.
+            let ref_fps = self.catalog.fps[ref_id];
             if !crate::matching::frames_per_sec_compatible(query.frames_per_sec, ref_fps) {
                 continue;
             }
@@ -1077,7 +1169,7 @@ impl HaitsmaIndex {
             // shorter than 32 frames, so a short query used to "match" such
             // a reference with score 1.0.) The scan stops after a few
             // frames on real audio.
-            if !informative_frames(&self.frames[ref_id as usize]) {
+            if !informative_frames(r_frames) {
                 continue;
             }
             deltas.clear();
@@ -1092,59 +1184,23 @@ impl HaitsmaIndex {
                 deltas.truncate(MAX_DELTAS_PER_REF);
             }
             deltas.sort_unstable_by(order);
-            let r_len = self.frames[ref_id as usize].len();
-            // Best-BER tracking with a rate-normalized early-abort bound
-            // (same rationale as `HaitsmaMatcher`): a short-overlap
-            // candidate must not suppress a longer better-rate one.
-            let mut alignment = BestAlignment::below(ber_limit);
-            for &(delta, _hits) in &deltas {
-                alignment.consider(
-                    q_frames,
-                    &self.frames[ref_id as usize],
-                    q_len,
-                    r_len,
-                    delta,
-                    min_overlap,
-                );
-            }
 
+            let least = f64::from(cfg.min_significance);
+            let least = least - least.abs() * SLACK;
+            let mut alignment = BestAlignment::above(q_frames, r_frames, least, max_ber);
+            if let Some(worst) = top.kth() {
+                alignment.require_score(worst.score, (q_len, r_frames.len()));
+            }
+            for &(delta, _hits) in &deltas {
+                alignment.consider(q_frames, r_frames, delta, min_overlap);
+            }
             if !alignment.found() {
                 continue;
             }
-
-            let delta = alignment.delta;
-            let overlap = alignment.overlap;
-            let (ber, score, is_match) =
-                super::haitsma::ber_score_match(alignment.hamming, overlap, cfg.max_ber);
-
-            // Prominence: approximate — compare the winning BER against
-            // what you'd expect from random alignment (~0.5).
-            // ber ≈ 0 (perfect alignment) → sentinel 100.0; 1e-6 guards
-            // against division by zero.
-            let prominence = if ber > 1e-6 { 0.5 / ber } else { 100.0 };
-
-            let offset =
-                crate::matching::TimeOffset::from_frames(delta, self.catalog.fps[ref_id as usize]);
-            let result = MatchResult {
-                is_match,
-                score,
-                votes: overlap as u32,
-                prominence,
-                offset,
-                time_scale: 1.0,
-            };
-
-            if !is_match {
-                continue;
+            let result = alignment.result((q_len, r_frames.len()), ref_fps, cfg);
+            if result.is_match {
+                top.offer(ref_id, result);
             }
-
-            let place = rates.partition_point(|&rate| rate <= alignment.ber);
-            rates.insert(place, alignment.ber);
-            rates.truncate(k);
-            if rates.len() == k {
-                ber_limit = ber_limit.min((rates[k - 1] * RATE_SLACK).max(RATE_FLOOR));
-            }
-            top.offer(ref_id as usize, result);
         }
 
         top.ranked
@@ -1191,17 +1247,11 @@ impl HaitsmaIndex {
 /// - **Memory:** as [`WangIndex`], with 12-byte postings: 20 to 39 bytes
 ///   for a hash that occurs once.
 ///
-/// # Scoring note
-///
-/// RANSAC refinement is **not** applied (unlike `PanakoMatcher` with
-/// `ransac_refine: true`). The coarse Hough peak determines the final
-/// `time_scale` — less precise but much faster for large catalogs.
+/// A reference is scored exactly as [`PanakoMatcher`](super::PanakoMatcher)
+/// scores it, by the same code.
 pub struct PanakoIndex {
     /// Inverted index, hash → `(ref_id, t_anchor, t_c)`, and the reference
     /// ids.
-    ///
-    /// A hash's `t_b` is not stored: the vote is computed from the anchor
-    /// and the far target alone, so it would be 4 unread bytes per posting.
     catalog: Catalog<(u32, u32, u32)>,
 }
 
@@ -1218,54 +1268,50 @@ impl core::fmt::Debug for PanakoIndex {
 impl PanakoIndex {
     /// Build from a slice of Panako fingerprints.
     ///
+    /// The same as inserting them one after the other into an empty index.
+    /// `max_postings_per_hash` is explained at [`WangIndex::insert`].
+    ///
     /// # Panics
     ///
-    /// Panics if `refs.len()` exceeds `u32::MAX` (reference ids are stored
-    /// as `u32`).
+    /// Panics if `refs.len()` exceeds 2^31.
     #[must_use]
     pub fn build(refs: &[crate::classical::PanakoFingerprint], max_postings_per_hash: u32) -> Self {
-        Self {
-            catalog: Catalog::build(
-                refs.iter().map(|r| r.frames_per_sec).collect(),
-                refs.iter().map(|r| r.hashes.len()).sum(),
-                (0..).zip(refs).flat_map(|(rid, fp)| {
-                    fp.hashes
-                        .iter()
-                        .map(move |h| (h.hash, (rid, h.t_anchor, h.t_c)))
-                }),
-                max_postings_per_hash,
-            ),
+        let mut index = Self {
+            catalog: Catalog::with_capacity(refs.len(), refs.iter().map(|r| r.hashes.len()).sum()),
+        };
+        for fp in refs {
+            index.push(fp, max_postings_per_hash);
         }
+        index.catalog.trim();
+        index
     }
 
     /// Append one fingerprint to the catalog, returning its stable `ref_id`.
     ///
-    /// Same stop-hash parity contract as [`WangIndex::insert`]: pruning the
-    /// touched lists yields exactly the map state a full `build` + `retain`
-    /// would produce for the same append-only input sequence (pinned by the
-    /// `insert_matches_build_parity` test; parity is over append-only
-    /// histories — interleaved `remove` calls physically delete postings,
-    /// which `build` has no equivalent for). Ids of live references never
-    /// change.
-    ///
-    /// # Performance
-    ///
-    /// `O(H)` amortised for `H` triplet hashes: one map lookup per hash.
-    /// Pre-reserved map capacity keeps steady-state insertion free of
-    /// allocation beyond posting pushes (and rare map growth).
+    /// `max_postings_per_hash`, the reuse of ids and the cost are as in
+    /// [`WangIndex::insert`]. Ids of live references never change.
     ///
     /// # Panics
     ///
-    /// Panics if the catalog already holds `u32::MAX` live references (same
+    /// Panics if the catalog already holds 2^31 references (same
     /// bound [`PanakoIndex::build`] enforces).
     pub fn insert(
         &mut self,
         fp: &crate::classical::PanakoFingerprint,
         max_postings_per_hash: u32,
     ) -> usize {
+        self.catalog.reserve(fp.hashes.len());
+        self.push(fp, max_postings_per_hash)
+    }
+
+    /// [`insert`](Self::insert) without making room first.
+    fn push(
+        &mut self,
+        fp: &crate::classical::PanakoFingerprint,
+        max_postings_per_hash: u32,
+    ) -> usize {
         self.catalog.insert(
             fp.frames_per_sec,
-            fp.hashes.len(),
             |rid| {
                 fp.hashes
                     .iter()
@@ -1285,24 +1331,17 @@ impl PanakoIndex {
     ///
     /// # Performance
     ///
-    /// `O(P)` where `P` = total postings: one in-place `retain` scan per
-    /// list over 12-byte tuples (memmove-compressed, no allocation), with
-    /// keys the removal empties dropped (see [`PanakoIndex::len`]). Lists
-    /// are pre-scanned read-only for the id first (see
-    /// [`WangIndex::remove`]): most lists skip the write pass.
+    /// As [`WangIndex::remove`]: one pass over the map.
     pub fn remove(&mut self, ref_id: usize) -> bool {
         self.remove_many(&[ref_id]) == 1
     }
 
-    /// Erase many references in a SINGLE map pass. Returns the number of ids
-    /// actually erased. Same batching rationale as [`WangIndex::remove_many`]:
-    /// one `O(P)` pass instead of `K`. Vacated ids are stacked largest
-    /// first (smallest reused first — documented).
+    /// Erase many references at once. Returns the number of ids actually
+    /// erased. See [`WangIndex::remove_many`] for the cost and the order in
+    /// which ids are reused.
     pub fn remove_many(&mut self, ref_ids: &[usize]) -> usize {
         let dead = self.catalog.vacate(ref_ids);
-        if !dead.is_empty() {
-            self.catalog.erase_vacated();
-        }
+        self.catalog.erase_vacated(&dead);
         dead.len()
     }
 
@@ -1318,7 +1357,7 @@ impl PanakoIndex {
             .reserve(fps.iter().map(|f| f.hashes.len()).sum());
         let mut ids = Vec::with_capacity(fps.len());
         for fp in fps {
-            ids.push(self.insert(fp, max_postings_per_hash));
+            ids.push(self.push(fp, max_postings_per_hash));
         }
         ids
     }
@@ -1331,7 +1370,7 @@ impl PanakoIndex {
     }
 
     /// Estimated P(same recording | evidence) for a [`PanakoIndex::query`]
-    /// result: same `panako-v1` map as [`PanakoMatcher::calibrated_score`](super::PanakoMatcher::calibrated_score).
+    /// result: same map as [`PanakoMatcher::calibrated_score`](super::PanakoMatcher::calibrated_score).
     /// Raw fields untouched.
     #[must_use]
     pub fn calibrated_score(&self, r: &super::MatchResult) -> f32 {
@@ -1376,161 +1415,51 @@ impl PanakoIndex {
         cfg: &crate::matching::PanakoMatchConfig,
         k: usize,
     ) -> Vec<(usize, MatchResult)> {
-        use super::panako::normalize_config;
-        use crate::matching::{TimeOffset, clamp_score};
-
         // Normalize (clone) so a degenerate scale grid can't poison the
         // Hough accumulator with 0/∞/NaN bin widths — same treatment as
         // `PanakoMatcher::new`.
-        let cfg = normalize_config(cfg.clone());
+        let cfg = super::panako::normalize_config(cfg.clone());
 
         if k == 0 || query.hashes.is_empty() || self.is_empty() {
             return Vec::new();
         }
 
-        let grid = ScaleGrid::new(&cfg);
-        let tol = cfg.offset_tolerance_frames as i64;
-        let q_len = query.hashes.len().max(1) as f32;
-
-        // Votes for every reference as one flat `(ref_id, scale_bin,
-        // offset_bin)` list, sorted once: each reference's votes become a
-        // contiguous run already ordered by `(scale_bin, offset_bin)`, which
-        // is the order consolidation needs. This replaces a nested
-        // `HashMap<ref, HashMap<bin, votes>>` and the per-candidate vectors
-        // built from it (≈ 5 allocations per candidate reference). Capped
-        // like `WangIndex::query` (16 bytes per vote → 160 MB worst case),
-        // which also keeps a reference's vote total inside `u32`.
-        let mut votes: Vec<(u32, u32, i64)> = Vec::with_capacity(
-            query
-                .hashes
-                .len()
-                .saturating_mul(2)
-                .min(MAX_VOTES_PER_QUERY),
+        let Lists { lists, n_keys } = self.catalog.lists(
+            query.hashes.iter().map(|h| h.hash),
+            budget(query.hashes.len(), PANAKO_POSTINGS_PER_HASH),
         );
+        let needed = votes_needed(cfg.min_votes, cfg.min_score, n_keys);
+        let hit = |query, (_, t_anchor, t_c): (u32, u32, u32)| Hit {
+            query,
+            reference: (t_anchor, t_c),
+        };
+        let (mut candidates, postings) = Candidates::count(lists, self.catalog.fps.len(), needed);
+        let mut gathered: Vec<Hit> = Vec::new();
 
-        'outer: for h in &query.hashes {
-            let q_times = (h.t_anchor, h.t_c);
-            for &(ref_id, tr_a, tr_c) in self.catalog.postings.get(h.hash) {
-                let Some((s_bin, off_key)) = grid.vote(q_times, (tr_a, tr_c)) else {
-                    continue;
-                };
-                let vote = (ref_id, s_bin, off_key);
-                if !push_capped(&mut votes, vote, MAX_VOTES_PER_QUERY) {
-                    break 'outer;
-                }
-            }
-        }
-        // The peak neighbourhood spans three scale bins; bounding it by its
-        // offsets alone only keeps more.
-        drop_hopeless_votes(
-            &mut votes,
-            self.catalog.fps.len(),
-            votes_needed(cfg.min_votes, cfg.min_score, query.hashes.len()),
-            tol,
-            |vote| (vote.0, vote.2),
-        );
-        votes.sort_unstable();
-
+        let mut aligner = Aligner::new(&query.hashes, &cfg);
         let mut top = Top::new(k);
-        let mut bin_vec: Vec<((u32, i64), u32)> = Vec::new();
-        let mut scratch = super::consolidate::HoughScratch::default();
-
-        // Deterministic candidate order: ascending reference id (the sort
-        // above), not HashMap order (same rationale as WangIndex::query).
-        let mut group_start = 0usize;
-        while group_start < votes.len() {
-            let ref_id = votes[group_start].0;
-            let mut group_end = group_start + 1;
-            while group_end < votes.len() && votes[group_end].0 == ref_id {
-                group_end += 1;
+        // As in `WangIndex::query_top_k`.
+        loop {
+            let batch = candidates.gather(&postings, &top, n_keys, &mut gathered, hit);
+            if batch.is_empty() {
+                break;
             }
-            let group = &votes[group_start..group_end];
-            group_start = group_end;
-
-            // Frame-rate mismatch → `MatchResult::NONE`, matching every
-            // matcher's contract (`matching/mod.rs`). Without this the
-            // index would return a match the 1:1 matcher rejects.
-            let ref_fps = self.catalog.fps[ref_id as usize];
-            if !crate::matching::frames_per_sec_compatible(query.frames_per_sec, ref_fps) {
-                continue;
-            }
-            // Quick pre-filter: if this reference's total vote count is
-            // below min_votes, the consolidated peak cannot reach the
-            // threshold — skip consolidation.
-            if (group.len() as u64) < u64::from(cfg.min_votes) {
-                continue;
-            }
-
-            // Per-bin counts, in `(s_bin, off_key)` order.
-            bin_vec.clear();
-            for &(_, s_bin, off_key) in group {
-                match bin_vec.last_mut() {
-                    Some((key, n)) if *key == (s_bin, off_key) => *n += 1,
-                    _ => bin_vec.push(((s_bin, off_key), 1)),
+            for candidate in batch {
+                if candidate.is_beaten(&top, n_keys) {
+                    break;
+                }
+                // Frame-rate mismatch → no match, as in every matcher
+                // (`matching/mod.rs`).
+                let fps = self.catalog.fps[candidate.ref_id as usize];
+                if !crate::matching::frames_per_sec_compatible(query.frames_per_sec, fps) {
+                    continue;
+                }
+                let to_beat = top.kth().map_or(0.0, |worst| worst.score);
+                let hits = candidate.hits(&mut gathered);
+                if let Some(result) = aligner.align(hits, n_keys, fps, to_beat) {
+                    top.offer(candidate.ref_id as usize, result);
                 }
             }
-
-            // Find the peak via neighbourhood consolidation; prominence is
-            // computed on the same neighbourhood-summed values that
-            // selected it (parity with PanakoMatcher and WangMatcher —
-            // audit B5).
-            let (peak_votes, peak_linear_idx) =
-                super::consolidate::panako_hough_peak(&bin_vec, tol, &mut scratch);
-            if peak_votes < cfg.min_votes {
-                continue;
-            }
-            let ((peak_s_bin, _), _) = bin_vec[peak_linear_idx];
-            let peak_off_key = super::consolidate::panako_peak_offset(
-                &bin_vec,
-                peak_linear_idx,
-                tol,
-                &mut scratch,
-            );
-            let prominence = super::consolidate::panako_prominence(
-                &bin_vec,
-                &scratch.consolidated,
-                peak_linear_idx,
-                tol,
-            );
-            if super::below_threshold(prominence, cfg.min_prominence) {
-                continue;
-            }
-
-            let score = clamp_score(peak_votes as f32 / q_len);
-            if super::below_threshold(score, cfg.min_score) {
-                continue;
-            }
-
-            let coarse_s = grid.centre(peak_s_bin);
-            let coarse_b = peak_off_key as f64;
-
-            // Public contract: `time_scale = query_duration /
-            // reference_duration` = `1 / s` where `s = ref_span /
-            // query_span` is the internal Hough scale (audit B3).
-            let time_scale = if coarse_s.abs() > 1e-6 {
-                (1.0 / coarse_s).clamp(0.5, 2.0) as f32
-            } else {
-                1.0
-            };
-
-            // fps always populated by `build`/`insert` (compatibility was
-            // checked above); the 62.5 fallback is defensive only.
-            let fps = self
-                .catalog
-                .fps
-                .get(ref_id as usize)
-                .copied()
-                .unwrap_or(62.5);
-            let result = MatchResult {
-                is_match: true,
-                score,
-                votes: peak_votes,
-                prominence,
-                offset: TimeOffset::from_frames(libm::round(coarse_b) as i64, fps),
-                time_scale,
-            };
-
-            top.offer(ref_id as usize, result);
         }
 
         top.ranked
@@ -1974,16 +1903,14 @@ mod tests {
 
     #[test]
     fn haitsma_index_stop_hash_prune() {
-        // max_postings_per_hash = 1: a hash appearing in two refs is dropped.
+        // The limit is per reference: a frame that repeats within one is left
+        // out, a frame that two references share is not.
         let shared = 0xABCD_EF01u32;
         let r0 = mk_haitsma_fp(&[shared, 0x1111_1111, 0x2222_2222], 78.125);
         let r1 = mk_haitsma_fp(&[shared, 0x3333_3333, 0x4444_4444], 78.125);
-        let index = HaitsmaIndex::build(&[r0, r1], 1);
-        // Only unique frames remain; the shared hash must be pruned.
-        assert!(
-            index.len() < 5,
-            "stop-hash prune should drop the shared posting"
-        );
+        let r2 = mk_haitsma_fp(&[0x5555_5555, 0x5555_5555, 0x6666_6666], 78.125);
+        let index = HaitsmaIndex::build(&[r0, r1, r2], 1);
+        assert_eq!(index.len(), 6);
     }
 
     // --- PanakoIndex ---
@@ -1994,10 +1921,9 @@ mod tests {
             hashes: triples
                 .iter()
                 .enumerate()
-                .map(|(i, &(ta, tb, tc))| PanakoHash {
+                .map(|(i, &(ta, _, tc))| PanakoHash {
                     hash: (i as u32).wrapping_add(hash_offset),
                     t_anchor: ta,
-                    t_b: tb,
                     t_c: tc,
                 })
                 .collect(),
@@ -2066,7 +1992,6 @@ mod tests {
         let refs = alloc::vec![r];
         let index = PanakoIndex::build(&refs, 100);
         let cfg = PanakoMatchConfig {
-            ransac_refine: false,
             ..Default::default()
         };
         let (id, res) = index.query(&q, &cfg).expect("offset match must succeed");
@@ -2118,7 +2043,6 @@ mod tests {
         let cfg = PanakoMatchConfig {
             scale_min: 0.85,
             scale_max: 1.20,
-            ransac_refine: false,
             min_votes: 3,
             min_prominence: 1.0,
             min_score: 0.05,
@@ -2857,17 +2781,17 @@ mod tests {
         );
     }
 
-    /// References are verified in order of hits, but which one wins a tie is
-    /// still a matter of ids.
+    /// Of references that all match without an error the one with the longest
+    /// overlap comes first; only a real tie is a matter of ids.
     #[test]
-    fn haitsma_index_ties_go_to_the_lowest_id_whatever_the_hits() {
+    fn haitsma_index_prefers_the_longer_of_two_perfect_overlaps() {
         use crate::matching::XorShift;
 
         let mut rng = XorShift(0x5EED_1D3A);
         let recording: Vec<u32> = (0..2_000).map(|_| rng.next()).collect();
         let query = mk_haitsma_fp(&recording[..1_500], 78.125);
         // Bit-exact copies of growing length: every one has a rate of zero,
-        // and the later the id, the more hits.
+        // and the later the id, the more hits, and the more significant.
         let mut refs: Vec<HaitsmaFingerprint> = [400, 700, 1_100, 1_500]
             .map(|len| mk_haitsma_fp(&recording[..len], 78.125))
             .into();
@@ -2878,15 +2802,17 @@ mod tests {
             assert!(top.iter().all(|(_, r)| r.score == 1.0));
             top.into_iter().map(|(id, _)| id).collect()
         };
-        assert_eq!(ids(&index, 1), [0]);
-        assert_eq!(ids(&index, 2), [0, 1]);
-        assert_eq!(ids(&index, 9), [0, 1, 2, 3]);
+        assert_eq!(ids(&index, 1), [3]);
+        assert_eq!(ids(&index, 2), [3, 2]);
+        assert_eq!(ids(&index, 9), [3, 2, 1, 0]);
 
-        // The same with the most-hit reference first.
-        refs.reverse();
+        // Equal references tie.
+        refs = [recording[..700].to_vec(), recording[..700].to_vec()]
+            .map(|frames| mk_haitsma_fp(&frames, 78.125))
+            .into();
         let index = HaitsmaIndex::build(&refs, u32::MAX);
         assert_eq!(ids(&index, 1), [0]);
-        assert_eq!(ids(&index, 9), [0, 1, 2, 3]);
+        assert_eq!(ids(&index, 9), [0, 1]);
     }
 
     #[test]
@@ -3048,7 +2974,6 @@ mod tests {
                 .map(|i| PanakoHash {
                     hash: 500 + i,
                     t_anchor: 100 + i * 10,
-                    t_b: 105 + i * 10,
                     t_c: 110 + i * 10,
                 })
                 .collect(),
@@ -3136,128 +3061,187 @@ mod tests {
         assert_eq!(idx.len(), 0);
     }
 
-    /// Only `WangIndex::query` clamped its vote list; the other two grew
-    /// theirs with plain `push`, which doubles a list filling up just under
-    /// the cap to nearly twice it. All three now go through `push_capped`.
     #[test]
-    fn push_capped_never_reserves_past_the_cap() {
-        for cap in [1_usize, 3, 4, 5, 100, 1_000] {
-            let mut votes: Vec<u64> = Vec::new();
-            let mut accepted = 0;
-            for vote in 0..cap as u64 + 10 {
-                accepted += usize::from(push_capped(&mut votes, vote, cap));
-                assert!(votes.capacity() <= cap, "cap {cap}: {}", votes.capacity());
+    fn candidates_are_the_references_with_enough_hits_most_first() {
+        // (reference, time) under the keys of query hashes 4, 6 and 9.
+        let lists: [(u32, &[(u32, u32)]); 3] = [
+            (4, &[(0, 10), (2, 11), (2, 12), (5, 13)]),
+            (6, &[(2, 14), (3, 15), (3, 16)]),
+            (9, &[(5, 17), (3, 18), (0, 19)]),
+        ];
+        let gather = |needed, top: &Top| {
+            let (mut candidates, postings) = Candidates::count(lists.to_vec(), 7, needed);
+            let mut batches = Vec::new();
+            loop {
+                let mut hits = Vec::new();
+                let batch =
+                    candidates.gather(&postings, top, 3, &mut hits, |query, p| (query, p.1));
+                if batch.is_empty() {
+                    return batches;
+                }
+                let with_hits = batch
+                    .iter()
+                    .map(|c| (c.ref_id, c.hits(&mut hits).to_vec()))
+                    .collect::<Vec<_>>();
+                batches.push(with_hits);
             }
-            assert_eq!(accepted, cap);
-            assert!(votes.iter().copied().eq(0..cap as u64));
-        }
-
-        // A pre-sized list that fills up just under the cap.
-        let mut votes: Vec<u64> = Vec::with_capacity(90);
-        for vote in 0..200 {
-            push_capped(&mut votes, vote, 100);
-        }
-        assert_eq!(votes.len(), 100);
-        assert!(votes.capacity() <= 100, "{}", votes.capacity());
-    }
-
-    #[test]
-    fn hopeless_votes_go_and_the_rest_stay_in_order() {
-        // Reference 0 has three votes, 1 has one, 2 has two, 3 has none.
-        let votes = vec![(0_u32, 5_i64), (2, 9), (0, 5), (1, 7), (2, 9), (0, 6)];
-        let kept = |needed: u32| {
-            let mut votes = votes.clone();
-            drop_hopeless_votes(&mut votes, 4, needed, 1, |&vote| vote);
-            votes
         };
-        assert_eq!(kept(0), votes);
-        assert_eq!(kept(1), votes);
-        assert_eq!(kept(2), [(0, 5), (2, 9), (0, 5), (2, 9), (0, 6)]);
-        assert_eq!(kept(3), [(0, 5), (0, 5), (0, 6)]);
-        assert_eq!(kept(4), []);
+        let found = |needed| gather(needed, &Top::new(5)).concat();
+        let two = (2, vec![(4, 11), (4, 12), (6, 14)]);
+        let three = (3, vec![(6, 15), (6, 16), (9, 18)]);
+        assert_eq!(found(3), [two.clone(), three.clone()]);
+        let pairs = [(0, vec![(4, 10), (9, 19)]), (5, vec![(4, 13), (9, 17)])];
+        let all = [two, three, pairs[0].clone(), pairs[1].clone()];
+        assert_eq!(found(2), all);
+        assert_eq!(found(0), all);
+        assert!(found(4).is_empty());
 
-        // A catalog with far more slots than votes is left to the sort.
-        let mut sparse = votes.clone();
-        drop_hopeless_votes(&mut sparse, 1_000_000, 3, 1, |&vote| vote);
-        assert_eq!(sparse, votes);
+        // None of them has twice as many as the next, so they come together.
+        assert_eq!(gather(0, &Top::new(1)).len(), 1);
+        // Two hits for three query hashes cannot beat a score of 0.7.
+        let mut top = Top::new(1);
+        let score = 0.7;
+        top.offer(
+            6,
+            MatchResult {
+                score,
+                ..MatchResult::NONE
+            },
+        );
+        assert_eq!(gather(0, &top).concat(), all[..2]);
     }
 
-    /// No reference with enough votes in one window may lose any of them,
-    /// wherever the window lies against the buckets.
     #[test]
-    fn a_reference_with_a_full_window_keeps_all_its_votes() {
-        let mut x: u32 = 0x5EED;
+    fn a_reference_that_stands_out_comes_alone() {
+        let list: [(u32, u32); 7] = [(1, 0), (3, 1), (1, 2), (1, 3), (0, 4), (1, 5), (3, 6)];
+        // With `n` more, spread over 50 other references.
+        let many = |n: u32| {
+            let more = (7..7 + n).map(|t| (4 + t % 50, t));
+            list.into_iter().chain(more).collect::<Vec<(u32, u32)>>()
+        };
+        let sizes = |k, list: &[(u32, u32)]| {
+            let (mut candidates, postings) = Candidates::count(vec![(8, list)], 54, 1);
+            let is_flat = matches!(postings, Postings::Flat(_));
+            assert_eq!(is_flat, list.len() <= Postings::<(u32, u32)>::MAX_FLAT);
+            let (mut sizes, mut hits) = (Vec::new(), Vec::new());
+            loop {
+                let top = Top::new(k);
+                let batch = candidates.gather(&postings, &top, 1, &mut hits, |_, p| p);
+                if batch.is_empty() {
+                    return sizes;
+                }
+                sizes.push(batch.len());
+                for candidate in batch {
+                    let hits = candidate.hits(&mut hits);
+                    assert!(hits.iter().all(|p| p.0 == candidate.ref_id) && hits.is_sorted());
+                    assert_eq!(hits.len(), candidate.len as usize);
+                }
+            }
+        };
+        assert_eq!(sizes(1, &list), [1, 2]);
+        assert_eq!(sizes(2, &list), [3]);
+
+        // Too many to be copied, and few of them its own.
+        let mut long = many(20_000);
+        long.extend((0..900).map(|t| (1, 30_000 + t)));
+        assert_eq!(sizes(1, &long), [1, 52]);
+    }
+
+    /// References are passed over once they cannot make it into the first
+    /// `k`. That must only save work: the ranking is the one found by asking
+    /// about every reference on its own.
+    #[test]
+    fn landmark_index_limit_does_not_change_the_result() {
+        use crate::classical::{PanakoHash, WangHash};
+
+        fn ranked<I>(
+            alone: impl Iterator<Item = I>,
+            query: impl Fn(&I) -> Option<(usize, MatchResult)>,
+        ) -> Vec<(usize, MatchResult)> {
+            let mut all: Vec<_> = (0..)
+                .zip(alone)
+                .filter_map(|(id, index)| query(&index).map(|(_, result)| (id, result)))
+                .collect();
+            all.sort_by(|a, b| crate::matching::match_result_compare_desc(&a.1, &b.1));
+            all
+        }
+
+        let mut x: u32 = 0xC0FFEE;
         let mut next = move || {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;
             x
         };
-        let (n_refs, mut dropped, mut contenders) = (60_u32, 0, 0);
-        for round in 0..200 {
-            let tol = i64::from(next() % 6);
-            let needed = 2 + next() % if round % 4 == 0 { 400 } else { 20 };
-            let mut votes: Vec<(u32, i64)> = (0..3_000)
-                .map(|_| (next() % n_refs, i64::from(next() % 9_000) - 4_000))
+        let mut matched = 0;
+        for round in 0..40 {
+            // Hashes from a small range, so that references share many by
+            // chance; some hold a part of the query, of twice the same size
+            // now and then.
+            let query: Vec<(u32, u32)> = (0..150).map(|i| (next() % 400, i * 4)).collect();
+            let refs: Vec<Vec<(u32, u32)>> = (0..14)
+                .map(|r| {
+                    let part = [0, 0, 20, 45, 45, 80, 120][r % 7] + round % 9;
+                    let shared = query.iter().filter(|_| next() % 150 < part);
+                    let mut all: Vec<_> = shared.map(|&(h, t)| (h, t + 90)).collect();
+                    all.extend((0..200).map(|_| (next() % 400, next() % 900)));
+                    all.sort_by_key(|&(h, t)| (t, h));
+                    all
+                })
                 .collect();
-            for _ in 0..4 {
-                let (r, at) = (next() % n_refs, i64::from(next() % 9_000) - 4_000);
-                for _ in 0..needed - next() % 2 {
-                    let within = i64::from(next()) % (2 * tol + 1);
-                    votes.insert(next() as usize % votes.len(), (r, at + within));
-                }
-            }
-            let mut kept = votes.clone();
-            drop_hopeless_votes(&mut kept, n_refs as usize, needed, tol, |&vote| vote);
-            for r in 0..n_refs {
-                let of = |votes: &[(u32, i64)]| -> Vec<i64> {
-                    votes.iter().filter(|v| v.0 == r).map(|v| v.1).collect()
-                };
-                let (all, left) = (of(&votes), of(&kept));
-                assert!(left.is_empty() || left == all, "round {round}, ref {r}");
-                let mut sorted = all.clone();
-                sorted.sort_unstable();
-                let full = sorted.iter().any(|&lo| {
-                    sorted
-                        .iter()
-                        .filter(|&&d| (lo..=lo + 2 * tol).contains(&d))
-                        .count()
-                        >= needed as usize
-                });
-                assert!(
-                    !full || left == all,
-                    "round {round}, ref {r}: dropped a contender"
+            let wang = |of: &[(u32, u32)]| WangFingerprint {
+                hashes: of
+                    .iter()
+                    .map(|&(hash, t_anchor)| WangHash { hash, t_anchor })
+                    .collect(),
+                frames_per_sec: 62.5,
+            };
+            let panako = |of: &[(u32, u32)]| PanakoFingerprint {
+                hashes: of
+                    .iter()
+                    .map(|&(hash, t_anchor)| PanakoHash {
+                        hash,
+                        t_anchor,
+                        t_c: t_anchor + 10 + hash % 50,
+                    })
+                    .collect(),
+                frames_per_sec: 62.5,
+            };
+            let wang_refs: Vec<_> = refs.iter().map(|r| wang(r)).collect();
+            let panako_refs: Vec<_> = refs.iter().map(|r| panako(r)).collect();
+            let (wang_query, panako_query) = (wang(&query), panako(&query));
+            let (wang_cfg, panako_cfg) = (WangMatchConfig::default(), PanakoMatchConfig::default());
+            let wang_all = ranked(
+                wang_refs.chunks(1).map(|r| WangIndex::build(r, u32::MAX)),
+                |index| index.query(&wang_query, &wang_cfg),
+            );
+            let panako_all = ranked(
+                panako_refs
+                    .chunks(1)
+                    .map(|r| PanakoIndex::build(r, u32::MAX)),
+                |index| index.query(&panako_query, &panako_cfg),
+            );
+            matched += wang_all.len().min(panako_all.len());
+            let wang_index = WangIndex::build(&wang_refs, u32::MAX);
+            let panako_index = PanakoIndex::build(&panako_refs, u32::MAX);
+            for k in [1, 2, 3, 20] {
+                assert_eq!(
+                    wang_index.query_top_k(&wang_query, &wang_cfg, k),
+                    wang_all[..k.min(wang_all.len())],
+                    "Wang, round {round}, k {k}"
                 );
-                contenders += usize::from(full);
-                dropped += usize::from(left.is_empty());
+                assert_eq!(
+                    panako_index.query_top_k(&panako_query, &panako_cfg, k),
+                    panako_all[..k.min(panako_all.len())],
+                    "Panako, round {round}, k {k}"
+                );
             }
         }
-        assert!(
-            contenders > 300 && dropped > 5_000,
-            "{contenders}, {dropped}"
-        );
-    }
-
-    #[test]
-    fn votes_needed_never_asks_for_more_than_the_score_check_does() {
-        for q in [1_usize, 3, 7, 66, 1_000, 3_501, 72_000] {
-            for min_score in [0.0_f32, 0.01, 0.1, 0.15, 1.0 / 3.0, 0.5, 0.999, 1.0] {
-                let needed = votes_needed(0, min_score, q);
-                for votes in needed.saturating_sub(3)..needed {
-                    let score = crate::matching::clamp_score(votes as f32 / q as f32);
-                    assert!(score < min_score, "{votes} of {q} reach {min_score}");
-                }
-            }
-        }
-        assert_eq!(votes_needed(5, 0.15, 10), 5);
-        assert_eq!(votes_needed(5, 0.15, 100), 15);
-        assert_eq!(votes_needed(5, -1.0, 100), 5);
-        assert_eq!(votes_needed(5, f32::NAN, 100), 5);
+        assert!(matched > 150, "{matched}");
     }
 
     /// A reference's result depends only on its own votes, so references
-    /// that stay under `min_votes` — whose votes the queries drop before
-    /// sorting — must leave the answer exactly as it was without them.
+    /// that stay under `min_votes` — which the queries never look at — must leave the answer exactly as it was without them.
     #[test]
     fn references_below_min_votes_do_not_change_the_result() {
         use crate::classical::{PanakoHash, WangHash};
@@ -3300,7 +3284,6 @@ mod tests {
                         .map(|(hash, t_anchor)| PanakoHash {
                             hash,
                             t_anchor,
-                            t_b: t_anchor + 4,
                             t_c: t_anchor + 10,
                         })
                         .collect(),
@@ -3401,7 +3384,6 @@ mod tests {
                     .map(|i| PanakoHash {
                         hash: key(r, i),
                         t_anchor: i,
-                        t_b: i + 4,
                         t_c: i + 10,
                     })
                     .collect(),

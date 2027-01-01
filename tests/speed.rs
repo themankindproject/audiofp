@@ -154,7 +154,7 @@ fn found<M: Matcher>(matcher: &M, print: fn(&Prints) -> &M::Fingerprint) -> [usi
             if result.time_scale != 1.0 {
                 let (Speed(rate) | Tempo(rate)) = change;
                 assert!(
-                    (f64::from(result.time_scale) * rate - 1.0).abs() < 0.01,
+                    (f64::from(result.time_scale) * rate - 1.0).abs() < 0.004,
                     "{change:?}: reported a time scale of {}",
                     result.time_scale,
                 );
@@ -199,30 +199,32 @@ fn assert_others_rejected<M: Matcher>(
 
 const PINNED: &str = "the number of clips found changed; if that was intended, update it";
 
+/// Wang has no tempo model. A change of 2 % moves the ends of a 10 s clip by
+/// 0.1 s, so part of it still lines up, unless the pitch moves as well.
 #[test]
-fn wang_finds_only_unchanged_clips() {
+fn wang_finds_small_changes_of_tempo_only() {
     let matcher = WangMatcher::new(WangMatchConfig::default());
     let found = found(&matcher, |p| &p.wang);
-    assert_eq!(found, [17, 0, 0, 0, 0, 0, 0, 0, 0], "{PINNED}");
+    assert_eq!(found, [17, 0, 0, 0, 0, 17, 17, 1, 1], "{PINNED}");
 }
 
-/// Panako finds most clips at another tempo, but none once the pitch moves:
-/// its hash holds exact frequency differences.
+/// Panako's hash is made of ratios, of frequencies and of times, which neither
+/// kind of change alters.
 #[test]
-fn panako_finds_tempo_changes_but_not_speed_changes() {
+fn panako_finds_every_clip() {
     let matcher = PanakoMatcher::new(PanakoMatchConfig::default());
     let found = found(&matcher, |p| &p.panako);
-    assert_eq!(found, [17, 0, 0, 0, 0, 16, 16, 16, 15], "{PINNED}");
+    assert_eq!(found, [17; 9], "{PINNED}");
 }
 
-/// Haitsma has no tempo model but stands a change of 2 %. Slower is easier
-/// than faster: its bands are a semitone wide, and in music tuned to A440 the
-/// notes lie nearer to the upper edge of theirs.
+/// Haitsma has no tempo model but stands a change of 2 %. Its bands are a
+/// semitone wide and laid so that notes tuned to A440 have about as much room
+/// above as below.
 #[test]
 fn haitsma_finds_small_changes() {
     let matcher = HaitsmaMatcher::new(HaitsmaMatchConfig::default());
     let found = found(&matcher, |p| &p.haitsma);
-    assert_eq!(found, [17, 14, 1, 0, 0, 17, 17, 2, 5], "{PINNED}");
+    assert_eq!(found, [17, 11, 9, 0, 0, 17, 17, 9, 9], "{PINNED}");
 }
 
 #[test]

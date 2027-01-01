@@ -5,11 +5,11 @@
 //! their clean masters on all three classical matchers: this is a real
 //! robustness gate, not a characterisation.
 //!
-//! The `*_fast2.wav` (+2% speed) and `*_pitch1.wav` (+1 semitone)
-//! fixtures are pinned as *informational non-matches*: landmark and
-//! frame-hash methods are not tempo/pitch invariant, so they correctly
-//! reject today. If a future change makes them match, these tests fail
-//! loudly — update them deliberately, not silently.
+//! The `*_fast2.wav` (2 % faster, pitch included) and `*_pitch1.wav` (a
+//! semitone up and 12 % faster) fixtures must match on Panako, which is made
+//! for that. What the other two do with them is pinned as it is today. If a
+//! change moves it, these tests fail loudly — update them deliberately, not
+//! silently.
 //!
 //! Fixtures cover two genres (contemporary `galway`, jazz-funk
 //! `acidjazz`) so the gates are not tuned to one recording.
@@ -37,27 +37,31 @@ const NOISE_PAIRS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// (label, clean master, speed/pitch variant): expected non-match.
-const INVARIANCE_PAIRS: &[(&str, &str, &str)] = &[
+/// (label, clean master, speed/pitch variant, how many times as fast).
+const INVARIANCE_PAIRS: &[(&str, &str, &str, f32)] = &[
     (
         "galway/fast2",
         "tests/assets/galway.wav",
         "tests/assets/galway_fast2.wav",
+        1.02,
     ),
     (
         "galway/pitch1",
         "tests/assets/galway.wav",
         "tests/assets/galway_pitch1.wav",
+        1.1225,
     ),
     (
         "acidjazz/fast2",
         "tests/assets/acidjazz.wav",
         "tests/assets/acidjazz_fast2.wav",
+        1.02,
     ),
     (
         "acidjazz/pitch1",
         "tests/assets/acidjazz.wav",
         "tests/assets/acidjazz_pitch1.wav",
+        1.1225,
     ),
 ];
 
@@ -121,14 +125,12 @@ fn haitsma_matches_15db_noise_on_real_audio() {
     }
 }
 
-// ─── Informational invariance pins ────────────────────────────────────
-// These assert TODAY's behaviour (rejection). A future tempo/pitch
-// invariant matcher must update them deliberately.
+// ─── Speed and pitch ──────────────────────────────────────────────────
 
 #[test]
 fn wang_rejects_2pct_speed_today() {
     let matcher = WangMatcher::new(WangMatchConfig::default());
-    for (label, clean, degraded) in INVARIANCE_PAIRS {
+    for (label, clean, degraded, _) in INVARIANCE_PAIRS {
         let r = matcher.match_one(&wang_fp(clean), &wang_fp(degraded));
         assert!(
             !r.is_match,
@@ -140,29 +142,25 @@ fn wang_rejects_2pct_speed_today() {
 }
 
 #[test]
-fn panako_rejects_2pct_speed_today() {
+fn panako_finds_other_speeds_and_pitches() {
     let matcher = PanakoMatcher::new(PanakoMatchConfig::default());
-    for (label, clean, degraded) in INVARIANCE_PAIRS {
+    for (label, clean, degraded, rate) in INVARIANCE_PAIRS {
+        // The clean master is the query: it lasts `rate` times as long.
         let r = matcher.match_one(&panako_fp(clean), &panako_fp(degraded));
+        assert!(r.is_match, "Panako: {label} must match: {r:?}");
         assert!(
-            !r.is_match,
-            "Panako: {label} informational pin tripped (now matches, score={:.3}): \
-             tempo/pitch invariance changed — update this test deliberately",
-            r.score,
+            (r.time_scale - rate).abs() < 0.004,
+            "Panako: {label}: {r:?}"
         );
+        assert!(r.offset.ms.abs() < 100, "Panako: {label}: {r:?}");
     }
 }
 
 #[test]
-fn haitsma_rejects_2pct_speed_today() {
+fn haitsma_finds_2pct_speed_but_no_semitone_today() {
     let matcher = HaitsmaMatcher::new(HaitsmaMatchConfig::default());
-    for (label, clean, degraded) in INVARIANCE_PAIRS {
+    for (label, clean, degraded, rate) in INVARIANCE_PAIRS {
         let r = matcher.match_one(&haitsma_fp(clean), &haitsma_fp(degraded));
-        assert!(
-            !r.is_match,
-            "Haitsma: {label} informational pin tripped (now matches, score={:.3}): \
-             tempo/pitch invariance changed — update this test deliberately",
-            r.score,
-        );
+        assert_eq!(r.is_match, *rate < 1.05, "Haitsma: {label}: {r:?}");
     }
 }

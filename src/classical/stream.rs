@@ -21,7 +21,7 @@
 //! # Continuous-stream frame limit
 //!
 //! Frame indices are `u32` throughout — `Peak::t_frame`,
-//! `WangHash::t_anchor`, and `PanakoHash::t_anchor`/`t_b`/`t_c` are all
+//! `WangHash::t_anchor`, and `PanakoHash::t_anchor`/`t_c` are all
 //! `u32` because they are part of the `bytemuck::Pod` wire layout (8 bytes
 //! for Wang, 16 for Panako). Widening them would grow the persisted hash
 //! format and force a serialization version bump, which 0.4.0 explicitly
@@ -663,8 +663,9 @@ impl<F> StreamCore<F> {
 
     /// Take the peaks of the last rows as they are, without the rows that would
     /// have followed. Shared by both flush flavours.
-    fn drain_scan(&mut self) {
-        self.scan.finish(|peak| {
+    fn drain_scan(&mut self, cfg: PeakCfg) {
+        let min = cfg.min_anchor_mag_db;
+        self.scan.finish(self.scale, min, |peak| {
             push_peak(
                 &mut self.bucket_pending,
                 &mut self.bucket_pool,
@@ -693,7 +694,7 @@ impl<F> StreamCore<F> {
         mut add_target: impl FnMut(&mut Vec<Peak>, Peak, PeakCfg),
         mut emit_anchor: impl FnMut(PendingAnchor, PeakCfg, &mut Vec<(TimestampMs, F)>) -> Vec<Peak>,
     ) {
-        self.drain_scan();
+        self.drain_scan(cfg);
 
         let n = self.stage_all_buckets();
         // Finalize + emit INTERLEAVED per bucket (not finalize-all then
@@ -738,7 +739,7 @@ impl<F> StreamCore<F> {
         mut add_target: impl FnMut(&mut Vec<Peak>, Peak, PeakCfg),
         mut emit_anchor: impl FnMut(PendingAnchor, PeakCfg, &mut Vec<(TimestampMs, F)>) -> Vec<Peak>,
     ) {
-        self.drain_scan();
+        self.drain_scan(cfg);
 
         let n = self.stage_all_buckets();
         for i in 0..n {

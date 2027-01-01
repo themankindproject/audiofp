@@ -125,7 +125,8 @@ macro_rules! landmark_shared_tests {
             let peak = |t_frame, f_bin, mag| Peak {
                 t_frame,
                 f_bin,
-                _pad: 0,
+                f_frac: 0,
+                t_frac: 0,
                 mag,
             };
             let build = |peaks: &[Peak]| $fp::default().fingerprint_peaks(peaks);

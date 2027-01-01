@@ -20,27 +20,6 @@ pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::
 #[cfg(not(feature = "std"))]
 pub(crate) use alloc::collections::BTreeMap as HashMap;
 
-/// Set alias matching [`HashMap`]: foldhash-backed under `std`, `BTreeSet`
-/// otherwise.
-#[cfg(feature = "std")]
-pub(crate) type HashSet<K> = std::collections::HashSet<K, foldhash::fast::RandomState>;
-
-#[cfg(not(feature = "std"))]
-pub(crate) use alloc::collections::BTreeSet as HashSet;
-
-/// Create an empty set.
-#[cfg(feature = "std")]
-#[inline]
-pub(crate) fn hashset_new<K: core::hash::Hash + Eq>() -> HashSet<K> {
-    HashSet::with_hasher(foldhash::fast::RandomState::default())
-}
-
-#[cfg(not(feature = "std"))]
-#[inline]
-pub(crate) fn hashset_new<K: Ord>() -> HashSet<K> {
-    HashSet::new()
-}
-
 /// Create a map with pre-allocated capacity (HashMap) or just empty (BTreeMap).
 #[cfg(feature = "std")]
 #[inline]
@@ -174,8 +153,7 @@ impl SortedPostings<(u32, u32)> {
     /// Build from [`PanakoHash`](crate::classical::PanakoHash)es, with
     /// `wanted` as in [`build_from_wang`](SortedPostings::build_from_wang).
     ///
-    /// The postings of a hash stay in the order of the fingerprint, which
-    /// fixes the order RANSAC samples them in.
+    /// The postings of a hash stay in the order of the fingerprint.
     pub(crate) fn build_from_panako(
         hashes: &[crate::classical::PanakoHash],
         max_postings: u32,
@@ -319,12 +297,6 @@ impl<P: Copy> SortedPostings<P> {
         }
     }
 
-    /// Every posting, grouped by hash.
-    #[inline]
-    pub(crate) fn all(&self) -> &[P] {
-        &self.postings
-    }
-
     /// Total number of postings.
     #[inline]
     pub(crate) fn len(&self) -> usize {
@@ -423,7 +395,6 @@ mod tests {
             .map(|i| PanakoHash {
                 hash: colliding[(i * 7 % 40) as usize],
                 t_anchor: 1_000 - i,
-                t_b: 1_001,
                 t_c: 1_002 + i,
             })
             .collect();

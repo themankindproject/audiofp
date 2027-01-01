@@ -63,9 +63,9 @@ pub const AFP_EXT: &str = "afp";
 pub enum CachedFingerprint {
     /// A `wang-v1` fingerprint.
     Wang(WangFingerprint),
-    /// A `panako-v2` fingerprint.
+    /// A `panako-v3` fingerprint.
     Panako(PanakoFingerprint),
-    /// A `haitsma-v1` fingerprint.
+    /// A `haitsma-v2` fingerprint.
     Haitsma(HaitsmaFingerprint),
 }
 
@@ -804,7 +804,6 @@ mod tests {
             hashes: vec![PanakoHash {
                 hash: 0x1234_5678,
                 t_anchor: 10,
-                t_b: 15,
                 t_c: 20,
             }],
             frames_per_sec: 62.5,
@@ -950,7 +949,6 @@ mod tests {
             hashes: vec![PanakoHash {
                 hash: 5,
                 t_anchor: 1,
-                t_b: 2,
                 t_c: 3,
             }],
             frames_per_sec: 62.5,
@@ -1020,7 +1018,6 @@ mod tests {
             hashes: vec![PanakoHash {
                 hash: 5,
                 t_anchor: 1,
-                t_b: 2,
                 t_c: 3,
             }],
             frames_per_sec: 62.5,
@@ -1044,7 +1041,6 @@ mod tests {
             hashes: vec![PanakoHash {
                 hash: 6,
                 t_anchor: 1,
-                t_b: 2,
                 t_c: 3,
             }],
             frames_per_sec: 62.5,
@@ -1366,7 +1362,6 @@ mod tests {
             hashes: vec![PanakoHash {
                 hash: 5,
                 t_anchor: 1,
-                t_b: 2,
                 t_c: 3,
             }],
             frames_per_sec: 62.5,
@@ -1377,13 +1372,13 @@ mod tests {
         };
 
         let p_env = CachedFingerprint::Panako(panako).envelope();
-        assert_eq!(p_env.algorithm, "panako-v2");
+        assert_eq!(p_env.algorithm, "panako-v3");
         assert_eq!(p_env.sample_rate, 8_000);
         assert_eq!(p_env.hash_count, 1);
         assert_eq!(p_env.frames_per_sec, 62.5);
 
         let h_env = CachedFingerprint::Haitsma(haitsma).envelope();
-        assert_eq!(h_env.algorithm, "haitsma-v1");
+        assert_eq!(h_env.algorithm, "haitsma-v2");
         assert_eq!(h_env.sample_rate, 5_000);
         assert_eq!(h_env.hash_count, 3);
         assert_eq!(h_env.frames_per_sec, 78.125);
