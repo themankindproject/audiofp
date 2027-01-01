@@ -303,7 +303,9 @@ fn envelope_value(
 /// fingerprinter to emit hashes, and fully reproducible.
 ///
 /// `tests/regression.rs` fingerprints this signal for its bit-exact goldens,
-/// so the arithmetic must not change.
+/// so the arithmetic must not change, nor depend on the platform: the `sin` of
+/// the standard library is that of the C library, which rounds the last bit
+/// differently on macOS, and one frame of the Haitsma golden turns on that.
 pub fn two_tone(seed: u32, sr: u32, n: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(n);
     let mut x = seed.max(1);
@@ -313,8 +315,8 @@ pub fn two_tone(seed: u32, sr: u32, n: usize) -> Vec<f32> {
         x ^= x << 5;
         let noise = (x as i32 as f32) / (i32::MAX as f32) * 0.05;
         let t = i as f32 / sr as f32;
-        let s = 0.5 * (2.0 * std::f32::consts::PI * 880.0 * t).sin()
-            + 0.3 * (2.0 * std::f32::consts::PI * 1320.0 * t).sin()
+        let s = 0.5 * libm::sinf(2.0 * std::f32::consts::PI * 880.0 * t)
+            + 0.3 * libm::sinf(2.0 * std::f32::consts::PI * 1320.0 * t)
             + noise;
         out.push(s);
     }
