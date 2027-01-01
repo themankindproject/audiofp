@@ -84,9 +84,10 @@ For `DecodeLimits`, use `bytes`, `samples` or `both`, then `strict` and
 
 **Wang fingerprints stay valid.** 0.5 makes the same hashes as 0.4.9 to the bit
 (`wang-v1`), from samples and from files that it decodes and resamples, and reads
-the `.afp` files of 0.4. Compared on 323 files with 1.4 million hashes, offline
-and streaming. The one exception is a damaged file that loses audio while it is
-decoded; see "Decoded audio".
+the `.afp` files of 0.4. Compared on 323 files with 1.4 million hashes and on
+80 000 generated signals full of ties, such as clicks, square waves and loops,
+offline and streaming. The one exception is a damaged file that loses audio while
+it is decoded; see "Decoded audio".
 
 - **Panako finds recordings played at another speed** (`panako-v3`). The hash
   holds ratios of frequencies instead of differences in FFT bins, which a change

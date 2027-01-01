@@ -283,8 +283,9 @@ impl PeakPicker {
     }
 
     /// Start a row-streaming pick over an `(n_frames, n_bins)` spectrogram.
-    /// Feed exactly `n_frames` rows with [`push_power`](Self::push_power),
-    /// then call [`finish_power`](Self::finish_power).
+    /// Feed all but the last of `n_frames` rows with
+    /// [`push_power`](Self::push_power) and that one with
+    /// [`finish_power`](Self::finish_power).
     ///
     /// Holds `O((neighborhood_t + 1) · n_bins)` floats of scratch instead of
     /// the whole spectrogram, so front-ends can compute rows on the fly.
@@ -337,12 +338,13 @@ impl PeakPicker {
             });
     }
 
-    /// Return the peaks of the rows from [`push_power`](Self::push_power),
+    /// Take the last row, as power and converted to dB, and return the peaks,
     /// sorted by `(t_frame, f_bin)`.
-    pub(crate) fn finish_power(&mut self, scale: PowerDb) -> Vec<Peak> {
-        self.scan.finish(scale, self.cfg.min_magnitude_db, |peak| {
-            self.chosen.accept(peak);
-        });
+    pub(crate) fn finish_power(&mut self, scale: PowerDb, row: &[f32], db: &[f32]) -> Vec<Peak> {
+        self.scan
+            .finish_with(scale, row, db, self.cfg.min_magnitude_db, |peak| {
+                self.chosen.accept(peak);
+            });
         self.chosen.finish()
     }
 }

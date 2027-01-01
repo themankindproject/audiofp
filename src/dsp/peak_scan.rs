@@ -133,6 +133,30 @@ struct Candidate {
 }
 
 impl Candidate {
+    /// For `cell` in bin `f` of `row`, which is row `t` and comes after the row
+    /// `newest`.
+    #[inline]
+    fn new<S: Scale>(
+        scale: S,
+        (t, f): (usize, usize),
+        cell: f32,
+        row: &[f32],
+        newest: &[f32],
+    ) -> Self {
+        let cell_at = |row: &[f32], f: usize| {
+            let value = row.get(f);
+            value.map_or(f32::NAN, |&value| one_cell(scale, value))
+        };
+        let before = if t == 0 { f32::NAN } else { cell_at(newest, f) };
+        Self {
+            t_frame: t as u32,
+            f_bin: f as u16,
+            cell,
+            by_bin: [cell_at(row, f.wrapping_sub(1)), cell_at(row, f + 1)],
+            by_row: [before, f32::NAN],
+        }
+    }
+
     /// The peak this is, unless it is no louder than `min`.
     #[inline]
     fn peak<S: Scale>(&self, scale: S, min: f32) -> Option<Peak> {
@@ -249,24 +273,13 @@ impl PeakScan {
             newest,
             ..
         } = self;
-        let cell_at = |row: &[f32], f: usize| {
-            let value = row.get(f);
-            value.map_or(f32::NAN, |&value| one_cell(scale, value))
-        };
         let least = scale.least_cell(min);
         let mut check = |f: usize, cell: f32| {
             let mut above = rows_back(t, *kt).map(|row| maxima[row * *n_bins + f]);
             if above.any(|max| beats(scale, max, cell)) {
                 return;
             }
-            let before = if t == 0 { f32::NAN } else { cell_at(newest, f) };
-            waiting.push(Candidate {
-                t_frame: t as u32,
-                f_bin: f as u16,
-                cell,
-                by_bin: [cell_at(row, f.wrapping_sub(1)), cell_at(row, f + 1)],
-                by_row: [before, f32::NAN],
-            });
+            waiting.push(Candidate::new(scale, (t, f), cell, row, newest));
         };
         // Most cells are far below the maximum of their own row or of the one
         // before, and eight at a time are ruled out here. (Row 0 has none
@@ -298,6 +311,44 @@ impl PeakScan {
         newest.copy_from_slice(row);
         if *kt == 0 {
             self.finish(scale, min, emit);
+        }
+    }
+
+    /// [`push`](Self::push) for the last `row` of a spectrogram, and
+    /// [`finish`](Self::finish). The magnitudes of that row come from the caller.
+    ///
+    /// For the offline extractors, which take the dB values of the last few
+    /// cells of all from another `log2` than the rest (see
+    /// [`db_into_split`](super::simd::db_into_split)). Powers do not order
+    /// those among the others.
+    pub(crate) fn finish_with<S: Scale>(
+        &mut self,
+        scale: S,
+        row: &[f32],
+        magnitudes: &[f32],
+        min: f32,
+        mut emit: impl FnMut(Peak),
+    ) {
+        let t = self.take_row(Plain, magnitudes);
+        let maxima = &self.maxima[t % (self.kt + 1) * self.n_bins..][..self.n_bins];
+        self.waiting.retain_mut(|waiting| {
+            let f = usize::from(waiting.f_bin);
+            if t - waiting.t_frame as usize == 1 {
+                waiting.by_row[1] = one_cell(scale, row[f]);
+            }
+            let beaten = maxima[f] > scale.magnitude(waiting.cell);
+            !beaten
+        });
+        self.finish(scale, min, &mut emit);
+        for (f, &mag) in magnitudes.iter().enumerate() {
+            let mut rows = rows_back(t, self.kt).map(|row| self.maxima[row * self.n_bins + f]);
+            let own = rows.next().is_some_and(|max| max > mag);
+            if mag > min && !own && !rows.any(|max| scale.magnitude(max) > mag) {
+                let cell = one_cell(scale, row[f]);
+                let candidate = Candidate::new(scale, (t, f), cell, row, &self.newest);
+                let peak = candidate.peak(scale, f32::NEG_INFINITY);
+                peak.map(|peak| Peak { mag, ..peak }).map(&mut emit);
+            }
         }
     }
 
@@ -460,6 +511,62 @@ mod tests {
             }
         }
         peaks
+    }
+
+    /// With the last row in dB, the peaks are those of a spectrogram that was
+    /// converted in one go, whose last few cells take the scalar path.
+    #[test]
+    fn the_last_row_in_db_keeps_its_rounding() {
+        let mut total = 0;
+        for seed in 0..24 {
+            for (n_rows, n_bins, kt, kf) in SHAPES {
+                // Those cells must lie in the last row, as they do for the 513
+                // bins of the extractors.
+                if n_rows * n_bins % 8 > n_bins {
+                    continue;
+                }
+                let power = powers(seed + 1, n_rows * n_bins, 1 + seed % 9);
+                let mut db = power.clone();
+                crate::dsp::simd::db_into(&mut db, SCALE.floor, SCALE.factor);
+                for min in [f32::NEG_INFINITY, -120.0, -31.0, 5.0, f32::NAN] {
+                    let mut scan = PeakScan::new(kt, kf);
+                    let mut got = Vec::new();
+                    scan.begin(n_bins);
+                    let last = (n_rows - 1) * n_bins;
+                    for row in power[..last].chunks_exact(n_bins) {
+                        scan.push(SCALE, row, min, |peak| got.push(peak));
+                    }
+                    scan.finish_with(SCALE, &power[last..], &db[last..], min, |peak| {
+                        got.push(peak);
+                    });
+                    let mut want = brute_force(&db, n_bins, kt, kf, min);
+                    let mut without_fractions = got.clone();
+                    for peak in without_fractions.iter_mut().chain(&mut want) {
+                        (peak.f_frac, peak.t_frac) = (0, 0);
+                    }
+                    let case =
+                        alloc::format!("seed={seed} {n_rows}x{n_bins} kt={kt} kf={kf} min={min}");
+                    assert_eq!(without_fractions, want, "{case}");
+
+                    // The fractions are those of the other way.
+                    let mut in_power = Vec::new();
+                    scan.begin(n_bins);
+                    for row in power.chunks_exact(n_bins) {
+                        scan.push(SCALE, row, min, |peak| in_power.push(peak));
+                    }
+                    scan.finish(SCALE, min, |peak| in_power.push(peak));
+                    for peak in &got {
+                        let same = |p: &&Peak| (p.t_frame, p.f_bin) == (peak.t_frame, peak.f_bin);
+                        if let Some(other) = in_power.iter().find(same) {
+                            let fractions = (peak.f_frac, peak.t_frac);
+                            assert_eq!(fractions, (other.f_frac, other.t_frac), "{case}");
+                        }
+                    }
+                    total += got.len();
+                }
+            }
+        }
+        assert!(total > 1000, "{total}");
     }
 
     #[test]

@@ -128,6 +128,58 @@ fn wang_v1_golden() {
     assert_bytes_equal(bytes, &expected, "Wang");
 }
 
+/// Noise of sixteen levels that repeats every few dozen samples: most frames
+/// are the same, so powers tie everywhere.
+fn repeating_noise(seed: u32) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(2_654_435_761) | 1;
+    let mut next = |n: u32| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        (x >> 8) % n
+    };
+    let period = 32_usize << next(6);
+    let len = 16_000 + next(12_000) as usize;
+    let quiet = next(8_000) as usize;
+    let noise: Vec<f32> = (0..period).map(|_| (next(16) as f32 - 7.5) / 8.0).collect();
+    (0..len)
+        .map(|i| if i < quiet { 0.0 } else { noise[i % period] })
+        .collect()
+}
+
+/// Where powers tie, the last bit of a dB value decides, and no recording
+/// shows a change in that. These are the hashes of 0.4.9, whose fingerprints
+/// have to stay valid. (Each of these signals once got others.)
+#[test]
+fn wang_hashes_of_tied_powers_are_those_of_0_4_9() {
+    for (seed, n_hashes, expected) in [
+        (137, 937, 0x5777_2105_3614_e5e9_u64),
+        (143, 957, 0xd684_80b9_fd02_a735),
+        (195, 778, 0xb3ca_533d_15ef_7d4d),
+        (230, 564, 0x2d3a_bdea_5856_ef84),
+        (326, 791, 0xd8a6_306b_1c41_ff61),
+        (398, 695, 0x73e3_9e37_9b13_ce94),
+    ] {
+        let samples = repeating_noise(seed);
+        let fp = Wang::default()
+            .extract(&samples, SampleRate::HZ_8000)
+            .unwrap();
+        let bytes = fp
+            .hashes
+            .iter()
+            .flat_map(|h| [h.hash, h.t_anchor])
+            .flat_map(u32::to_le_bytes);
+        let digest = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |digest, byte| {
+            (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+        assert_eq!(
+            (fp.hashes.len(), digest),
+            (n_hashes, expected),
+            "seed {seed}"
+        );
+    }
+}
+
 #[test]
 fn panako_v3_golden() {
     let samples = synth(0xCAFE, 8_000);

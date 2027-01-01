@@ -119,11 +119,12 @@ pub(crate) fn check_peaks(peaks: &[Peak]) -> Result<()> {
 /// (≈ 110 KB) instead of three `n_frames × n_bins` buffers (≈ 39 MB per
 /// minute of audio). The picker compares powers and converts only the peaks
 /// to dB. They are bit-identical to those of the full dB spectrogram; see
-/// [`PowerDb`].
+/// [`PowerDb`] and [`crate::dsp::simd::db_into_split`].
 pub(crate) struct FrontEnd {
     stft: ShortTimeFFT,
     picker: PeakPicker,
-    /// Pooled power rows, one per frame of an eight-frame batch.
+    /// Pooled power rows, one per frame of an eight-frame batch, and one more
+    /// for the last of all in dB.
     rows: Vec<f32>,
 }
 
@@ -150,7 +151,7 @@ impl FrontEnd {
             min_magnitude_linear: None,
             target_per_sec: peaks_per_sec,
         });
-        let rows = alloc::vec![0.0_f32; LANES * stft.n_bins()];
+        let rows = alloc::vec![0.0_f32; (LANES + 1) * stft.n_bins()];
         Self { stft, picker, rows }
     }
 
@@ -267,15 +268,27 @@ impl FrontEnd {
                 .process_frames_power(&frames[..batch], rows)
                 .expect("rows hold batch * n_bins values and every frame is exactly n_fft");
             for (f, row) in (first..).zip(rows.chunks_exact(n_bins)) {
-                self.picker.push_power(scale, row);
                 let done = f + 1;
+                if done == n_frames {
+                    break;
+                }
+                self.picker.push_power(scale, row);
                 if done % interval == 0 && done < n_frames {
                     progress(weight * (done as f32 / n_frames as f32));
                 }
             }
             first += batch;
         }
-        let peaks = self.picker.finish_power(scale);
+        // The dB conversion once ran over the whole spectrogram at a time, whose
+        // last `len % 8` cells took the scalar path. That decides between cells
+        // that tie, in clicks, square waves and loops, and stored `wang-v1`
+        // fingerprints depend on it.
+        let (rows, db) = self.rows.split_at_mut(LANES * n_bins);
+        let last = &rows[(n_frames - 1) % LANES * n_bins..][..n_bins];
+        db.copy_from_slice(last);
+        let scalar_from = n_bins - n_frames * n_bins % 8;
+        crate::dsp::simd::db_into_split(db, scale.floor, scale.factor, scalar_from);
+        let peaks = self.picker.finish_power(scale, last, db);
         progress(weight);
         (n_frames, peaks)
     }
