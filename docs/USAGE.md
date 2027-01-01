@@ -1,6 +1,6 @@
 # audiofp Usage Guide
 
-> Complete reference for `audiofp` 0.4.0 — the pure-Rust audio fingerprinting SDK.
+> Complete reference for `audiofp` 0.5.0 — the pure-Rust audio fingerprinting SDK.
 >
 > This guide documents every public API and every algorithm at full
 > implement-it-by-hand depth: exact constants, bit layouts, formulas, ordering
@@ -59,7 +59,7 @@ for file decoding (`audiofp::io`) enable the codecs you need — see
 
 ```toml
 [dependencies]
-audiofp = { version = "0.4", features = ["std-mp3", "std-wav"] }
+audiofp = { version = "0.5", features = ["std-mp3", "std-wav"] }
 ```
 
 ### Example 1 — fingerprint raw PCM (no codec features needed)
@@ -376,7 +376,7 @@ Milliseconds since stream start; `u64` gives ≈ 584 million years of headroom.
 #### `VERSION`
 
 `audiofp::VERSION` is the compile-time crate version string (e.g.
-`"0.4.0"`). Useful for runtime sanity checks when the SDK is vendored.
+`"0.5.0"`). Useful for runtime sanity checks when the SDK is vendored.
 
 ---
 
@@ -1947,7 +1947,7 @@ no reference copy. FFT + `alloc` only: this feature does **not** imply `std`.
 
 ```toml
 [dependencies]
-audiofp = { version = "0.4", features = ["classical-watermark"] }
+audiofp = { version = "0.5", features = ["classical-watermark"] }
 ```
 
 `Algorithm` selects the measured algorithm (default `QimBlock`):
@@ -2530,7 +2530,7 @@ fn main() {
 
    ```toml
    [dependencies]
-   audiofp = { version = "0.4", features = ["mimalloc"] }
+   audiofp = { version = "0.5", features = ["mimalloc"] }
    ```
 
 6. **The streaming hot path is incremental and allocation-free** after
@@ -2595,16 +2595,16 @@ Default = `[]` (no_std + alloc, no codecs):
 
 ```toml
 # WAV-only decoding (typical embedded-service case):
-audiofp = { version = "0.4", features = ["std-wav"] }
+audiofp = { version = "0.5", features = ["std-wav"] }
 
 # Everything the pre-0.4.0 `std` feature decoded:
-audiofp = { version = "0.4", features = ["all-codecs"] }
+audiofp = { version = "0.5", features = ["all-codecs"] }
 
 # Minimal no_std + alloc build (no io at all):
-audiofp = { version = "0.4", default-features = false }
+audiofp = { version = "0.5", default-features = false }
 
 # Keyed classical watermark only (no_std + alloc):
-audiofp = { version = "0.4", default-features = false, features = ["classical-watermark"] }
+audiofp = { version = "0.5", default-features = false, features = ["classical-watermark"] }
 ```
 
 ---

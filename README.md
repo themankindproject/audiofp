@@ -52,7 +52,7 @@ Perfect for:
 ```toml
 [dependencies]
 # WAV + MP3 decoding for the quick-start below (pick the codecs you need):
-audiofp = { version = "0.4", features = ["std-wav", "std-mp3"] }
+audiofp = { version = "0.5", features = ["std-wav", "std-mp3"] }
 ```
 
 The default build is `no_std + alloc` with **no codecs**. Decoding helpers
@@ -81,7 +81,7 @@ once (the pre-0.4.0 `std` behavior).
 Minimal build (no_std + alloc, DSP and classical only):
 ```toml
 [dependencies]
-audiofp = { version = "0.4", default-features = false }
+audiofp = { version = "0.5", default-features = false }
 ```
 
 ## Quick Start

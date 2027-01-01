@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
 ### Removed (breaking, 0.5.0)
 
 The crate now supports only the classical algorithms (Wang, Panako,
@@ -3657,7 +3659,8 @@ Initial release of `audiofp`, an audio fingerprinting SDK for Rust.
   committed v1 outputs aren't included; codec robustness benchmarks against a
   held-out corpus are also pending.
 
-[Unreleased]: https://github.com/themankindproject/audiofp/compare/v0.4.9...HEAD
+[Unreleased]: https://github.com/themankindproject/audiofp/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/themankindproject/audiofp/compare/v0.4.9...v0.5.0
 [0.4.9]: https://github.com/themankindproject/audiofp/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/themankindproject/audiofp/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/themankindproject/audiofp/compare/v0.4.6...v0.4.7

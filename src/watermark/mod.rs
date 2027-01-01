@@ -8,7 +8,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! audiofp = { version = "0.4", features = ["classical-watermark"] }
+//! audiofp = { version = "0.5", features = ["classical-watermark"] }
 //! ```
 
 #[cfg(feature = "classical-watermark")]
