@@ -96,6 +96,25 @@ jobs:
       - name: zero-alloc streaming + index allocation tests
         run: cargo test --features std --test zero_alloc --test index_alloc
 
+  # The stored fingerprints, which the `test` jobs check as well. They have a
+  # job of their own so that a changed hash fails under its own name: it makes
+  # the catalogs of users useless, and must not look like any other failure.
+  golden:
+    name: golden hash drift (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: kunobi-ninja/kache-action@v1
+        with:
+          pr-comment: false
+      - name: regression + real-audio goldens (bit-exact hash output)
+        run: cargo test --no-fail-fast --features std-ogg --test regression --test real_audio_golden
+
   docs:
     name: rustdoc
     runs-on: ubuntu-latest
