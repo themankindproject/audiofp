@@ -2653,7 +2653,7 @@ fn fingerprint_here(samples: &[f32]) -> audiofp::Result<audiofp::classical::Wang
   crate's own that takes the same steps on every CPU.
   Verified bit-identical on x86_64 (SSE2 baseline, `x86-64-v3` with FMA
   and AVX2, and AVX-512), aarch64, and 32-bit ARM; CI re-checks x86_64
-  with and without FMA, and aarch64, on every change. This covers the
+  with and without FMA on every change. This covers the
   classical fingerprinters, the `dsp` primitives, and the `calibrated_*`
   probabilities.
 - **Deterministic matching.** All matchers and indexes break ties by total

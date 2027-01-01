@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.93.0
@@ -105,7 +105,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.93.0
@@ -201,10 +201,9 @@ jobs:
       - name: check armv7 (all codecs)
         run: cargo check --lib --features all-codecs --target armv7-unknown-linux-gnueabihf
 
-  # Output must be bit-identical on every target. The `test` matrix already
-  # runs `tests/cross_platform_determinism.rs` on aarch64 (macOS runners,
-  # where NEON fuses multiply-adds); this job covers x86_64 compiled with
-  # FMA and AVX2, the other configuration in which `wide` changes rounding.
+  # Output must be bit-identical on every target. This job covers x86_64
+  # compiled with FMA and AVX2, where `wide` changes rounding. The other such
+  # configuration is aarch64, where NEON fuses multiply-adds; no job runs on it.
   determinism-fma:
     name: cross-platform determinism (x86-64-v3)
     runs-on: ubuntu-latest

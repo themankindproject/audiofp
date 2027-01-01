@@ -7,9 +7,10 @@
 //! its AVX-only reduction order, and rustfft's runtime-selected SIMD FFT
 //! slipped through and made hashes differ between x86_64 and aarch64 on
 //! real audio. These tests hash the resampler, STFT, and mel outputs
-//! directly, so any such change fails on the target that has it (macOS
-//! runners are aarch64; CI also runs this file with
-//! `-C target-cpu=x86-64-v3` to cover FMA/AVX2).
+//! directly, so any such change fails on the target that has it. CI runs
+//! this file on baseline x86_64 and with `-C target-cpu=x86-64-v3` to cover
+//! FMA/AVX2. It has no aarch64 runner: run it there by hand after a change
+//! to the DSP code.
 //!
 //! The expected values are the crate's output on baseline x86_64, which
 //! is unchanged from earlier releases.

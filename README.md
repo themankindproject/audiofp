@@ -302,7 +302,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
 ```
 
-CI runs `fmt`, `clippy`, and `test` on ubuntu/macOS/Windows on every push and PR.
+CI runs `fmt` and `clippy` on Ubuntu and `test` on Ubuntu and Windows, on every push and PR.
 
 ## License
 
