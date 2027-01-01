@@ -9,8 +9,8 @@
 //! real audio. These tests hash the resampler, STFT, and mel outputs
 //! directly, so any such change fails on the target that has it. CI runs
 //! this file on baseline x86_64 and with `-C target-cpu=x86-64-v3` to cover
-//! FMA/AVX2. It has no aarch64 runner: run it there by hand after a change
-//! to the DSP code.
+//! FMA/AVX2. On aarch64 it runs only the goldens: run this file there by hand
+//! if they fail, to see which stage differs.
 //!
 //! The expected values are the crate's output on baseline x86_64, which
 //! is unchanged from earlier releases.

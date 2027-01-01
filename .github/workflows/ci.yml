@@ -105,7 +105,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # The ARM one because NEON fuses multiply-adds: hashes have differed there.
+        os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.93.0
@@ -203,7 +204,7 @@ jobs:
 
   # Output must be bit-identical on every target. This job covers x86_64
   # compiled with FMA and AVX2, where `wide` changes rounding. The other such
-  # configuration is aarch64, where NEON fuses multiply-adds; no job runs on it.
+  # configuration is aarch64, which the `golden` job covers.
   determinism-fma:
     name: cross-platform determinism (x86-64-v3)
     runs-on: ubuntu-latest
