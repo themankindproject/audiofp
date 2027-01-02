@@ -41,6 +41,15 @@ class FuzzSmokeTests(unittest.TestCase):
         self.assertIn("-max_total_time=", text)
         self.assertIn("-max_len=", text)
 
+    def test_runs_reach_past_the_headers(self) -> None:
+        """Without these, every input is a few bytes long and no file decodes."""
+        text = SCRIPT.read_text()
+        self.assertIn("-len_control=0", text)
+        formats = re.search(r"^for format in ([a-z0-9 ]+); do$", text, re.M)
+        self.assertIsNotNone(formats)
+        for name in formats.group(1).split():
+            self.assertTrue((REPO / "tests" / "assets" / f"galway.{name}").is_file())
+
     def test_script_fails_when_target_count_wrong(self) -> None:
         import shutil
         import tempfile
