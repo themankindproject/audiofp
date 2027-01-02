@@ -38,19 +38,32 @@
 //!
 //! The embedded format has not changed; the detectors read it more robustly.
 //!
-//! - **QIM** follows a constant or slowly changing gain of any size,
+//! - **QIM** follows a constant gain of any size, and one that changes by up
+//!   to about 2 dB per second,
 //!   including the 3 dB steps that swap every bit: the two bit lattices are
 //!   3 dB apart, so every marked carrier is on a 3 dB lattice, and the
 //!   detector tracks the level modulo 3 dB and tries both polarities against
 //!   the CRC. It finds the block alignment to the sample, so a clip may
 //!   start anywhere; the alignment is [`ClassicalResult::sync_offset`]. It
-//!   skips silent blocks. It does not follow a level that differs between
+//!   skips silent blocks, and pauses that hold only faint noise. It does not
+//!   follow a level that differs between
 //!   frequency bands (equalisation) or one that jumps part-way through, and
 //!   lossy codecs and added noise cost recovery.
 //! - **LogHost** is level-invariant by construction. It subtracts a per-bin
 //!   mean over 17 frames around each frame, so a host whose spectrum drifts
 //!   no longer drowns the chips, but it needs far more audio than QIM
-//!   (below) and still misses some clean round trips on real audio.
+//!   (below) and still misses some clean round trips on real audio. It looks
+//!   for the mark in whole frames of 512 samples only, so a clip cut anywhere
+//!   else is found less often. Detection takes time in proportion to the
+//!   square of the payload length: 1,024 bytes took a minute and a half.
+//!
+//! # What it does to the sound
+//!
+//! Either mark is a change one can measure, and may be able to hear. Over 37
+//! recordings at full scale the marked audio had a median signal-to-noise
+//! ratio of 15.6 dB with QIM and 18.8 dB with LogHost. It also peaks higher
+//! than the original, by up to 1.5 dB: leave that much headroom, or clamp the
+//! result to ±1.0, which cost no QIM payload. No listening test was made.
 //!
 //! # Capacity
 //!
@@ -69,7 +82,8 @@
 //! is not a usable one; LogHost recovered none of 30 clean round trips from
 //! 3.04 s of real audio. [`ClassicalConfig::min_samples`] is the length to
 //! size inputs by: about 4 s for QIM, and about 16 s for an 8-byte LogHost
-//! payload, growing with the payload.
+//! payload, growing with the payload. For LogHost payloads of more than about
+//! 16 bytes twice that length is safer.
 //!
 //! # What the mark is not
 //!
@@ -405,7 +419,9 @@ pub struct ClassicalResult {
     /// The CRC-32 lets a random frame through about once in 2^32 trials, and
     /// [`Algorithm::QimBlock`] makes up to six per clip. Whoever scans many
     /// streams unattended can also require a minimum here, because it is
-    /// measured before any bit is decoded. For [`Algorithm::QimBlock`] it is
+    /// measured before any bit is decoded. That sorts out audio without a mark
+    /// only: one made with another key can line up just as well under
+    /// [`Algorithm::QimBlock`], whose lattice is the same for every key. For [`Algorithm::QimBlock`] it is
     /// the mean coherence of the carriers with the 3 dB lattice; for
     /// [`Algorithm::LogHost`], one minus the mean energy of the other bit
     /// phases over that of the winner. The two scales are not comparable.

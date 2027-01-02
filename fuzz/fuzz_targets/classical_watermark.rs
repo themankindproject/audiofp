@@ -144,9 +144,10 @@ fn payload_len(kind: u8, raw: u8) -> usize {
 
 fn sample_rate(code: u8) -> SampleRate {
     match code % 32 {
-        0 => SampleRate::HZ_8000,
-        1 => SampleRate::HZ_44100,
-        2 => SampleRate(NonZeroU32::MIN),
+        // Not 0, which is what an input too short to have this byte gives.
+        1 => SampleRate::HZ_8000,
+        2 => SampleRate::HZ_44100,
+        3 => SampleRate(NonZeroU32::MIN),
         _ => SampleRate::HZ_16000,
     }
 }
@@ -255,9 +256,11 @@ fuzz_target!(|data: &[u8]| {
     let detector = ClassicalDetector::try_new(config, &input.key);
     let embedder = ClassicalEmbedder::try_new(config, &input.key, &payload);
     // Both build through one validation, so they agree whenever the payload
-    // has the configured length.
+    // has the configured length. The one payload that frames to nothing but ones
+    // is refused by the embedder only.
     if payload.len() == len {
-        assert_eq!(detector.is_ok(), embedder.is_ok());
+        let refused = payload == [0xFF; 4];
+        assert_eq!(detector.is_ok() && !refused, embedder.is_ok());
     }
     if let Ok(detector) = &detector {
         let _ = format!("{detector:?}");
@@ -284,9 +287,8 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Some(marked) = marked {
-        // Whatever embed accepts, detect accepts too, unless the output holds
-        // a non-finite sample (which `embed` does not yet rule out for
-        // astronomically loud input).
+        // Whatever embed accepts, detect accepts too, unless the mark takes the
+        // samples of astronomically loud input past the limit.
         match detector.detect(&marked, rate) {
             Ok(found) => check(&found, len, algorithm, &marked, false),
             Err(error) => assert!(!is_tame(&marked), "detect refused embed's output: {error}"),

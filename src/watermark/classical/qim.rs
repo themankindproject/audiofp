@@ -81,6 +81,9 @@ const SKIP_MAG: f32 = 1e-6;
 const LIVE_PEAK: f32 = SKIP_MAG / N_FFT as f32;
 /// Every marked carrier lies on a lattice of this period.
 const LATTICE_DB: f64 = 3.0;
+/// Least `|sum|² / count` of a phasor for its level to be believed. Carriers
+/// that lie on no lattice exceed it once in `e^9` blocks.
+const LEVEL_EVIDENCE: f64 = 9.0;
 
 /// Blocks (about 4.1 s) from which clean PCM16 audio decoded 30 times in 30
 /// on ten real tracks; shorter clips decoded 27 to 29 times in 30. See
@@ -240,8 +243,7 @@ pub(crate) fn detect(samples: &[f32], payload_len: usize, n_bits: usize, key: &[
 
     let mut detection = Detection::none();
     for (rank, &(_, offset)) in candidates.iter().enumerate() {
-        let decoded = search.decode(offset, payload_len, n_bits);
-        let found = search.detection(offset, decoded);
+        let found = search.detection(offset, payload_len, n_bits);
         if found.payload.is_some() {
             return found;
         }
@@ -396,6 +398,11 @@ impl Phasor {
     fn length(self) -> f64 {
         libm::sqrt(self.re * self.re + self.im * self.im)
     }
+
+    /// Whether the carriers agree on a level better than chance explains.
+    fn is_clear(self) -> bool {
+        self.re * self.re + self.im * self.im > LEVEL_EVIDENCE * self.count as f64
+    }
 }
 
 /// What one alignment decoded to.
@@ -418,6 +425,9 @@ struct Search<'a> {
     picked: Vec<usize>,
     /// Alignment score by offset; NaN until evaluated.
     memo: Vec<f64>,
+    /// Offsets where no payload decoded, and the mean vote there. The search
+    /// comes back to some of them, and each time would read the whole clip.
+    missed: Vec<(usize, f64)>,
 }
 
 impl<'a> Search<'a> {
@@ -432,6 +442,7 @@ impl<'a> Search<'a> {
             rows: vec![0.0; LANES * order.len()],
             picked: Vec::new(),
             memo: vec![f64::NAN; N_FFT],
+            missed: Vec::new(),
         }
     }
 
@@ -442,15 +453,25 @@ impl<'a> Search<'a> {
         payload_len: usize,
         n_bits: usize,
     ) -> Option<Detection> {
-        let decoded = self.decode(offset, payload_len, n_bits);
-        decoded
-            .payload
-            .is_some()
-            .then(|| self.detection(offset, decoded))
+        let found = self.detection(offset, payload_len, n_bits);
+        found.payload.is_some().then_some(found)
     }
 
-    /// What was `decoded` at `offset`, with how well the clip lines up there.
-    fn detection(&mut self, offset: usize, decoded: Decoded) -> Detection {
+    /// What decodes at `offset`, with how well the clip lines up there.
+    fn detection(&mut self, offset: usize, payload_len: usize, n_bits: usize) -> Detection {
+        let missed = self.missed.iter().find(|missed| missed.0 == offset);
+        let decoded = if let Some(&(_, mean_vote)) = missed {
+            Decoded {
+                payload: None,
+                mean_vote,
+            }
+        } else {
+            let decoded = self.decode(offset, payload_len, n_bits);
+            if decoded.payload.is_none() {
+                self.missed.push((offset, decoded.mean_vote));
+            }
+            decoded
+        };
         Detection {
             payload: decoded.payload,
             score: decoded.mean_vote,
@@ -674,8 +695,10 @@ const DECODE_ROWS: usize = GAIN_SMOOTH + 1;
 /// A phasor gives the gain modulo 3 dB. Starting from the first block with
 /// any carriers, each estimate is unwrapped onto the previous one, so a
 /// level that drifts by less than 1.5 dB between neighbouring blocks is
-/// followed through any number of lattice periods. Blocks without carriers
-/// keep the last level.
+/// followed through any number of lattice periods. Blocks without carriers,
+/// or whose carriers agree on no level, keep the last one: following those
+/// would let a pause that holds only faint noise move the level by a lattice
+/// period, and everything after the pause would read inverted.
 #[derive(Default)]
 struct LevelTracker {
     /// The last level that came from carriers.
@@ -683,24 +706,32 @@ struct LevelTracker {
 }
 
 impl LevelTracker {
-    /// Gain of block `j`. Blocks are asked for in order, each once
+    /// Gain of block `j`, and how well its own carriers agree on a level,
+    /// from 0 to 1. Blocks are asked for in order, each once
     /// `phasors` holds the [`GAIN_SMOOTH`] blocks after it or the clip's
     /// last block, whichever comes first.
-    fn next(&mut self, phasors: &[Phasor], j: usize) -> f64 {
+    fn next(&mut self, phasors: &[Phasor], j: usize) -> (f64, f64) {
         let lo = j.saturating_sub(GAIN_SMOOTH);
         let hi = (j + GAIN_SMOOTH + 1).min(phasors.len());
-        let (re, im) = phasors[lo..hi]
+        let window = phasors[lo..hi]
             .iter()
-            .fold((0.0, 0.0), |(re, im), p| (re + p.re, im + p.im));
-        if re * re + im * im < 1e-18 {
-            return self.previous.unwrap_or(0.0);
+            .fold(Phasor::default(), |sum, p| Phasor {
+                re: sum.re + p.re,
+                im: sum.im + p.im,
+                count: sum.count + p.count,
+            });
+        let agreement = phasors[j].length() / phasors[j].count.max(1) as f64;
+        // A level that moves fast cancels over the window although each block
+        // is clear, so one clear block is enough.
+        if !window.is_clear() && !phasors[lo..hi].iter().any(|p| p.is_clear()) {
+            return (self.previous.unwrap_or(0.0), agreement);
         }
-        let modulo = libm::atan2(im, re) * (LATTICE_DB / core::f64::consts::TAU);
+        let modulo = libm::atan2(window.im, window.re) * (LATTICE_DB / core::f64::consts::TAU);
         let unwrapped = self
             .previous
             .map_or(modulo, |p| p + wrap_lattice(modulo - p));
         self.previous = Some(unwrapped);
-        unwrapped
+        (unwrapped, agreement)
     }
 }
 
@@ -713,22 +744,23 @@ fn lattice_vote(db: f64) -> f64 {
 /// Lattice votes per bit, summed over the blocks added so far.
 struct Votes {
     sum: Vec<f64>,
-    /// Blocks in which the bit had a usable carrier.
-    voters: Vec<u32>,
+    /// Total weight of the blocks in which the bit had a usable carrier.
+    weight: Vec<f64>,
 }
 
 impl Votes {
     fn new(n_bits: usize) -> Self {
         Self {
             sum: vec![0.0; n_bits],
-            voters: vec![0; n_bits],
+            weight: vec![0.0; n_bits],
         }
     }
 
     /// Add one block: `row` holds its carriers' dB and `gain` is its level,
     /// which is removed first. The block votes on each bit with the mean of
-    /// that bit's usable carriers.
-    fn add(&mut self, row: &[f32], gain: f64) {
+    /// that bit's usable carriers, and counts for `agreement`: a block that
+    /// fits the lattice no better than chance has next to nothing to say.
+    fn add(&mut self, row: &[f32], (gain, agreement): (f64, f64)) {
         let n_bits = self.sum.len();
         for b in 0..n_bits {
             let (mut vote, mut n) = (0.0f64, 0u32);
@@ -740,8 +772,8 @@ impl Votes {
                 }
             }
             if n > 0 {
-                self.sum[b] += vote / f64::from(n);
-                self.voters[b] += 1;
+                self.sum[b] += agreement * vote / f64::from(n);
+                self.weight[b] += agreement;
             }
         }
     }
@@ -751,8 +783,8 @@ impl Votes {
     fn mean(self) -> Option<Vec<f64>> {
         self.sum
             .iter()
-            .zip(&self.voters)
-            .map(|(&s, &n)| (n > 0).then(|| s / f64::from(n)))
+            .zip(&self.weight)
+            .map(|(&s, &w)| (w > 0.0).then(|| s / w))
             .collect()
     }
 }
@@ -821,12 +853,19 @@ mod tests {
     /// The level of every block of a clip whose phasors are all known.
     fn level_track(phasors: &[Phasor]) -> Vec<f64> {
         let mut level = LevelTracker::default();
-        (0..phasors.len()).map(|j| level.next(phasors, j)).collect()
+        (0..phasors.len())
+            .map(|j| level.next(phasors, j).0)
+            .collect()
     }
 
     /// The mean votes of a clip held as one `(blocks, width)` matrix of
     /// carrier levels, row-major.
-    fn block_votes(db: &[f32], width: usize, n_bits: usize, level: &[f64]) -> Option<Vec<f64>> {
+    fn block_votes(
+        db: &[f32],
+        width: usize,
+        n_bits: usize,
+        level: &[(f64, f64)],
+    ) -> Option<Vec<f64>> {
         let mut votes = Votes::new(n_bits);
         for (row, &gain) in db.chunks_exact(width).zip(level) {
             votes.add(row, gain);
@@ -849,7 +888,8 @@ mod tests {
             }
             phasors.push(Phasor::of(row));
         }
-        let level = level_track(&phasors);
+        let mut tracker = LevelTracker::default();
+        let level: Vec<(f64, f64)> = (0..blocks).map(|j| tracker.next(&phasors, j)).collect();
         let Some(votes) = block_votes(&db, width, N_BITS, &level) else {
             return (None, 0.0);
         };
@@ -1110,9 +1150,9 @@ mod tests {
         // removed. Two bits, four carriers each, laid out as `b + k * n_bits`.
         let (bit0, bit1) = (-60.0f32 + 3.0, -63.0f32 + 3.0);
         let row = [bit0, bit1, bit0, bit1, bit0, bit1, bit0, bit1];
-        let raw = block_votes(&row, 8, 2, &[0.0]).unwrap();
+        let raw = block_votes(&row, 8, 2, &[(0.0, 1.0)]).unwrap();
         assert!(raw[0] > 0.0 && raw[1] < 0.0, "{raw:?}");
-        let tracked = block_votes(&row, 8, 2, &[3.0]).unwrap();
+        let tracked = block_votes(&row, 8, 2, &[(3.0, 1.0)]).unwrap();
         assert!(tracked[0] < 0.0 && tracked[1] > 0.0, "{tracked:?}");
     }
 
@@ -1126,9 +1166,15 @@ mod tests {
                 row[k * n_bits] = -60.0;
             }
         }
-        assert_eq!(block_votes(&db, 4 * n_bits, n_bits, &[0.0, 0.0]), None);
+        assert_eq!(
+            block_votes(&db, 4 * n_bits, n_bits, &[(0.0, 1.0), (0.0, 1.0)]),
+            None
+        );
         db.iter_mut().for_each(|d| *d = SKIPPED);
-        assert_eq!(block_votes(&db, 4 * n_bits, n_bits, &[0.0, 0.0]), None);
+        assert_eq!(
+            block_votes(&db, 4 * n_bits, n_bits, &[(0.0, 1.0), (0.0, 1.0)]),
+            None
+        );
     }
 
     #[test]
@@ -1258,6 +1304,44 @@ mod tests {
         assert_payload(&detection, "6 blocks in 400");
         // Delayed by 17 samples, so the block grid starts there.
         assert_eq!(detection.sync_offset, 17);
+    }
+
+    /// A pause that holds the last-bit noise of 16-bit audio puts its carriers
+    /// at random levels. Following those moved the level by a lattice period
+    /// about every other time, and the rest of the clip read inverted.
+    #[test]
+    fn a_pause_of_faint_noise_does_not_move_the_level() {
+        for pause in 20..40 {
+            let mut host = noise(20 * N_FFT);
+            host.extend(noise(pause * N_FFT).iter().map(|s| s * 5.0 * 1.6e-5));
+            host.extend(noise(20 * N_FFT));
+            let clip = through_pcm16(&embed(&host, &frame(&PAYLOAD), KEY));
+            assert_payload(&detected(&clip), &format!("pause of {pause} blocks"));
+        }
+    }
+
+    /// A miss tells about the alignment that came closest, and no offset is
+    /// decoded twice on the way there.
+    #[test]
+    fn a_miss_reports_the_best_alignment() {
+        for (key, trim) in [(&b"another-key-A"[..], 0), (b"another-key-B", 777)] {
+            let clip = &marked(12)[trim..];
+            let order = qim_bins(key, N_BITS);
+            let found = detect(clip, PAYLOAD.len(), N_BITS, key);
+            assert!(found.payload.is_none());
+            let mut search = Search::new(clip, &order);
+            for offset in (0..N_FFT).step_by(COARSE_STEP) {
+                let score = search.score(offset);
+                assert!(score <= found.alignment, "{offset}: {score}");
+            }
+            let first = search.detection(found.sync_offset, PAYLOAD.len(), N_BITS);
+            let again = search.detection(found.sync_offset, PAYLOAD.len(), N_BITS);
+            assert_eq!(search.missed, [(found.sync_offset, found.score)]);
+            for detection in [first, again] {
+                assert_eq!(detection.score, found.score);
+                assert_eq!(detection.alignment, found.alignment);
+            }
+        }
     }
 
     #[test]
