@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.0] - 2027-01-01
+## [0.5.0] - 2027-01-02
 
 ### Removed (breaking, 0.5.0)
 
@@ -46,7 +46,7 @@ no model. There is no replacement for `neural`.
   `DecodeLimits`, `DecodeStats`, `DecodeReport`, `CacheLoadLimits` and
   `FingerprintEnvelope`. The fields stay public.
 - **`CachedFingerprint` is `#[non_exhaustive]`**, so that an algorithm can be
-  added.
+  added, and so are `WindowKind`, `MelScale` and `IoError`.
 - **`MelFilterBank`'s fields are private.** Changing one never rebuilt the
   filters, and made `log_mel` panic. `n_mels()`, `n_fft()`, `sr()`, `fmin()`,
   `fmax()` and `scale()` return them.
@@ -76,7 +76,7 @@ let cfg = WangConfig::default().with_fan_out(5);
 
 For `DecodeLimits`, use `bytes`, `samples` or `both`, then `strict` and
 `with_timeout`. Taking one of these structs apart needs a `..`, and a `match` on
-`CachedFingerprint` a `_` arm. With a `MelFilterBank`, write `fb.n_mels()` for
+`CachedFingerprint`, `WindowKind` or `MelScale` a `_` arm. With a `MelFilterBank`, write `fb.n_mels()` for
 `fb.n_mels`.
 
 ### Fingerprints (breaking, 0.5.0)
@@ -102,8 +102,10 @@ it is decoded; see "Decoded audio".
   notes tuned to A440 have about as much room above as below. Clips played 2 %
   faster or slower: 41 % found instead of 23 %.
 - **`Peak` has `f_frac` and `t_frac`**, its position between bins and
-  frames, in place of the private padding, and the methods `bin_position` and
-  `frame_position`.
+  frames, in place of the padding `_pad`, and the methods `bin_position` and
+  `frame_position`. Peaks that 0.4 stored load, but without these positions, and
+  `Panako::fingerprint_peaks` makes other hashes of them: extract them again.
+  For Wang they are as good as new ones.
 - **`.afp` files of the old Panako and Haitsma are rejected** with an error that
   names the algorithm. The new ones have their own ids (3 and 4).
 - **The Slaney mel scale has its constant to full precision**, which changes the
@@ -160,9 +162,18 @@ it is decoded; see "Decoded audio".
 - **An `.afp` file over `MAX_CACHE_FILE_BYTES`** gives `Io` with its path and the
   kind `FileTooLarge`. `InputTooLarge` named no file and advised raising a limit
   that is a constant.
-- **The classical watermark rejects samples beyond 1e30** with the new
-  `SampleOutOfRange { index }`. The transform could overflow, and then `embed`
-  returned samples that were not finite.
+- **Samples of absurd size are rejected** with the new
+  `SampleOutOfRange { index }`: beyond 1e30 by the classical watermark, and beyond
+  1e16 by `extract` and `push_strict`. (Full scale is 1.0.) The transform could
+  overflow, and then `embed` returned samples that were not finite and the
+  fingerprinters hashes of nothing. `push` takes them as 0.0, like NaN.
+- **Transforms and filter banks have a largest size**: an `n_fft` of 2^24 and
+  65 536 mel bands. More is a `Config` error instead of an attempt to allocate it.
+- **An `.afp` file must be as long as its header says.** One with a damaged hash
+  count loaded with hashes missing, and nothing said so. `from_bytes` still
+  allows more bytes after the fingerprint.
+- **`cache_to_file` refuses a fingerprint that could not be loaded again**, whose
+  frame rate is not a positive number, and leaves the file as it was.
 
 ### Decoded audio (breaking, 0.5.0)
 
@@ -182,6 +193,11 @@ it is decoded; see "Decoded audio".
 - **`io::decode_to_mono_report_detailed`** returns the `DecodeStats` beside the
   result, so the counts of skipped packets and resets survive a rejected file.
   `decode_to_mono_report` is unchanged.
+- **`StreamingFingerprinter::flush_complete` and `flush_complete_with`**, so that
+  generic code can end a stream with what offline extraction gives. The methods of
+  `StreamingWang` and `StreamingPanako` were out of its reach. For other types
+  they do what `flush` does.
+- **`std-adpcm` reads WAV files.** By itself it opened none.
 
 ### Changed
 
@@ -190,6 +206,92 @@ it is decoded; see "Decoded audio".
 - **A decode `timeout` now covers opening a FIFO that has no writer** (Unix).
   That used to block for good, whatever the limit. A writer that connects and
   then sends nothing is still not interrupted.
+
+### Fixed
+
+An audit of every part of the crate before the release found these.
+
+**Matching**
+
+- **`HaitsmaIndex` missed clips that begin or end with silence**, if the recording
+  has silence too. Two silences line up at a hundred offsets, and took the places
+  of the alignments worth checking. At 10 dB of noise it found none of 78 clips
+  that `HaitsmaMatcher` finds; now it finds 77.
+- **`HaitsmaMatcher` took time in proportion to the product of both lengths** when
+  both sides hold silence or another frame that repeats: 1.2 s for 15 minutes
+  against 15, and minutes for recordings of hours. It now checks at most 8 192
+  alignments, those of the rarest frames among them.
+- **`WangMatcher` lost matches far into a stream.** It dropped votes more than ten
+  million frames (44 hours) from the lowest offset there could be. It now finds a
+  match at any frame number, and when a clip is from late in a stream it is
+  faster.
+- **`calibrated_score` of Haitsma was low for a passage that two long recordings
+  share**, because it came from the score, which counts how much of the recording
+  that is. It now comes from the error rate and its significance.
+- **`min_moments` counted one drum hit as two** if it lay across the border of two
+  quarter seconds.
+- **Settings without sense no longer panic**: `max_ber` and `min_significance`
+  that let everything through in `HaitsmaIndex`, and a Panako scale grid of
+  billions of bins with frame numbers to match.
+- **`estimated_bytes` was low after many removals**, and the index then kept memory
+  it could have given back.
+
+**Extraction**
+
+- **`StreamingPanako` differs from `Panako` no more when peaks tie**, as in clicks and
+  loops. Of several peaks with the same height each kept others.
+- **Streams of weeks keep their timing.** Times were computed in `f32`, which after
+  three days is off by a frame. Anchors then fell into the wrong second.
+- **`latency_ms` was too low** by one transform: 2 384 ms for Wang, 2 912 for
+  Panako and 410 for Haitsma.
+- **`max_pending_anchors` no longer depends on how much is pushed at once**, and a
+  limit of 0 does not hang.
+- **`PeakPicker` and `IncrementalPeakDetector`** reject spectrograms whose size
+  does not fit, in release builds too, and treat NaN as silence wherever it is.
+- **`SincResampler`** cannot overflow on 32-bit targets.
+
+**Decoding** (see "Decoded audio" for lost packets)
+
+- **A small file cannot take gigabytes or hours.** Codebooks of a 1 KB Vorbis
+  stream unpacked to 11 GB, packet sizes in a header allocated as much, and 935
+  bytes of MP4 took a minute to open, which no timeout could stop. Such files are
+  rejected when they are opened. Silence in place of lost audio is bounded too.
+- **A panic in the decoder is an error** (`Io`, kind `InvalidData`) instead of the
+  end of a worker. (Not with `panic = "abort"`.)
+- **Damaged AAC files decode** in lenient mode. One wrong bit can make a packet ask
+  for a feature the decoder lacks, and that failed the whole file.
+- **MP3 and Ogg files that were cut short, or that lack frames, are reported** by
+  `packets_skipped` and refused in strict mode, if the file tells its length.
+- **The silence for a lost first MP3 packet** was longer than the packet, by the
+  encoder delay. Everything after it was late.
+- **A sample rate that only the container gets wrong** is not believed.
+
+**Cache files**
+
+- **`cache_to_file_atomic` works in containers.** Its temporary names came from the
+  process id, which is 1 in every container: after eight crashes a file could not
+  be written any more. It also takes names as long as the file system does, and
+  nobody else can read a private file while it is being replaced.
+- **Errors name the file**, not the temporary one, and say "symbolic links are not
+  followed" in place of "too many levels of symbolic links".
+
+**Classical watermark**
+
+- **The QIM detector follows the level through a pause with faint noise.** After 4 s
+  at −96 dB it found 81 of 114 marks; now it finds them all. It also finds more in
+  noise: 42 instead of 34 of 114 at 20 dB. Marked audio is the same to the bit.
+- **A clip marked with another key takes 15 % less time**, because no alignment is
+  decoded twice.
+
+**Documentation**
+
+- The guide promised that `flush` gives what offline extraction does. That is
+  `flush_complete`; `flush` differs at one length in six.
+- What embedding does to the sound, what `alignment` can and cannot tell, how fast a
+  gain may change, and how long LogHost payloads need to be.
+- Panics of `new`, `max_hashes`, Haitsma bands without bins, latencies, bare-metal
+  support and the lengths in the benchmark tables were wrong in places. docs.rs
+  shows the feature each item needs.
 
 ### Performance
 
@@ -219,6 +321,10 @@ it is decoded; see "Decoded audio".
   the hits of each reference before it writes any down, and stops as soon as no
   other can win. `remove` reads all lists in order instead of going from one to
   the next.
+- **Large catalogs take less memory and are built faster** than those figures say,
+  because the table for the keys is no longer made for twice the keys there are:
+  at 4 000 tracks `WangIndex` takes 46 % less memory and `PanakoIndex` 32 %, and
+  `build` 28 % less time. `HaitsmaMatcher` takes another 11 to 20 % less time.
 - **1:1 matching** of a 10 s clip with a recording of 60 s is 7 to 9 % faster with
   `WangMatcher`, 6 % with `PanakoMatcher` and 27 % with `HaitsmaMatcher` if it is
   the same recording, and 27 %, 18 % and up to 4 % faster if it is another.
@@ -231,6 +337,11 @@ it is decoded; see "Decoded audio".
   10 s clip played 2 or 5 % slower or faster, with and without the pitch
   moving, and checks 2 448 pairs of different tracks per matcher for false
   matches. Panako finds all of them.
+- `tests/matching_models.rs` compares each matcher and index with a model of it that
+  has none of its shortcuts, in every field of 8 300 random results.
+- CI runs the watermark's frozen output and the transforms on ARM and with fused
+  multiply-add. The fuzz smoke run begins with real files and inputs of full
+  length; before, nearly every input ended at the first length check.
 - The `*_pitch1.wav` fixtures play 12 % faster as well as a semitone higher. The
   note on them said the tempo was kept.
 - `USAGE.md`, `BENCHMARKS.md` and `ROBUSTNESS.md` moved to `docs/`.

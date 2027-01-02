@@ -53,11 +53,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if result.is_match {
         println!(
-            "\n  → Same recording (confidence {:.1}%)",
-            result.score * 100.0
+            "\n  → Same recording (probability {:.1}%)",
+            matcher.calibrated_score(&result) * 100.0
         );
-    } else if result.score > 0.05 {
-        println!("\n  → Possibly related (partial overlap, cover, or edit).");
     } else {
         println!("\n  → Unrelated.");
     }

@@ -114,7 +114,7 @@ Measured on the Galway corpus (16 s), `audiofp` v0.5.0:
 cargo test --test codec_roundtrip --all-features -- --nocapture
 cargo test --test codec_extended --all-features -- --nocapture
 
-# Run everything (includes 44 real-audio E2E tests)
+# Run everything (includes 40 real-audio E2E tests)
 cargo test --all-features -- --nocapture 2>&1 | grep -E "(Jaccard|bit-sim|overlap)"
 ```
 
@@ -255,7 +255,7 @@ It verifies the corpus is present, runs the codec tests, and formats the
 ### Full E2E Suite
 
 ```bash
-# All 44 real-audio tests (codec, sample-rate, stereo, identification)
+# All 40 real-audio tests (codec, sample-rate, stereo, identification)
 cargo test --test codec_roundtrip --test codec_extended --test real_audio_e2e --all-features -- --nocapture
 ```
 

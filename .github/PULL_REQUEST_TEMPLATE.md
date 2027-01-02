@@ -5,7 +5,7 @@
 ## Semver
 
 - [ ] **non-breaking** (additive API, docs, CI, internal fix)
-- [ ] **breaking** (target 0.4.0 — update migration notes)
+- [ ] **breaking** (next minor version — update migration notes)
 
 ## Checklist
 

@@ -511,7 +511,7 @@ fn audiofp_label() -> String {
 
 fn git_describe() -> Option<(String, u32, String, bool)> {
     let o = std::process::Command::new("git")
-        .args(["describe", "--tags", "--long", "--always"])
+        .args(["describe", "--tags", "--long", "--always", "--dirty"])
         .output()
         .ok()?;
     if !o.status.success() {
@@ -586,8 +586,8 @@ fn environment() -> String {
 
 const CAVEATS: &str = "\
 1. **Different algorithms.** Chromaprint is a single-band chroma fingerprint
-   (one u32 item per hop); audiofp's three are mel-peak based. The overlap
-   columns are *not* cross-comparable — each system's overlap is against its
+   (one u32 item per hop); audiofp's are peak based (Wang, Panako)
+   and band based (Haitsma). The overlap columns are *not* cross-comparable — each system's overlap is against its
    own reference.
 2. **Rate/resample.** audiofp is fed 8 kHz (Wang/Panako) and 5 kHz (Haitsma)
    from the shared symphonia f32 mono buffer (resampled by SincResampler);

@@ -6,8 +6,7 @@
 //!
 //! Synthesizes 8 deterministic tracks, fingerprints them in parallel with
 //! rayon, writes `.afp` cache files, then ingests the whole directory
-//! serially and verifies every cached track identifies against the
-//! in-memory catalog. The workflow mirrors `olaf cache` / `olaf
+//! serially and verifies that every cached track matches itself. The workflow mirrors `olaf cache` / `olaf
 //! store_cached`: extraction is CPU-bound and parallel; storage and
 //! indexing are single-writer and serial.
 

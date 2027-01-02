@@ -5,9 +5,8 @@
 //! noise, and (for some algorithms) tempo or pitch changes — the
 //! fundamental primitive behind systems like Shazam or AcoustID.
 //!
-//! The crate is **`no_std + alloc`** in API shape when the `std`
-//! feature is disabled, but the current FFT dependency chain still
-//! keeps the no_std path host-only today. The file decoder
+//! The crate is **`no_std + alloc`** when the `std` feature is
+//! disabled, and then builds for bare metal too. The file decoder
 //! ([`io`](https://docs.rs/audiofp/latest/audiofp/io/index.html), behind
 //! `std-*` codec features) lives behind feature flags and requires `std`.
 //! Classical keyed watermarking
@@ -43,9 +42,10 @@
 //! All `StreamingFingerprinter::push` / `flush` implementations are
 //! fallible and return `Result`. Classical streaming
 //! fingerprinters (Wang / Panako / Haitsma) never error on valid
-//! input. Constructors named `new` (e.g. [`ShortTimeFFT::new`]) panic
-//! on invalid configs; each has a `try_new` counterpart returning
-//! `Result`.
+//! input. Where a configuration can be invalid, the constructor named
+//! `new` (e.g. [`ShortTimeFFT::new`]) panics on it, and a `try_new`
+//! counterpart returns `Result`. [`classical::Wang`] and
+//! [`classical::Panako`] take any: they raise values that make no sense.
 //!
 //! [`ShortTimeFFT::new`]: crate::dsp::stft::ShortTimeFFT::new
 //!
@@ -90,7 +90,7 @@
 //! | `std-ogg`    |         | Ogg-Vorbis decoding → [`io`](https://docs.rs/audiofp/latest/audiofp/io/index.html).                                     |
 //! | `std-aac`    |         | AAC decoding → [`io`](https://docs.rs/audiofp/latest/audiofp/io/index.html).                                            |
 //! | `std-mp4`    |         | AAC-in-MP4 / ISO-BMFF decoding → [`io`](https://docs.rs/audiofp/latest/audiofp/io/index.html).                          |
-//! | `std-aiff` / `std-mkv` / `std-adpcm` / `std-alac` | | Extended codecs → [`io`](https://docs.rs/audiofp/latest/audiofp/io/index.html). |
+//! | `std-aiff` / `std-mkv` / `std-adpcm` / `std-alac` | | Extended codecs (`std-mkv` reads the container only; add the codec inside) → [`io`](https://docs.rs/audiofp/latest/audiofp/io/index.html). |
 //! | `all-codecs` |         | Every format/codec above at once → [`io`](https://docs.rs/audiofp/latest/audiofp/io/index.html) (the pre-0.4.0 `std`). |
 //! | `rayon`      |         | Parallel batch fingerprinting via [`fingerprint_batch_parallel`] (and `fingerprint_batch_parallel_with`, which loads each item on its worker) and parallel 1:N matching via `par_match_best` / `par_match_ranked` (implies `std`). |
 //! | `classical-watermark` | | Keyed classical embed and detect ([`watermark::classical`](https://docs.rs/audiofp/latest/audiofp/watermark/classical/index.html)). Does not imply `std`. |
@@ -103,9 +103,10 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
-// doc_auto_cfg is stable since Rust 1.92 (merged into doc_cfg) — no
-// feature gate needed. The `docsrs` cfg is set by docs.rs and by our
+// Shows on docs.rs which feature an item needs. That takes a nightly compiler,
+// which docs.rs has; it sets the `docsrs` cfg, as do our
 // `package.metadata.docs.rs` rustdoc-args.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 // The `std` feature enables std-only modules but not Symphonia. Codec
 // support (and the Symphonia dependency with it) is opt-in via the
@@ -240,6 +241,38 @@ mod send_sync_assertions {
         assert_send_sync::<matching::WangMatchConfig>();
         assert_send_sync::<matching::HaitsmaMatchConfig>();
         assert_send_sync::<matching::PanakoMatchConfig>();
+
+        // Indexes
+        assert_send_sync::<matching::WangIndex>();
+        assert_send_sync::<matching::HaitsmaIndex>();
+        assert_send_sync::<matching::PanakoIndex>();
+        assert_send_sync::<matching::WangRefIndex>();
+        assert_send_sync::<matching::PanakoRefIndex>();
+
+        // DSP
+        assert_send_sync::<dsp::stft::ShortTimeFFT>();
+        assert_send_sync::<dsp::stft::StftConfig>();
+        assert_send_sync::<dsp::mel::MelFilterBank>();
+        assert_send_sync::<dsp::mel::MelScale>();
+        assert_send_sync::<dsp::peaks::Peak>();
+        assert_send_sync::<dsp::peaks::PeakPicker>();
+        assert_send_sync::<dsp::peaks::PeakPickerConfig>();
+        assert_send_sync::<dsp::peaks::IncrementalPeakDetector>();
+        assert_send_sync::<dsp::resample::SincResampler>();
+        assert_send_sync::<dsp::windows::WindowKind>();
+
+        // Serialization
+        assert_send_sync::<FingerprintEnvelope>();
+    }
+
+    /// Cached files are read on one thread and matched on another.
+    #[cfg(feature = "std")]
+    #[test]
+    fn cache_types_are_send_sync() {
+        assert_send_sync::<IoError>();
+        assert_send_sync::<cache::CachedFingerprint>();
+        assert_send_sync::<cache::CacheLoadLimits>();
+        assert_send_sync::<cache::CacheDirIter>();
     }
 
     /// Keyed classical watermark: shared across threads like every other

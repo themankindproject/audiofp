@@ -41,7 +41,7 @@ DEFAULT_FEATURES = ("all-codecs", "classical-watermark", "rayon")
 SKIP_RUN = (
     "decode_to_mono",
     "tokio",
-    "song.",
+    "song.mp3",
     "clip.wav",
     "user_upload",
     "catalog_",

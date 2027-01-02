@@ -160,7 +160,7 @@ fn main() {
     }
 
     // Drain whatever is pending at end-of-stream.
-    for (ts, hash) in s.flush().unwrap() {
+    for (ts, hash) in s.flush_complete().unwrap() {
         println!("t={} ms hash={:08x}", ts.0, hash.hash);
         total += 1;
     }
@@ -207,15 +207,15 @@ Offline extract (`cargo bench -p audiofp-benches --bench extract`, 30 s of synth
 | `Panako`   | 6.1 ms        | 5 000×          |
 | `Haitsma`  | 5.8 ms        | 5 200×          |
 
-Streaming push (`cargo bench -p audiofp-benches --bench streaming`, 10 s of synthetic audio):
+Streaming push (`cargo bench -p audiofp-benches --bench streaming`, 5 s of synthetic audio):
 
 | Streaming type      | Small chunks (256 samples) | Large chunks (1 s) | `latency_ms()` |
 | ------------------- | -------------------------: | ------------------:| --------------- |
-| `StreamingWang`     | 1.9 ms                     | 0.8 ms             | 2 256 ms        |
-| `StreamingPanako`   | 1.9 ms                     | 0.9 ms             | 2 784 ms        |
-| `StreamingHaitsma`  | 1.7 ms                     | 0.9 ms             | 409 ms          |
+| `StreamingWang`     | 1.9 ms                     | 0.8 ms             | 2 384 ms        |
+| `StreamingPanako`   | 1.9 ms                     | 0.9 ms             | 2 912 ms        |
+| `StreamingHaitsma`  | 1.7 ms                     | 0.9 ms             | 410 ms          |
 
-Matching (`cargo bench -p audiofp-benches --bench matching`, 5 s synthetic fingerprints):
+Matching (`cargo bench -p audiofp-benches --bench matching`, 5 s synthetic fingerprints; 3 s in the index):
 
 | Path                           | Time       | Notes                                      |
 |--------------------------------|:----------:|--------------------------------------------|
@@ -277,7 +277,7 @@ cargo bench -p audiofp-benches --bench extract -- --save-baseline main   # save 
 | Bit-exact streaming/offline parity | Yes | No | N/A |
 | File decoding included | Yes (Symphonia) | Yes (limited) | Yes (FFmpeg) |
 | Watermark detection | Yes (classical) | No | No |
-| `no_std + alloc` capable | Yes (host) | No | N/A |
+| `no_std + alloc` capable | Yes | No | N/A |
 | `bytemuck::Pod` hash types | Yes | No | N/A |
 | Built-in resampler | Yes | No | No |
 | In-memory matcher (Wang/Haitsma) | Yes | No | Yes (Dejavu) |

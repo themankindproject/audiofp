@@ -2,8 +2,9 @@
 
 > Complete reference for `audiofp` 0.5.0 — the pure-Rust audio fingerprinting SDK.
 >
-> This guide documents every public API and every algorithm at full
-> implement-it-by-hand depth: exact constants, bit layouts, formulas, ordering
+> This guide explains the public API and documents every algorithm at full
+> implement-it-by-hand depth (the complete list of items is on
+> [docs.rs](https://docs.rs/audiofp)): exact constants, bit layouts, formulas, ordering
 > rules, and failure modes. Every runnable snippet in this guide is compiled as
 > part of the crate's CI (they live as a compile-checked fixture), so nothing
 > here rots silently.
@@ -274,10 +275,11 @@ mix algorithm versions in one catalog:
 | `Panako`  | `"panako-v3"`  |
 | `Haitsma` | `"haitsma-v2"` |
 
-`extract` runs, in order: NaN/Inf rejection (`NonFiniteSample`), the
+`extract` runs, in order: a scan that rejects NaN and infinities
+(`NonFiniteSample`) and magnitudes above 1e16 (`SampleOutOfRange`), the
 `max_input_samples` check (`InputTooLarge`), the sample-rate check
 (`UnsupportedSampleRate`), the `min_samples` check (`AudioTooShort`), then the
-algorithm itself. Cheap checks run before the O(n) finiteness scan.
+algorithm itself.
 
 Long files: `extract_with_progress(samples, rate, callback)` (on each
 classical fingerprinter) reports `0.0 → 1.0` through the STFT phase
@@ -296,6 +298,7 @@ pub trait StreamingFingerprinter {
     fn required_sample_rate(&self) -> u32;
     fn push(&mut self, samples: &[f32]) -> Result<Vec<(TimestampMs, Self::Frame)>>;
     fn flush(&mut self) -> Result<Vec<(TimestampMs, Self::Frame)>>;
+    fn flush_complete(&mut self) -> Result<Vec<(TimestampMs, Self::Frame)>>; // provided
     fn latency_ms(&self) -> u32;
 
     // Provided callback variants (see warning below):
@@ -332,9 +335,14 @@ Notes that matter in practice:
   > true allocation-free paths. Generic code that must not allocate (audio
   > callbacks) should bound on that trait, not this one.
 
+- `flush` ends a passage and keeps the stream going; `flush_complete` ends the
+  stream. Up to a second of a Wang or Panako stream is undecided when it ends,
+  and `flush` decides it as if a whole second were there, which can lose hashes.
+
 > **Bit-exact guarantee.** Feeding the same audio in any chunking pattern
-> (including 1-sample-per-push) produces the identical hash *multiset* as a
-> single `Fingerprinter::extract` over the full buffer. This is pinned by
+> (including 1-sample-per-push) and ending with `flush_complete` produces the
+> identical hash *multiset* as a single `Fingerprinter::extract` over the full
+> buffer. With `flush` the last second can differ. This is pinned by
 > in-tree tests (`streaming_offline_equivalence`,
 > `streaming_chunk_size_invariant`, `streaming_with_one_sample_chunks_…`).
 
@@ -390,13 +398,14 @@ hashes.
 #### Resource bounds (all classical configs)
 
 Every classical config carries opt-out resource caps so untrusted input
-can't OOM the process. `new(cfg)` panics on degenerate configs;
-`try_new(cfg)` returns `AfpError::Config` instead:
+can't OOM the process. Settings that make no sense are raised to the least that
+does (`Wang`, `Panako`); a band range that leaves `Haitsma` without bands makes
+`Haitsma::new(cfg)` panic and `Haitsma::try_new(cfg)` return `AfpError::Config`:
 
 | Cap | Default | Meaning |
 | --- | ------- | ------- |
 | `max_input_samples` | 30 min at native rate (14.4M Wang/Panako, 9M Haitsma) | `extract` rejects longer inputs with `InputTooLarge` |
-| `max_hashes` (Wang/Panako only) | 500 000 | extraction stops extending the hash set past this |
+| `max_hashes` (Wang/Panako only) | 500 000 | `extract` returns `InputTooLarge` past this |
 | `max_push_samples` | `None` | single `push` larger than this is truncated (excess dropped, no error) |
 | `max_pending_anchors` (Wang/Panako streaming) | `None` | anchor backlog cap; oldest-first eviction, `Some(10_000)` recommended for untrusted streams |
 
@@ -412,7 +421,7 @@ picking:
 | Hop              | 128 (16 ms)   | 128 (16 ms)   | 64 (12.8 ms)  |
 | Frame rate       | 62.5 fps      | 62.5 fps      | 78.125 fps    |
 | Window           | Hann, periodic (period = `n_fft`) | same | same |
-| Framaming        | non-centred: frame `i` starts at sample `i·hop`; tail samples short of a full frame are dropped (streaming buffers them) | same | same |
+| Framing          | non-centred: frame `i` starts at sample `i·hop`; tail samples short of a full frame are dropped (streaming buffers them) | same | same |
 | Bins             | 513 (`n_fft/2 + 1`) | 513     | 1 025         |
 
 Per frame the STFT computes the **power** spectrum `p[k] = Re² + Im²` (the
@@ -599,7 +608,8 @@ edge(k) = 304.5 · (2030 / 304.5)^(k / 33),      k = 0..=33
 
    Each FFT bin is assigned to the band whose edge-interval contains its
    centre frequency; band `b`'s energy `E[n][b]` is the sum of the power
-   bins assigned to it (empty bands degrade to energy 0 — no error).
+   bins assigned to it. A configuration that leaves a band without bins is an
+   error (`Config`).
 3. For each frame `n ≥ 1` emit 32 sign bits — band 0 in the **most
    significant bit**:
 
@@ -1272,22 +1282,28 @@ Build/query cost and semantics:
 
 Guarantees worth knowing:
 
-- **Determinism:** candidates are visited in ascending reference id, so ties
-  never depend on hash-map iteration order.
+- **Determinism:** references with the most hits are looked at first, and of two
+  that tie in score and prominence the lower id wins. Nothing depends on hash-map
+  iteration order.
 - **Runner-up:** `query_top_k(&query, &cfg, k)` returns up to `k` matching
   references, best first; `query` is its first entry. Comparing the first two
   scores tells a clear answer from a close call, such as two masters of one
   recording.
-- **A growing catalog hides nothing:** how many references share a hash does not
+- **A growing catalog hides little:** how many references share a hash does not
   decide whether it is stored. A query reads the postings of its least common
   hashes first and stops at a limit, for each of its hashes 64 on average with
   `WangIndex` and 32 with `PanakoIndex`, and 16 384 in any case. Scores count only
   the hashes that were looked up. In a simulation with 143 recordings the limit
   cost nothing among 4 000 one-minute tracks, apart from two points in heavy noise,
-  and up to six points among 14 000.
-- **Index vs matcher parity:** `PanakoIndex` gives exactly what `match_one`
-  does. For Wang and Haitsma, scores and prominence can differ marginally; the
-  thresholds are the same.
+  and up to six points among 14 000. Two cases are beyond it: a recording that is
+  enrolled about a thousand times or more, all of whose hashes are then common
+  (query before you insert, so that it is in the catalog once), and with
+  `HaitsmaIndex` a clip that shares a frame or two with more than 4 096 references
+  and no more than that with its own.
+- **Index vs matcher parity:** until a query meets that limit, `WangIndex` and
+  `PanakoIndex` give exactly what `match_one` does; past it, scores and votes
+  count fewer hashes. `HaitsmaIndex` scores an alignment as the matcher does but
+  looks at fewer of them. The thresholds are the same.
 - **Query time** grows with the catalog until the query reaches that limit. For a
   10 s clip, `WangIndex` takes about 0.08 ms and `PanakoIndex` 0.15 ms among 143
   one-minute recordings, and 0.32 and 0.21 ms among 4 000 synthetic tracks of 30 s
@@ -1423,9 +1439,9 @@ Each classical fingerprinter has a streaming sibling:
 
 | Streaming           | `Frame`      | `latency_ms()` | Carry bound                    | `ZeroAllocStreaming` |
 | ------------------- | ------------ | -------------- | ------------------------------ | -------------------- |
-| `StreamingWang`     | `WangHash`   | 2 256          | `< n_fft + max_push` samples   | yes |
-| `StreamingPanako`   | `PanakoHash` | 2 784          | same                           | yes |
-| `StreamingHaitsma`  | `u32`        | 409            | one frame of band energies     | yes |
+| `StreamingWang`     | `WangHash`   | 2 384          | `< n_fft + 1 024` samples      | yes |
+| `StreamingPanako`   | `PanakoHash` | 2 912          | same                           | yes |
+| `StreamingHaitsma`  | `u32`        | 410            | one frame of band energies     | yes |
 
 Each streaming variant exposes `config() -> &XConfig`, `reset()` (clear all
 state — start a fresh stream).
@@ -1523,12 +1539,12 @@ pushes + flush asserting zero allocations).
 ### Why the latency differs
 
 - **Haitsma** needs only the current and previous spectrogram frame →
-  bounded by `n_fft / sr` plus one hop.
+  bounded by `n_fft / sr`.
 - **Wang / Panako** must wait for the peak-picker's ±15-frame lookahead
   *and* one full second of peaks to settle the per-second adaptive
   threshold, *and* the target zone (63 / 96 frames) before an anchor's
-  hashes are final. `latency_ms()` is the sum: `(zone + neighbourhood + 1
-  second)` for Wang ≈ 2 256 ms.
+  hashes are final. `latency_ms()` is the sum of these and of one FFT frame,
+  2 384 ms for Wang and 2 912 ms for Panako with their defaults.
 
 ### Push-after-flush: contract and bounds
 
@@ -1536,8 +1552,8 @@ A mid-stream `flush` is an early end-of-stream signal: it finalises the
 current 1-second bucket with whatever peaks it has. Continuation audio
 appends cleanly (no duplicate hashes — the stream tracks which rows have
 been emitted), but a bucket split across a flush can emit slightly more
-anchors than an uninterrupted run would. For offline equivalence, flush only
-at the true end of stream.
+anchors than an uninterrupted run would. At the true end of the stream call
+`flush_complete`, which alone gives what offline extraction does.
 
 ### Bit-exact equivalence (offline vs streaming)
 
@@ -1546,9 +1562,15 @@ use audiofp::classical::{StreamingWang, Wang};
 use audiofp::{Fingerprinter, SampleRate, StreamingFingerprinter};
 
 fn main() {
-    // Any 8 kHz mono buffer ≥ 2 s. Silence exercises the API path; real
-    // audio exercises the hashes.
-    let whole_song: Vec<f32> = vec![0.0; 16_000];
+    // Any 8 kHz mono buffer ≥ 2 s. This one ends part-way through a second, and
+    // has notes that change eight times in one.
+    let whole_song: Vec<f32> = (0..18_000u32)
+        .map(|i| {
+            let note = (i / 1_000).wrapping_mul(2_654_435_761) >> 24;
+            let freq = 300.0 + 8.0 * note as f32;
+            (std::f32::consts::TAU * freq * i as f32 / 8_000.0).sin() * 0.5
+        })
+        .collect();
 
     let offline = Wang::default()
         .extract(&whole_song, SampleRate::HZ_8000)
@@ -1559,9 +1581,10 @@ fn main() {
     for chunk in whole_song.chunks(1024) {
         online.extend(streaming.push(chunk).unwrap().into_iter().map(|(_, h)| h));
     }
-    online.extend(streaming.flush().unwrap().into_iter().map(|(_, h)| h));
+    online.extend(streaming.flush_complete().unwrap().into_iter().map(|(_, h)| h));
 
     let mut a = offline.hashes;
+    assert!(!a.is_empty());
     let mut b = online;
     a.sort_unstable_by_key(|h| (h.t_anchor, h.hash));
     b.sort_unstable_by_key(|h| (h.t_anchor, h.hash));
@@ -1571,12 +1594,12 @@ fn main() {
 
 ### Streaming error semantics
 
-- Classical streams never error on finite input. Non-finite samples (NaN /
-  ±Inf) are **sanitised to 0.0** on `push` (streaming must not crash an
-  audio callback); offline `extract` rejects them with `NonFiniteSample`
-  instead. Callers who want offline-grade validation on a stream use
-  **`push_strict`**: same fail-fast contract as `extract` — pre-scans and
-  returns `NonFiniteSample { index }` (identical index) instead of zeroing.
+- Classical streams never error. Samples that are NaN or infinite, or beyond
+  1e16, are **sanitised to 0.0** on `push` (streaming must not crash an
+  audio callback); offline `extract` rejects them with `NonFiniteSample` or
+  `SampleOutOfRange` instead. Callers who want offline-grade validation on a
+  stream use **`push_strict`**: same fail-fast contract as `extract` —
+  pre-scans and returns the same error with the same index instead of zeroing.
   Defaulted trait method, free for every impl; realtime callbacks keep
   using infallible `push`.
 - A single `push` larger than `max_push_samples` is **truncated** — excess
@@ -1709,9 +1732,12 @@ fn main() -> audiofp::Result<()> {
 
 | API | Notes |
 | --- | --- |
-| `cache_to_file(&fp, &path)` | any of the 3 classical fingerprints; overwrites; parent dirs not created |
-| `load_from_cache::<T>(&path)` | `Io` on read failure, `Deserialize` on corrupt blob |
+| `cache_to_file(&fp, &path)` | any of the 3 classical fingerprints; overwrites in place; parent dirs not created |
+| `cache_to_file_atomic(&fp, &path)` | the same through a temporary file and a rename: a reader sees the old file or the new one, and a failed write keeps the old one. Use it where files are read while others are written |
+| `load_from_cache::<T>(&path)` | `Io` on read failure, `Deserialize` on a corrupt file; symbolic links and files over `MAX_CACHE_FILE_BYTES` (256 MiB) are refused |
 | `load_all_cached(&dir)` | all `*.afp` (non-recursive, path-sorted); `CachedFingerprint` enum per file — mixed-algorithm dirs work; fails on the first bad file (error names it) |
+| `load_all_cached_limited(&dir, limits)` | the same with a cap on the number of files and on their total size |
+| `iter_cached(&dir, limits)` | one file at a time; goes on after a bad one, so the caller can skip it |
 
 End-to-end demo: `cargo run --example cache_workflow --features rayon -- <dir>`.
 
@@ -1831,9 +1857,10 @@ Whatever symphonia provides for the enabled features:
 | `std-adpcm`  | ADPCM                                   | —                   |
 | `std-alac`   | ALAC (in MP4/M4A)                       | `.m4a`              |
 
-Each `std-<codec>` feature pulls its companion decoders — e.g. `std-mp4`
-without the AAC codec could demux M4A but not decode it, so both are
-enabled together.
+Where a format has one usual codec the feature pulls both — e.g. `std-mp4`
+without the AAC codec could demux M4A but not decode it, and `std-adpcm` comes
+with the WAV reader. Matroska can hold anything, so `std-mkv` is the reader
+alone: add the feature of the codec inside, such as `std-flac` or `std-ogg`.
 
 ### Error handling
 
@@ -1964,7 +1991,8 @@ embedded string is `payload bytes ++ CRC-32`; `ClassicalResult::payload` is
 is not a detection threshold. `ClassicalResult::alignment` (0 to 1) says how
 clearly the clip lines up with a marked one, measured before any bit is decoded:
 require a minimum as well if you scan so many streams that the 2^-32 chance of
-an accidental CRC match counts. Non-finite PCM fails with `NonFiniteSample`,
+an accidental CRC match counts. (That rules out unmarked audio. QIM audio marked
+with another key can line up just as well.) Non-finite PCM fails with `NonFiniteSample`,
 and a sample beyond 1e30 with `SampleOutOfRange`;
 input too short for the framed payload fails with `AudioTooShort`. Time-scale
 modification and pitch shift are outside the contract — the measured attack
@@ -1979,6 +2007,12 @@ once (2048 samples for QIM; `(8 * payload_len + 31) * 512` for LogHost, 3.04 s
 for 8 bytes), but that is not a usable length: LogHost recovered 0 of 30 clean
 round trips at 3.04 s. Size inputs with `ClassicalConfig::min_samples()` —
 67,584 samples (4.2 s) for QIM, 245,760 (15.4 s) for an 8-byte LogHost payload.
+For LogHost payloads of more than about 16 bytes, use twice that length.
+
+**Sound.** Either mark changes the audio measurably: over 37 recordings the
+median signal-to-noise ratio was 15.6 dB with QIM and 18.8 dB with LogHost, and
+peaks rose by up to 1.5 dB. Leave that much headroom, or clamp the result to
+±1.0. Listen to your own material before you rely on a mark being inaudible.
 
 **What the detector will not guess.** A bit with no evidence, or an exact tie,
 is an erasure and the result is `payload: None`: digital silence, a constant
@@ -1989,12 +2023,15 @@ bits is never a payload. The one payload that frames to such a string,
 `[0xFF; 4]`, is rejected by `ClassicalEmbedder::try_new` with `Config` instead
 of being embedded and never found.
 
-**Limits.** QIM follows a constant or slowly changing gain of any size (including
-the 3 dB steps that swap every bit), starts at any sample (`sync_offset` is the
-sample offset of the first block, `0..2048`), and tolerates mostly silent hosts.
+**Limits.** QIM follows a constant gain of any size (including the 3 dB steps
+that swap every bit) and one that changes by up to about 2 dB per second, starts
+at any sample (`sync_offset` is the sample offset of the first block,
+`0..2048`), and tolerates pauses and mostly silent hosts.
 It does not follow equalisation or a level that jumps part-way through, and
 lossy codecs and noise cost recovery. LogHost is level-invariant but still
-misses some clean round trips on real audio. These rates were measured on ten
+misses some clean round trips on real audio, and more of them in a clip cut
+anywhere but at a multiple of 512 samples; its detection time grows with the
+square of the payload length. These rates were measured on ten
 tracks that the detector's parameters were also tuned on (see `CHANGELOG.md`).
 `Debug` on the embedder and detector redacts the key and payload.
 
@@ -2104,8 +2141,8 @@ fn main() {
   `Result<Self, AfpError::Config>`.
 - Window application, power, and magnitude kernels are 8-lane SIMD
   (`wide::f32x8`) with scalar tails.
-- The deprecated `magnitude()` (per-frame `Vec<Vec<f32>>`) remains for
-  compatibility; prefer `magnitude_flat`.
+- `magnitude()`, which gave one `Vec` for each frame, is gone since 0.5.0; use
+  `magnitude_flat`.
 
 ### `dsp::mel` — sparse mel filterbank
 
@@ -2342,8 +2379,8 @@ fn enroll_batch(paths: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>> {
 
 For process-level parallelism enable the `rayon` feature and use
 `audiofp::fingerprint_batch_parallel`, which fingerprints many buffers
-across cores (it parallelises extraction only — matching stays sequential
-by design; use the indexes for large 1:N). It takes every buffer up front. For
+across cores. `par_match_best` and `par_match_ranked` do the same for 1:N
+matching, though for a large catalog an index is faster still. It takes every buffer up front. For
 a directory of files use `fingerprint_batch_parallel_with`, which decodes each
 file on the worker that fingerprints it and keeps one buffer per thread:
 
@@ -2464,7 +2501,7 @@ pub enum AfpError {
     UnsupportedSampleRate(u32),
     UnsupportedChannels(u16),
     NonFiniteSample { index: usize },   // first offending sample's index
-    SampleOutOfRange { index: usize },  // watermark only: |sample| > 1e30
+    SampleOutOfRange { index: usize },  // |sample| > 1e16, watermark: > 1e30
     InputTooLarge { limit: usize, provided: usize },
     Config(String),
     Deserialize(String),
