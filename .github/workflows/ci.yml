@@ -229,7 +229,9 @@ jobs:
       - name: stage hashes (resampler, STFT, mel)
         run: cargo test --test cross_platform_determinism
       - name: DSP, calibration and the classical watermark
-        run: cargo test --lib --features classical-watermark -- dsp:: matching::calibration watermark
+        # A block, because of the colons.
+        run: |
+          cargo test --lib --features classical-watermark -- dsp:: matching::calibration watermark
       - name: fingerprint goldens
         run: cargo test --features all-codecs --test regression --test real_audio_golden
 
