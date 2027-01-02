@@ -36,7 +36,7 @@ struct PanakoHashInput {
 
 #[derive(Arbitrary, Debug)]
 struct Input {
-    /// Which deserializer(s) to exercise with the raw bytes.
+    /// Algorithm id for the raw bytes, modulo 6.
     variant: u8,
     /// Raw bytes for the untrusted-parse path.
     raw: Vec<u8>,
@@ -70,6 +70,19 @@ fuzz_target!(|data: &[u8]| {
     let _ = PanakoFingerprint::from_bytes(&input.raw);
     let _ = HaitsmaFingerprint::from_bytes(&input.raw);
     let _ = FingerprintEnvelope::peek(&input.raw);
+    // The same bytes behind a magic number and version that are right. Random
+    // bytes never have them, so nothing beyond those two checks would run.
+    let mut blob = b"AUDIOFP\0\x01".to_vec();
+    blob.push(input.variant % 6);
+    blob.extend_from_slice(&input.raw);
+    let _ = WangFingerprint::from_bytes(&blob);
+    let _ = PanakoFingerprint::from_bytes(&blob);
+    let _ = HaitsmaFingerprint::from_bytes(&blob);
+    if let Ok(envelope) = FingerprintEnvelope::peek(&blob)
+        && let Ok(parsed) = audiofp::cache::CachedFingerprint::from_blob(&blob)
+    {
+        assert_eq!(parsed.envelope(), envelope);
+    }
 
     // --- Property 2: valid fingerprints roundtrip exactly. ---
     let fps = valid_fps(input.fps);
@@ -129,7 +142,6 @@ fuzz_target!(|data: &[u8]| {
     // Cross-algorithm rejection: a Wang blob must not parse as Panako/Haitsma
     // (algorithm-id mismatch), and vice versa. Only check when non-empty so
     // the header is the distinguishing factor regardless of payload.
-    let _ = input.variant; // variant reserved for future targeted paths
     if !wang.hashes.is_empty() {
         assert!(PanakoFingerprint::from_bytes(&wang_bytes).is_err());
         assert!(HaitsmaFingerprint::from_bytes(&wang_bytes).is_err());

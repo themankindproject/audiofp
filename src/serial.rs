@@ -52,14 +52,29 @@ pub(crate) const ALG_WANG: u8 = 0;
 pub(crate) const ALG_PANAKO: u8 = 3;
 pub(crate) const ALG_HAITSMA: u8 = 4;
 
-/// The single algorithm table: wire id to `(name, expected sample rate in Hz)`.
-const fn alg_info(alg_id: u8) -> Option<(&'static str, u32)> {
-    match alg_id {
-        ALG_WANG => Some(("wang-v1", 8_000)),
-        ALG_PANAKO => Some(("panako-v3", 8_000)),
-        ALG_HAITSMA => Some(("haitsma-v2", 5_000)),
-        _ => None,
-    }
+/// What the format needs to know of an algorithm.
+struct AlgInfo {
+    name: &'static str,
+    /// Expected sample rate in Hz.
+    sample_rate: u32,
+    /// Bytes that one hash or frame takes in the payload.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    value_bytes: usize,
+}
+
+/// The single algorithm table, by wire id.
+const fn alg_info(alg_id: u8) -> Option<AlgInfo> {
+    let (name, sample_rate, value_bytes) = match alg_id {
+        ALG_WANG => ("wang-v1", 8_000, size_of::<WangHash>()),
+        ALG_PANAKO => ("panako-v3", 8_000, size_of::<PanakoHash>()),
+        ALG_HAITSMA => ("haitsma-v2", 5_000, size_of::<u32>()),
+        _ => return None,
+    };
+    Some(AlgInfo {
+        name,
+        sample_rate,
+        value_bytes,
+    })
 }
 
 /// The name of an algorithm that earlier releases wrote and this one no longer
@@ -145,17 +160,10 @@ impl FingerprintEnvelope {
     /// callers can dispatch on it without re-matching the name string.
     pub(crate) fn peek_with_id(bytes: &[u8]) -> Result<(u8, Self)> {
         let (alg_id, hash_count, fps) = read_header(bytes, None)?;
-        let (algorithm, sample_rate) = alg_info(alg_id).ok_or_else(|| unknown_algorithm(alg_id))?;
-        Ok((
-            alg_id,
-            FingerprintEnvelope {
-                algorithm,
-                crate_version: crate::VERSION,
-                sample_rate,
-                frames_per_sec: fps,
-                hash_count: hash_count as usize,
-            },
-        ))
+        if alg_info(alg_id).is_none() {
+            return Err(unknown_algorithm(alg_id));
+        }
+        Ok((alg_id, envelope(alg_id, fps, hash_count as usize)))
     }
 }
 
@@ -198,11 +206,12 @@ fn read_header(bytes: &[u8], expected_alg: Option<u8>) -> Result<(u8, u32, f32)>
     if let Some(expected) = expected_alg
         && alg_id != expected
     {
-        if retired_name(alg_id).is_some() {
+        let (Some(found), Some(wanted)) = (alg_info(alg_id), alg_info(expected)) else {
             return Err(unknown_algorithm(alg_id));
-        }
+        };
         return Err(AfpError::Deserialize(format!(
-            "algorithm mismatch: blob has id {alg_id}, expected {expected}"
+            "algorithm mismatch: blob holds {}, expected {}",
+            found.name, wanted.name
         )));
     }
     let hash_count = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
@@ -217,6 +226,34 @@ fn read_header(bytes: &[u8], expected_alg: Option<u8>) -> Result<(u8, u32, f32)>
         )));
     }
     Ok((alg_id, hash_count, fps))
+}
+
+/// Check a blob that is a whole file: a header that can be read, and a payload
+/// of exactly the length it declares.
+///
+/// `from_bytes` lets more bytes follow the payload. No release has written a
+/// file like that, so in a file they mean that the count is damaged, and the
+/// fingerprint would come back without the hashes beyond it.
+///
+/// A blob that is not one of ours is left to the type that made it.
+#[cfg(feature = "std")]
+pub(crate) fn check_whole_file(bytes: &[u8]) -> Result<()> {
+    if bytes.len() < HEADER_SIZE || bytes[..8] != MAGIC {
+        return Ok(());
+    }
+    let Some(info) = alg_info(bytes[9]) else {
+        return Ok(());
+    };
+    let (_, hash_count, _) = read_header(bytes, None)?;
+    let payload = bytes.len() - HEADER_SIZE;
+    if (hash_count as usize).checked_mul(info.value_bytes) != Some(payload) {
+        return Err(AfpError::Deserialize(format!(
+            "damaged file: the header declares {hash_count} hashes of {} bytes, \
+             but {payload} bytes follow it",
+            info.value_bytes
+        )));
+    }
+    Ok(())
 }
 
 /// Read little-endian `u32` words into a `Vec<T>`, where `T` is plain
@@ -297,12 +334,11 @@ fn read_payload<T: bytemuck::Pod>(bytes: &[u8], alg_id: u8, kind: &str) -> Resul
 
 /// Build a metadata envelope for a known algorithm id from the shared table.
 fn envelope(alg_id: u8, fps: f32, hash_count: usize) -> FingerprintEnvelope {
-    let (algorithm, sample_rate) =
-        alg_info(alg_id).expect("envelope() is only called with a known algorithm id");
+    let info = alg_info(alg_id).expect("envelope() is only called with a known algorithm id");
     FingerprintEnvelope {
-        algorithm,
+        algorithm: info.name,
         crate_version: crate::VERSION,
-        sample_rate,
+        sample_rate: info.sample_rate,
         frames_per_sec: fps,
         hash_count,
     }
@@ -577,6 +613,41 @@ mod tests {
         };
         let bytes = fp.to_bytes();
         assert_eq!(bytes.len(), HEADER_SIZE);
+    }
+
+    #[test]
+    fn every_other_version_is_rejected() {
+        let mut bytes = WangFingerprint {
+            hashes: vec![],
+            frames_per_sec: 62.5,
+        }
+        .to_bytes();
+        for version in (0..=u8::MAX).filter(|&version| version != FORMAT_VERSION) {
+            bytes[8] = version;
+            assert!(WangFingerprint::from_bytes(&bytes).is_err(), "{version}");
+            assert!(FingerprintEnvelope::peek(&bytes).is_err(), "{version}");
+        }
+    }
+
+    #[test]
+    fn a_payload_that_is_cut_short_is_rejected_whatever_its_count() {
+        for hashes in [1_usize, 2, 1_001, 5_000] {
+            let whole = WangFingerprint {
+                hashes: vec![
+                    WangHash {
+                        hash: 7,
+                        t_anchor: 9
+                    };
+                    hashes
+                ],
+                frames_per_sec: 62.5,
+            }
+            .to_bytes();
+            for length in [HEADER_SIZE, whole.len() - 8, whole.len() - 1] {
+                let error = WangFingerprint::from_bytes(&whole[..length]).unwrap_err();
+                assert!(error.to_string().contains("too short"), "{error}");
+            }
+        }
     }
 
     #[test]

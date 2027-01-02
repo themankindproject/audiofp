@@ -39,12 +39,10 @@ use crate::classical::{HaitsmaFingerprint, PanakoFingerprint, WangFingerprint};
 use crate::serial::{ALG_HAITSMA, ALG_PANAKO, ALG_WANG};
 use crate::{AfpError, Result};
 
-static ATOMIC_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Default cap on the size of a `.afp` file that will be read.
 ///
-/// The v1 blob is ~8 bytes per Wang/Panako hash and 4 bytes per Haitsma
-/// frame, so 256 MiB is far beyond any realistic fingerprint (tens of
+/// The v1 blob takes 8 bytes per Wang hash, 12 per Panako hash and 4 per
+/// Haitsma frame, so 256 MiB is far beyond any realistic fingerprint (tens of
 /// millions of hashes). The cap exists because [`load_from_cache`] and
 /// [`load_all_cached`] accept caller-supplied paths — without it a
 /// corrupt or adversarial file (including a symlink to `/dev/zero`) makes
@@ -199,7 +197,12 @@ fn open_cache_file_for_read(path: &Path) -> Result<File> {
             .read(true)
             .custom_flags(flags)
             .open(path)
-            .map_err(|e| AfpError::io_with_path(path, e))
+            .map_err(|e| match e.raw_os_error() {
+                // What `O_NOFOLLOW` makes of a link. The system's own words
+                // for it are "too many levels of symbolic links".
+                Some(libc::ELOOP) => not_regular_file(path, "symbolic links are not followed"),
+                _ => AfpError::io_with_path(path, e),
+            })
     }
     #[cfg(windows)]
     {
@@ -230,10 +233,7 @@ fn open_cache_file_for_read(path: &Path) -> Result<File> {
             return Err(not_regular_file(path, "not a regular file (symlink)"));
         }
         if !meta.is_file() {
-            return Err(not_regular_file(
-                path,
-                "not a regular file (FIFO or device)",
-            ));
+            return Err(not_regular_file(path, "not a regular file"));
         }
         OpenOptions::new()
             .read(true)
@@ -301,7 +301,7 @@ fn read_handle_with_limit(
         return Err(not_regular_file(path, "not a regular file (symlink)").into());
     }
     if !file_type.is_file() {
-        return Err(not_regular_file(path, "not a regular file (FIFO or device)").into());
+        return Err(not_regular_file(path, "not a regular file").into());
     }
     if meta.len() > cap {
         return Err(ReadError::TooLarge(meta.len()));
@@ -349,13 +349,45 @@ fn read_cache_file(path: &Path) -> Result<Vec<u8>> {
 /// Write a fingerprint to a `.afp` cache file (the v1 blob).
 ///
 /// Parent directories are **not** created (caller's job) — matching the
-/// std-lib `fs::write` contract. Overwrites any existing file.
+/// std-lib `fs::write` contract. Overwrites any existing file, through a
+/// symbolic link if `path` is one, although [`load_from_cache`] then refuses it.
+///
+/// The file is written in place. Until that is done, a reader can get a mix of
+/// the old and the new fingerprint, and if the disk fills up or the process
+/// dies, a truncated file is left in place of the old one. Use
+/// [`cache_to_file_atomic`] where either matters.
 ///
 /// # Errors
 ///
-/// `AfpError::Io` with the path attached on any filesystem failure.
+/// - `AfpError::Io` with the path attached on any filesystem failure, or of
+///   kind [`FileTooLarge`](std::io::ErrorKind::FileTooLarge) if the file would
+///   exceed [`MAX_CACHE_FILE_BYTES`].
+/// - `AfpError::Deserialize` if the fingerprint could not be loaded again,
+///   because its frame rate is not a positive number.
+///
+/// After either of the last two, `path` is as it was.
 pub fn cache_to_file<T: CacheableFingerprint>(fp: &T, path: &Path) -> Result<()> {
-    fs::write(path, fp.to_cache_bytes()).map_err(|e| AfpError::io_with_path(path, e))
+    let bytes = readable_bytes(fp, path)?;
+    fs::write(path, bytes).map_err(|e| AfpError::io_with_path(path, e))
+}
+
+/// The blob of `fp`, unless loading it again would fail: a file nothing can
+/// read must not take the place of a good one.
+fn readable_bytes<T: CacheableFingerprint>(fp: &T, path: &Path) -> Result<Vec<u8>> {
+    let bytes = fp.to_cache_bytes();
+    if bytes.len() as u64 > MAX_CACHE_FILE_BYTES {
+        return Err(ReadError::TooLarge(bytes.len() as u64).for_file(path));
+    }
+    crate::serial::check_whole_file(&bytes).map_err(|e| in_file(path, e))?;
+    Ok(bytes)
+}
+
+/// Names the file in an error about its contents.
+fn in_file(path: &Path, error: AfpError) -> AfpError {
+    match error {
+        AfpError::Deserialize(msg) => AfpError::Deserialize(format!("{}: {msg}", path.display())),
+        other => other,
+    }
 }
 
 /// RAII guard: removes the temp file on drop unless disarmed after a
@@ -384,8 +416,11 @@ impl Drop for AtomicTempGuard {
 /// the process default.
 ///
 /// On failure the previous file at `path` (if any) is preserved. The
-/// temporary file is removed when possible. Parent directories are **not**
-/// created (caller's job), matching [`cache_to_file`].
+/// temporary file, `.audiofp-<16 hex digits>.tmp`, is removed when possible; a
+/// process that is killed leaves it behind, and nothing reads it. Parent
+/// directories are **not** created (caller's job), matching
+/// [`cache_to_file`]. If `path` is a symbolic link, the file takes the place
+/// of the link.
 ///
 /// Durability: the temp file is `fsync`ed before `rename`. Parent-directory
 /// `fsync` is **not** performed — on Windows (and some network filesystems)
@@ -396,34 +431,46 @@ impl Drop for AtomicTempGuard {
 ///
 /// # Errors
 ///
-/// `AfpError::Io` with the path attached on any filesystem failure.
+/// As for [`cache_to_file`].
 pub fn cache_to_file_atomic<T: CacheableFingerprint>(fp: &T, path: &Path) -> Result<()> {
-    let base = ATOMIC_TEMP_COUNTER.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
-    cache_to_file_atomic_at(fp, path, base)
+    cache_to_file_atomic_named(fp, path, random_u64)
 }
 
-fn cache_to_file_atomic_at<T: CacheableFingerprint>(fp: &T, path: &Path, base: u64) -> Result<()> {
-    let bytes = fp.to_cache_bytes();
+/// A number no other process is likely to draw: the keys of `RandomState`
+/// come from the operating system. The process id would not do, since every
+/// container has a process 1, and some platforms have none and panic.
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::hash::RandomState::new().build_hasher().finish()
+}
+
+fn cache_to_file_atomic_named<T: CacheableFingerprint>(
+    fp: &T,
+    path: &Path,
+    mut unique: impl FnMut() -> u64,
+) -> Result<()> {
+    let bytes = readable_bytes(fp, path)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_name()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_else(|| "cache".into());
+    #[cfg(unix)]
+    let existing = fs::metadata(path).ok().map(|meta| meta.permissions());
 
     let mut temp_path = PathBuf::new();
     let mut file = None;
-    for attempt in 0..8u64 {
-        let candidate = parent.join(format!(
-            ".{}.afp.tmp.{}_{}",
-            stem,
-            std::process::id(),
-            base.wrapping_add(attempt),
-        ));
+    for _ in 0..8 {
+        // Without the name of the target, which may be as long as a name can
+        // be already.
+        let candidate = parent.join(format!(".audiofp-{:016x}.tmp", unique()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
+        // Nobody else may open the file before it has the mode of the one it
+        // replaces, which may be private.
+        #[cfg(unix)]
+        if existing.is_some() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
         match options.open(&candidate) {
             Ok(f) => {
                 temp_path = candidate;
@@ -431,7 +478,7 @@ fn cache_to_file_atomic_at<T: CacheableFingerprint>(fp: &T, path: &Path, base: u
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(AfpError::io_with_path(&candidate, e)),
+            Err(e) => return Err(AfpError::io_with_path(path, e)),
         }
     }
     let mut file = file.ok_or_else(|| {
@@ -451,15 +498,19 @@ fn cache_to_file_atomic_at<T: CacheableFingerprint>(fp: &T, path: &Path, base: u
     // applied). A fixed 0600 here made every atomically written cache
     // unreadable to group / other readers.
     #[cfg(unix)]
-    if let Ok(existing) = fs::metadata(path) {
-        file.set_permissions(existing.permissions())
-            .map_err(|e| AfpError::io_with_path(&temp_path, e))?;
+    if let Some(existing) = existing
+        // File systems without modes give every file the same, and may refuse
+        // to change it.
+        && file.metadata().ok().map(|meta| meta.permissions()) != Some(existing.clone())
+    {
+        file.set_permissions(existing)
+            .map_err(|e| AfpError::io_with_path(path, e))?;
     }
 
     file.write_all(&bytes)
-        .map_err(|e| AfpError::io_with_path(&temp_path, e))?;
+        .map_err(|e| AfpError::io_with_path(path, e))?;
     file.sync_all()
-        .map_err(|e| AfpError::io_with_path(&temp_path, e))?;
+        .map_err(|e| AfpError::io_with_path(path, e))?;
     drop(file);
 
     match fs::rename(&temp_path, path) {
@@ -481,10 +532,14 @@ fn cache_to_file_atomic_at<T: CacheableFingerprint>(fp: &T, path: &Path, base: u
 /// - `AfpError::Io` if the file cannot be read, is not a regular file, or
 ///   exceeds [`MAX_CACHE_FILE_BYTES`] (kind
 ///   [`FileTooLarge`](std::io::ErrorKind::FileTooLarge)).
-/// - `AfpError::Deserialize` if the contents are not a valid v1 blob for `T`.
+/// - `AfpError::Deserialize`, naming the file, if the contents are not a valid
+///   v1 blob for `T`, or if more or fewer hashes follow the header than it
+///   declares.
 pub fn load_from_cache<T: CacheableFingerprint>(path: &Path) -> Result<T> {
     let bytes = read_cache_file(path)?;
     T::from_cache_bytes(&bytes)
+        .and_then(|fp| crate::serial::check_whole_file(&bytes).map(|()| fp))
+        .map_err(|e| in_file(path, e))
 }
 
 /// Load every `*.afp` file in a directory (non-recursive).
@@ -500,13 +555,13 @@ pub fn load_from_cache<T: CacheableFingerprint>(path: &Path) -> Result<T> {
 ///
 /// **Fails on the first invalid `.afp` file** (error carries the path via
 /// [`AfpError::Io`] or a `Deserialize` message naming it) — bulk ingest
-/// must not silently drop catalog entries. To skip bad files, iterate
-/// `fs::read_dir` and call [`load_from_cache`] per entry yourself.
+/// must not silently drop catalog entries. To skip bad files, use
+/// [`iter_cached`], which goes on after an error.
 ///
 /// # Errors
 ///
-/// `AfpError::Io` if the directory cannot be read or any `.afp` file
-/// fails to load/parse.
+/// `AfpError::Io` if the directory or an `.afp` file cannot be read, and
+/// `AfpError::Deserialize` if the contents of one are wrong.
 pub fn load_all_cached(dir: &Path) -> Result<Vec<(PathBuf, CachedFingerprint)>> {
     load_all_cached_limited(dir, CacheLoadLimits::default())
 }
@@ -517,7 +572,8 @@ pub fn load_all_cached(dir: &Path) -> Result<Vec<(PathBuf, CachedFingerprint)>> 
 /// # Errors
 ///
 /// Same as [`load_all_cached`], plus [`AfpError::InputTooLarge`] when an
-/// aggregate limit is exceeded (the error message names the limit).
+/// aggregate limit is exceeded. Its numbers are files for `max_files` and bytes
+/// for `max_total_bytes`.
 pub fn load_all_cached_limited(
     dir: &Path,
     limits: CacheLoadLimits,
@@ -551,17 +607,19 @@ pub fn iter_cached(dir: &Path, limits: CacheLoadLimits) -> Result<CacheDirIter> 
     let mut afp_count = 0usize;
     for entry in entries {
         let entry = entry.map_err(|e| AfpError::io_with_path(dir.to_path_buf(), e))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|e| AfpError::io_with_path(entry.path(), e))?;
-        if !file_type.is_file() {
-            continue;
-        }
         let path = entry.path();
         let is_afp = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case(AFP_EXT));
-        if is_afp {
+        // The name first: asking for the type can fail, for example for a
+        // temporary file that is gone by now.
+        if !is_afp {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|e| AfpError::io_with_path(&path, e))?;
+        if file_type.is_file() {
             afp_count += 1;
             match limits.max_files {
                 // Keep the `max_files` smallest paths (a bounded max-heap),
@@ -699,12 +757,10 @@ impl Iterator for CacheDirIter {
                 return Some(Err(e.for_file(&path)));
             }
         };
-        let fp = match CachedFingerprint::from_blob(&bytes).map_err(|e| match e {
-            AfpError::Deserialize(msg) => {
-                AfpError::Deserialize(format!("{}: {msg}", path.display()))
-            }
-            other => other,
-        }) {
+        let fp = match CachedFingerprint::from_blob(&bytes)
+            .and_then(|fp| crate::serial::check_whole_file(&bytes).map(|()| fp))
+            .map_err(|e| in_file(&path, e))
+        {
             Ok(fp) => fp,
             Err(e) => return Some(Err(e)),
         };
@@ -1227,12 +1283,182 @@ mod tests {
         let dir = TempDir::new("atomic_mode");
         let path = dir.0.join("a.afp");
         cache_to_file(&one_hash_fp(1), &path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        cache_to_file_atomic(&one_hash_fp(2), &path).unwrap();
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
-        let loaded: WangFingerprint = load_from_cache(&path).unwrap();
-        assert_eq!(loaded.hashes.len(), 2);
+        // None of these is what the usual umask gives a new file.
+        for mode in [0o600, 0o640, 0o440, 0o666] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            cache_to_file_atomic(&one_hash_fp(2), &path).unwrap();
+            let after = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(after, mode, "{after:o} instead of {mode:o}");
+            let loaded: WangFingerprint = load_from_cache(&path).unwrap();
+            assert_eq!(loaded.hashes.len(), 2);
+        }
+    }
+
+    /// The old file is replaced, not written over: whoever has it open reads
+    /// it to its end.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_leaves_an_open_reader_its_file() {
+        let dir = TempDir::new("atomic_reader");
+        let path = dir.0.join("a.afp");
+        cache_to_file(&one_hash_fp(1), &path).unwrap();
+        let mut reader = File::open(&path).unwrap();
+        cache_to_file_atomic(&one_hash_fp(3), &path).unwrap();
+        let mut old = Vec::new();
+        reader.read_to_end(&mut old).unwrap();
+        assert_eq!(old, one_hash_fp(1).to_bytes());
+        assert_eq!(fs::read(&path).unwrap(), one_hash_fp(3).to_bytes());
+    }
+
+    /// The temporary name must not depend on the process id, which is 1 in
+    /// every container, nor start over with the process: after eight crashes a
+    /// file could not be written any more.
+    #[test]
+    fn temporary_names_do_not_repeat() {
+        let names: std::collections::HashSet<u64> = (0..1_000).map(|_| random_u64()).collect();
+        assert_eq!(names.len(), 1_000);
+    }
+
+    /// A name as long as the file system allows, and one that is not UTF-8,
+    /// work for both writers.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atomic_write_takes_every_name_that_a_plain_write_takes() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = TempDir::new("atomic_names");
+        let mut invalid = vec![0xFF_u8; 200];
+        invalid.extend_from_slice(b".afp");
+        for name in [
+            std::ffi::OsString::from(format!("{}.afp", "n".repeat(251))),
+            std::ffi::OsString::from_vec(invalid),
+        ] {
+            let path = dir.0.join(name);
+            cache_to_file(&one_hash_fp(1), &path).unwrap();
+            cache_to_file_atomic(&one_hash_fp(2), &path).unwrap();
+            let loaded: WangFingerprint = load_from_cache(&path).unwrap();
+            assert_eq!(loaded.hashes.len(), 2);
+        }
+    }
+
+    /// Neither writer replaces a good file with one that cannot be loaded.
+    #[test]
+    fn a_fingerprint_that_cannot_be_loaded_is_not_written() {
+        let dir = TempDir::new("unreadable");
+        let path = dir.0.join("a.afp");
+        cache_to_file(&one_hash_fp(1), &path).unwrap();
+        for frames_per_sec in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            let bad = WangFingerprint {
+                frames_per_sec,
+                ..one_hash_fp(2)
+            };
+            for write in [cache_to_file, cache_to_file_atomic] {
+                let error = write(&bad, &path).unwrap_err();
+                assert!(matches!(error, AfpError::Deserialize(_)), "{error:?}");
+                assert!(error.to_string().contains("a.afp"), "{error}");
+                assert_eq!(fs::read(&path).unwrap(), one_hash_fp(1).to_bytes());
+            }
+        }
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1, "a file was left");
+    }
+
+    /// A damaged hash count made a file load with the hashes beyond it
+    /// missing, and nothing said so.
+    #[test]
+    fn a_file_with_more_hashes_than_declared_is_rejected() {
+        let dir = TempDir::new("short_count");
+        let path = dir.0.join("a.afp");
+        for count in [0_u32, 1, 9, 11, u32::MAX] {
+            let mut bytes = one_hash_fp(10).to_bytes();
+            bytes[10..14].copy_from_slice(&count.to_le_bytes());
+            fs::write(&path, &bytes).unwrap();
+            for error in [
+                load_from_cache::<WangFingerprint>(&path).unwrap_err(),
+                load_all_cached(&dir.0).unwrap_err(),
+            ] {
+                assert!(matches!(error, AfpError::Deserialize(_)), "{error:?}");
+                assert!(error.to_string().contains("a.afp"), "{error}");
+            }
+        }
+    }
+
+    /// A type of the caller's own may have its own format.
+    #[test]
+    fn a_foreign_format_is_left_to_its_type() {
+        #[derive(Debug)]
+        struct Foreign(Vec<u8>);
+        impl CacheableFingerprint for Foreign {
+            fn to_cache_bytes(&self) -> Vec<u8> {
+                self.0.clone()
+            }
+            fn from_cache_bytes(bytes: &[u8]) -> Result<Self> {
+                Ok(Self(bytes.to_vec()))
+            }
+        }
+        let dir = TempDir::new("foreign");
+        let path = dir.0.join("a.afp");
+        for bytes in [
+            &b""[..],
+            b"something else entirely",
+            b"AUDIOFP\0\x01\xC8 own",
+        ] {
+            cache_to_file_atomic(&Foreign(bytes.to_vec()), &path).unwrap();
+            assert_eq!(load_from_cache::<Foreign>(&path).unwrap().0, bytes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_is_not_followed() {
+        let dir = TempDir::new("link");
+        cache_to_file(&one_hash_fp(1), &dir.0.join("real.bin")).unwrap();
+        let link = dir.0.join("link.afp");
+        std::os::unix::fs::symlink("real.bin", &link).unwrap();
+        let error = load_from_cache::<WangFingerprint>(&link).unwrap_err();
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert!(load_all_cached(&dir.0).unwrap().is_empty());
+    }
+
+    /// Opening a FIFO for reading blocks until a writer comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_rejected_without_waiting_for_a_writer() {
+        let dir = TempDir::new("fifo");
+        let fifo = dir.0.join("pipe.afp");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|status| status.success()) {
+            return; // No `mkfifo` on this machine: nothing to test with.
+        }
+        let (sender, loaded) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(load_from_cache::<WangFingerprint>(&fifo)));
+        let result = loaded
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the load waits for a writer");
+        assert!(matches!(result, Err(AfpError::Io(_))), "{result:?}");
+    }
+
+    #[test]
+    fn the_extension_may_be_in_capitals() {
+        let dir = TempDir::new("capitals");
+        cache_to_file(&one_hash_fp(1), &dir.0.join("A.AFP")).unwrap();
+        cache_to_file(&one_hash_fp(1), &dir.0.join("b.afp.tmp")).unwrap();
+        assert_eq!(load_all_cached(&dir.0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_byte_budget_covers_all_files_together() {
+        let dir = TempDir::new("budget_sum");
+        for name in ["a", "b", "c", "d"] {
+            cache_to_file(&one_hash_fp(5), &dir.0.join(format!("{name}.afp"))).unwrap();
+        }
+        let one = one_hash_fp(5).to_bytes().len() as u64;
+        for (budget, fitting) in [(3 * one - 1, 2), (3 * one, 3), (4 * one, 4)] {
+            let limits = CacheLoadLimits::default().with_max_total_bytes(Some(budget));
+            let items: Vec<_> = iter_cached(&dir.0, limits).unwrap().collect();
+            let loaded = items.iter().filter(|item| item.is_ok()).count();
+            assert_eq!(loaded, fitting, "budget of {budget} bytes");
+            // One error, and nothing after it.
+            assert_eq!(items.len(), if fitting == 4 { 4 } else { fitting + 1 });
+        }
     }
 
     #[test]
@@ -1337,14 +1563,11 @@ mod tests {
         };
         let dir = TempDir::new("atomic_collision");
         let target = dir.0.join("keep.afp");
-        let stem = target.file_name().unwrap().to_string_lossy();
-        let base = 0;
-        let colliding = dir
-            .0
-            .join(format!(".{}.afp.tmp.{}_{}", stem, std::process::id(), base,));
+        let colliding = dir.0.join(format!(".audiofp-{:016x}.tmp", 0));
         std::fs::write(&colliding, b"unrelated stale temp").unwrap();
 
-        cache_to_file_atomic_at(&fp, &target, base).unwrap();
+        let mut n = 0..;
+        cache_to_file_atomic_named(&fp, &target, || n.next().unwrap()).unwrap();
         assert_eq!(
             std::fs::read(&colliding).unwrap(),
             b"unrelated stale temp",
@@ -1513,7 +1736,7 @@ mod tests {
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name())
-            .filter(|n| n.to_string_lossy().contains(".afp.tmp."))
+            .filter(|n| n.to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(
             leftovers.is_empty(),
@@ -1532,18 +1755,14 @@ mod tests {
         };
         let dir = TempDir::new("temp_exhaust");
         let target = dir.0.join("out.afp");
-        let stem = target.file_name().unwrap().to_string_lossy();
-        let attempt_base = 0_u64;
         for attempt in 0..8u64 {
-            let colliding = dir.0.join(format!(
-                ".{}.afp.tmp.{}_{}",
-                stem,
-                std::process::id(),
-                attempt_base.wrapping_add(attempt),
-            ));
+            let colliding = dir.0.join(format!(".audiofp-{attempt:016x}.tmp"));
             std::fs::write(&colliding, b"occupied").unwrap();
         }
-        let err = cache_to_file_atomic_at(&fp, &target, attempt_base).unwrap_err();
+        let err = {
+            let mut n = 0..;
+            cache_to_file_atomic_named(&fp, &target, || n.next().unwrap()).unwrap_err()
+        };
         assert!(
             err.to_string().contains("unique temporary cache file"),
             "expected temp allocation failure, got {err}"
