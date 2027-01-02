@@ -5,8 +5,8 @@
 //! place to tune vector width, rounding behaviour, and fallback paths.
 //!
 //! All functions are `#[inline]` and `no_std + alloc` compatible; the
-//! callers ([`super::stft`], [`super::mel`], [`super::resample`],
-//! [`crate::matching`]) call them directly.
+//! callers, such as [`super::stft`], [`super::mel`] and [`super::resample`],
+//! call them directly.
 //!
 //! # Cross-platform determinism
 //!

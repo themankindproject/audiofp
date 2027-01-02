@@ -12,10 +12,12 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::stft::MAX_N_FFT;
 use libm::{expf, log2f, logf, powf};
 
 /// Selects how hertz are mapped to the mel scale.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MelScale {
     /// HTK formula `mel = 2595 · log10(1 + hz/700)`. Single closed-form
     /// expression, slightly different from Slaney above 1 kHz.
@@ -27,9 +29,12 @@ pub enum MelScale {
     Slaney,
 }
 
+/// Most bands a [`MelFilterBank`] takes. Audio work uses tens to hundreds.
+const MAX_MELS: usize = 1 << 16;
+
 const SLANEY_F_SP: f32 = 200.0 / 3.0;
 const SLANEY_MIN_LOG_HZ: f32 = 1000.0;
-/// log(6.4) / 27 ≈ 0.068751965 — precomputed once instead of calling
+/// log(6.4) / 27 ≈ 0.0687517774 — precomputed once instead of calling
 /// `libm::logf` + division every time `hz_to_mel` / `mel_to_hz` is called.
 const SLANEY_LOGSTEP: f32 = 0.068_751_78_f32;
 const SLANEY_MIN_LOG_MEL: f32 = SLANEY_MIN_LOG_HZ / SLANEY_F_SP;
@@ -92,6 +97,10 @@ struct MelBand {
 /// report the configuration as built. The fields are private, so the filters
 /// can never go out of sync with the reported configuration; build a new
 /// filterbank to change it.
+///
+/// A band that holds no FFT bin is empty and always reads `log10(1e-10)`, which
+/// is −10. That is every band above `sr / 2`, so `fmax` should not exceed it, and
+/// with many bands and a short window also some of the narrow ones at the bottom.
 #[derive(Clone, Debug)]
 pub struct MelFilterBank {
     /// Number of mel bands (rows of the matrix).
@@ -113,10 +122,6 @@ pub struct MelFilterBank {
     /// hot-path representation; the dense matrix is reconstructed
     /// on-demand via the `matrix()` getter.
     sparse: Vec<MelBand>,
-    /// Spectrum length the bands were built for (`n_fft / 2 + 1` at
-    /// construction). The `log_mel` length checks use this and
-    /// `sparse.len()`, not the configuration fields.
-    built_bins: usize,
 }
 
 impl MelFilterBank {
@@ -160,8 +165,9 @@ impl MelFilterBank {
     ///
     /// # Panics
     ///
-    /// Panics if `n_mels == 0`, `n_fft < 2`, `n_fft` is not even, `sr == 0`,
-    /// or `fmin >= fmax`.
+    /// Panics if `n_mels` is zero or above 65 536, `n_fft` is below 2, above 2²⁴
+    /// or odd, `sr == 0`, `fmin` is negative or NaN, `fmax` is not finite, or
+    /// `fmin >= fmax`.
     ///
     /// `fmin = 0` is accepted — both the Slaney and HTK mel scales
     /// handle 0 Hz without hitting `log(0)` (Slaney's linear branch
@@ -188,8 +194,8 @@ impl MelFilterBank {
     ///
     /// # Errors
     ///
-    /// - `n_mels == 0`
-    /// - `n_fft < 2` or odd
+    /// - `n_mels` is zero or above 65 536
+    /// - `n_fft` is below 2, above 2²⁴ or odd
     /// - `sr == 0` (bin frequencies would be `0`, making every band degenerate)
     /// - `fmin < 0`
     /// - `fmin >= fmax`
@@ -203,6 +209,16 @@ impl MelFilterBank {
     ) -> crate::Result<Self> {
         if n_mels == 0 {
             return Err(crate::AfpError::Config("n_mels must be > 0".into()));
+        }
+        if n_mels > MAX_MELS {
+            return Err(crate::AfpError::Config(alloc::format!(
+                "n_mels must be at most {MAX_MELS}, got {n_mels}"
+            )));
+        }
+        if n_fft > MAX_N_FFT {
+            return Err(crate::AfpError::Config(alloc::format!(
+                "n_fft must be at most {MAX_N_FFT}, got {n_fft}"
+            )));
         }
         if n_fft < 2 || !n_fft.is_multiple_of(2) {
             return Err(crate::AfpError::Config(
@@ -232,9 +248,7 @@ impl MelFilterBank {
         // Mel-spaced centre points, including the left and right "skirts".
         let mel_min = scale.hz_to_mel(fmin);
         let mel_max = scale.hz_to_mel(fmax);
-        let n_points = n_mels
-            .checked_add(2)
-            .ok_or_else(|| crate::AfpError::Config("n_mels too large".into()))?;
+        let n_points = n_mels + 2;
         let mut hz_points = Vec::with_capacity(n_points);
         for k in 0..n_points {
             let mel = mel_min + (mel_max - mel_min) * k as f32 / (n_points - 1) as f32;
@@ -336,7 +350,6 @@ impl MelFilterBank {
             fmax,
             scale,
             sparse,
-            built_bins: n_fft / 2 + 1,
         })
     }
 
@@ -411,23 +424,13 @@ impl MelFilterBank {
     /// [`log_mel`](Self::log_mel), [`super::simd::dot_core`] for
     /// [`log_mel_from_power`](Self::log_mel_from_power) where the input
     /// is already power.
-    ///
-    /// The lengths are checked against the bands as built, so a public field
-    /// changed after construction fails here with a clear message rather
-    /// than an index out of bounds partway through.
     fn log_mel_core(&self, spec: &[f32], out: &mut [f32], dot: fn(&[f32], &[f32]) -> f32) {
         assert_eq!(
             spec.len(),
-            self.built_bins,
-            "spectrum length must equal n_bins ({}) as built (fields changed after construction?)",
-            self.built_bins
+            self.n_bins(),
+            "spectrum length must equal n_bins"
         );
-        assert_eq!(
-            out.len(),
-            self.sparse.len(),
-            "out length must equal n_mels ({}) as built (fields changed after construction?)",
-            self.sparse.len()
-        );
+        assert_eq!(out.len(), self.n_mels, "out length must equal n_mels");
         // Use the sparse representation: only iterate non-zero bins per band.
         // Each triangular filter spans ~20-40 bins instead of all n_bins.
         // The dot product is vectorized 8-wide via `wide::f32x8`.
@@ -447,29 +450,38 @@ mod tests {
     use super::*;
     use crate::dsp::assert_relative_eq;
 
-    /// The public fields are informational; changing one after construction
-    /// used to end in an index-out-of-bounds panic deep in the band loop.
-    /// The length checks follow the bands as built instead.
     #[test]
-    #[should_panic(expected = "as built (fields changed after construction?)")]
-    fn mutated_fields_fail_with_a_clear_message() {
-        let mut fb = MelFilterBank::new(8, 64, 16_000, 0.0, 8_000.0, MelScale::Slaney);
-        fb.n_mels = 16;
-        let spec = alloc::vec![1.0_f32; fb.n_bins()];
-        let mut out = alloc::vec![0.0_f32; fb.n_mels];
-        fb.log_mel(&spec, &mut out);
+    fn what_cannot_be_built_is_an_error() {
+        let build = |n_mels, n_fft, fmin, fmax| {
+            MelFilterBank::try_new(n_mels, n_fft, 16_000, fmin, fmax, MelScale::Slaney)
+        };
+        assert!(build(8, 64, 0.0, 8_000.0).is_ok());
+        for (n_mels, n_fft, fmin, fmax) in [
+            (8, 64, f32::NAN, 8_000.0),
+            (8, 64, 0.0, f32::NAN),
+            (8, 64, -1.0, 8_000.0),
+            (8, 64, 0.0, f32::INFINITY),
+            (8, usize::MAX - 1, 0.0, 8_000.0),
+            (8, (1 << 24) + 2, 0.0, 8_000.0),
+            (usize::MAX - 2, 64, 0.0, 8_000.0),
+            (usize::MAX, 64, 0.0, 8_000.0),
+        ] {
+            let built = build(n_mels, n_fft, fmin, fmax);
+            assert!(
+                matches!(built, Err(crate::AfpError::Config(_))),
+                "{n_mels} bands, n_fft {n_fft}, {fmin} to {fmax}"
+            );
+        }
     }
 
     #[test]
-    fn mutated_n_fft_still_uses_the_built_bins() {
-        let mut fb = MelFilterBank::new(8, 64, 16_000, 0.0, 8_000.0, MelScale::Slaney);
-        let spec = alloc::vec![1.0_f32; fb.n_bins()];
-        let mut before = [0.0_f32; 8];
-        fb.log_mel(&spec, &mut before);
-        fb.n_fft = 32;
-        let mut after = [0.0_f32; 8];
-        fb.log_mel(&spec, &mut after);
-        assert_eq!(before, after);
+    fn bands_above_nyquist_are_empty() {
+        // Half the range lies above the 4 kHz that 8 kHz audio can hold.
+        let fb = MelFilterBank::new(26, 512, 8_000, 0.0, 8_000.0, MelScale::Slaney);
+        let mut out = [0.0_f32; 26];
+        fb.log_mel(&alloc::vec![1.0_f32; fb.n_bins()], &mut out);
+        assert_eq!(out.iter().filter(|&&band| band == -10.0).count(), 5);
+        assert_eq!(out[21..], [-10.0; 5]);
     }
 
     #[test]

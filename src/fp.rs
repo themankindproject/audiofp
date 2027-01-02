@@ -14,7 +14,7 @@
 
 use alloc::vec::Vec;
 
-use crate::{AfpError, Result, SampleRate, TimestampMs};
+use crate::{Result, SampleRate, TimestampMs};
 
 /// Offline (whole-buffer) fingerprinter.
 ///
@@ -91,9 +91,17 @@ pub trait Fingerprinter {
     /// Returns [`AfpError::AudioTooShort`] when `samples.len()` is below
     /// [`min_samples`](Self::min_samples), [`AfpError::UnsupportedSampleRate`]
     /// when `rate` is not [`required_sample_rate`](Self::required_sample_rate),
-    /// and [`AfpError::NonFiniteSample`] when the input contains NaN or ±Inf.
+    /// [`AfpError::NonFiniteSample`] when the input contains NaN or ±Inf, and
+    /// [`AfpError::SampleOutOfRange`] when a magnitude is above 1e16 (full
+    /// scale is 1.0).
     /// Implementations may also return [`AfpError::InputTooLarge`] when a
     /// configured cap is exceeded.
+    ///
+    /// [`AfpError::AudioTooShort`]: crate::AfpError::AudioTooShort
+    /// [`AfpError::UnsupportedSampleRate`]: crate::AfpError::UnsupportedSampleRate
+    /// [`AfpError::NonFiniteSample`]: crate::AfpError::NonFiniteSample
+    /// [`AfpError::SampleOutOfRange`]: crate::AfpError::SampleOutOfRange
+    /// [`AfpError::InputTooLarge`]: crate::AfpError::InputTooLarge
     fn extract(&mut self, samples: &[f32], rate: SampleRate) -> Result<Self::Output>;
 }
 
@@ -102,8 +110,8 @@ pub trait Fingerprinter {
 /// Implementations must be **non-blocking** and **bounded-allocation**:
 /// any buffers needed for sustained operation are allocated at construction,
 /// not inside [`StreamingFingerprinter::push`]. This makes them suitable
-/// for invocation from realtime audio callbacks (when invoked through
-/// `audiofp`'s streaming orchestrator).
+/// for invocation from realtime audio callbacks (see
+/// [`ZeroAllocStreaming`]).
 ///
 /// # Example
 ///
@@ -169,7 +177,8 @@ pub trait StreamingFingerprinter {
     ///
     /// The in-crate implementations never fail on valid input.
     /// A configured `max_push_samples` cap truncates the chunk rather than
-    /// failing. Non-finite samples are sanitized to `0.0`; use
+    /// failing. Samples that are not finite, or above 1e16 in magnitude, are
+    /// sanitized to `0.0`; use
     /// [`push_strict`](Self::push_strict) to reject them.
     fn push(&mut self, samples: &[f32]) -> Result<Vec<(TimestampMs, Self::Frame)>>;
 
@@ -183,6 +192,14 @@ pub trait StreamingFingerprinter {
     ///   is valid and appends to the stream — the fingerprinter does not
     ///   enter a "finished" state. Call `reset()` on the concrete type
     ///   to start a fresh stream.
+    ///
+    /// # Not everything offline extraction finds
+    ///
+    /// [`StreamingWang`](crate::StreamingWang) and
+    /// [`StreamingPanako`](crate::StreamingPanako) lose hashes here when the
+    /// stream does not end on a whole second: up to a quarter of a short clip.
+    /// End such a stream with [`flush_complete`](Self::flush_complete) unless
+    /// its output must equal that of earlier releases.
     ///
     /// # Errors
     ///
@@ -253,30 +270,55 @@ pub trait StreamingFingerprinter {
         Ok(n)
     }
 
-    /// Like [`push`](Self::push), but fail fast on non-finite input instead
-    /// of sanitizing it to `0.0`.
-    ///
-    /// Streaming `push` replaces NaN/±Inf with `0.0` (infallible realtime
-    /// path), while offline `extract` rejects the same input with
-    /// [`AfpError::NonFiniteSample`]. This defaulted method closes that gap
-    /// for callers who want offline-grade validation on a stream: it
-    /// pre-scans with the same check offline uses and returns
-    /// `NonFiniteSample { index }` (index relative to `samples`, identical
-    /// to what offline `extract` reports for the same buffer) before
-    /// delegating to [`push`](Self::push).
-    ///
-    /// The pre-scan is one branchy pass that predicts perfectly on clean
-    /// audio; the hot path (`push` itself) is untouched. Existing and
-    /// future impls get it free — no override needed.
+    /// Drain any pending fingerprint material at end-of-stream, so that the
+    /// stream has emitted all that the offline extractor finds in the same
+    /// audio. Otherwise like [`flush`](Self::flush), which the default
+    /// implementation calls: right for every stream whose `flush` is complete.
     ///
     /// # Errors
     ///
-    /// [`AfpError::NonFiniteSample`] when any sample is NaN or ±Inf, plus
-    /// every error [`push`](Self::push) can return.
+    /// Same as [`flush`](Self::flush).
+    fn flush_complete(&mut self) -> Result<Vec<(TimestampMs, Self::Frame)>> {
+        self.flush()
+    }
+
+    /// [`flush_complete`](Self::flush_complete), invoking `callback` for each
+    /// frame like [`flush_with`](Self::flush_with), which the default
+    /// implementation calls. An implementation that overrides one of the two
+    /// must override both.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`flush`](Self::flush).
+    fn flush_complete_with<F>(&mut self, callback: F) -> Result<usize>
+    where
+        F: FnMut(TimestampMs, &Self::Frame),
+    {
+        self.flush_with(callback)
+    }
+
+    /// Like [`push`](Self::push), but fail fast on samples that `push` would
+    /// replace with `0.0`.
+    ///
+    /// Streaming `push` replaces NaN, ±Inf and magnitudes above 1e16 with
+    /// `0.0` (infallible realtime path), while offline `extract` rejects the
+    /// same input. This defaulted method closes that gap for callers who want
+    /// offline-grade validation on a stream: it pre-scans with the same check
+    /// offline uses and returns the same error (index relative to `samples`)
+    /// before delegating to [`push`](Self::push).
+    ///
+    /// The hot path (`push` itself) is untouched. Existing and future impls
+    /// get it free — no override needed.
+    ///
+    /// # Errors
+    ///
+    /// [`AfpError::NonFiniteSample`](crate::AfpError::NonFiniteSample) when any
+    /// sample is NaN or ±Inf,
+    /// [`AfpError::SampleOutOfRange`](crate::AfpError::SampleOutOfRange) when
+    /// one is above 1e16 in magnitude, plus every error [`push`](Self::push)
+    /// can return.
     fn push_strict(&mut self, samples: &[f32]) -> Result<Vec<(TimestampMs, Self::Frame)>> {
-        if let Some(index) = samples.iter().position(|s| !s.is_finite()) {
-            return Err(AfpError::NonFiniteSample { index });
-        }
+        crate::pcm::check_samples(samples)?;
         self.push(samples)
     }
 }

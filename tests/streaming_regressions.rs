@@ -93,8 +93,7 @@ fn push_after_mid_second_flush_keeps_emitting_that_second() {
 /// differ by 1 ULP for this `a`, which flips peak ties at bin 512. Length is
 /// chosen so the offline frame count is a multiple of 8 (no scalar tail in
 /// offline either), so the two must agree exactly. (Wang only: the dB path
-/// is shared `StreamCore` code, and Panako's 2·fan_out target cap breaks
-/// exact ties differently from offline on a signal this degenerate.)
+/// is shared `StreamCore` code.)
 #[test]
 fn streaming_matches_offline_at_the_nyquist_bin() {
     let a = 0.117_737_12_f32;

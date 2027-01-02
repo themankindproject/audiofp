@@ -70,8 +70,9 @@ pub enum AfpError {
 
     /// Input PCM contained a finite sample too large to transform at `index`.
     ///
-    /// Raised by the classical watermark, whose transforms would overflow. Full
-    /// scale is 1.0; the limit is 1e30.
+    /// Full scale is 1.0. The fingerprinters take magnitudes up to 1e16 and the
+    /// classical watermark up to 1e30: past that their transforms can overflow.
+    /// A streaming `push` replaces such samples with `0.0` instead.
     SampleOutOfRange {
         /// Index of the first sample out of range.
         index: usize,
@@ -88,7 +89,7 @@ pub enum AfpError {
     /// untrusted uploads in multi-tenant / FFI environments where a hung
     /// decode would block the calling thread indefinitely.
     ///
-    /// [`DecodeLimits::timeout`]: https://docs.rs/audiofp/latest/audiofp/io/struct.DecodeLimits.html#method.timeout
+    /// [`DecodeLimits::timeout`]: https://docs.rs/audiofp/latest/audiofp/io/decoder/struct.DecodeLimits.html#structfield.timeout
     #[cfg(feature = "std")]
     Timeout {
         /// Milliseconds elapsed before the timeout fired.
@@ -190,6 +191,7 @@ impl From<IoError> for AfpError {
 /// Structured I/O error with path and source.
 #[cfg(feature = "std")]
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct IoError {
     /// The file path where the error occurred, if known.
     pub path: Option<std::path::PathBuf>,

@@ -23,7 +23,7 @@
 //! Frame indices are `u32` throughout — `Peak::t_frame`,
 //! `WangHash::t_anchor`, and `PanakoHash::t_anchor`/`t_c` are all
 //! `u32` because they are part of the `bytemuck::Pod` wire layout (8 bytes
-//! for Wang, 16 for Panako). Widening them would grow the persisted hash
+//! for Wang, 12 for Panako). Widening them would grow the persisted hash
 //! format and force a serialization version bump, which 0.4.0 explicitly
 //! declined.
 //!
@@ -49,7 +49,7 @@ use alloc::vec::Vec;
 use crate::TimestampMs;
 use crate::dsp::lane_fft::LANES;
 use crate::dsp::peak_scan::{PeakScan, PowerDb};
-use crate::dsp::peaks::Peak;
+use crate::dsp::peaks::{Peak, second_of};
 use crate::dsp::stft::{ShortTimeFFT, StftConfig};
 use crate::dsp::windows::WindowKind;
 use crate::pcm;
@@ -61,6 +61,25 @@ pub(crate) enum Zone {
     Inclusive,
     /// Panako: `dt < target_zone_t` and `|df| < target_zone_f`.
     Strict,
+}
+
+impl Zone {
+    /// How many frames after an anchor its last possible target is.
+    fn last_dt(self, cfg: PeakCfg) -> u32 {
+        match self {
+            Zone::Inclusive => cfg.target_zone_t as u32,
+            Zone::Strict => cfg.target_zone_t as u32 - 1,
+        }
+    }
+
+    /// Most targets an anchor holds at any time. Wang keeps `fan_out` and
+    /// Panako twice as many, and both go one over before they drop the worst.
+    fn target_room(self, cfg: PeakCfg) -> usize {
+        match self {
+            Zone::Inclusive => cfg.fan_out + 1,
+            Zone::Strict => 2 * cfg.fan_out + 1,
+        }
+    }
 }
 
 /// One anchor awaiting finalisation, with its accumulated targets.
@@ -84,8 +103,9 @@ pub(crate) struct PeakCfg {
 
 /// Shared streaming pipeline state. The two classical extractors embed
 /// this and delegate `push`/`flush` to it, supplying only the
-/// per-algorithm emission closure.
-pub(crate) struct StreamCore<F> {
+/// per-algorithm emission closure. `FRACTIONS` says whether the hashes depend
+/// on the fractions of the peaks; they are 0 otherwise.
+pub(crate) struct StreamCore<F, const FRACTIONS: bool> {
     pub(crate) stft: ShortTimeFFT,
     /// Input samples not yet consumed by a frame. Allocated once, at
     /// `n_fft + PUSH_BLOCK` samples, and never grown (see
@@ -98,7 +118,7 @@ pub(crate) struct StreamCore<F> {
     pub(crate) last_pd_frame: i64,
 
     pub(crate) scan: PeakScan,
-    scale: PowerDb,
+    scale: PowerDb<FRACTIONS>,
     /// Power rows of one eight-frame STFT batch (`LANES · n_bins`).
     pub(crate) batch_rows: Vec<f32>,
 
@@ -132,6 +152,9 @@ pub(crate) struct StreamCore<F> {
     /// high-water mark); capacities are bounded by construction
     /// (`insert_top_target` caps at `fan_out`, Panako at `2·fan_out`).
     pub(crate) targets_pool: Vec<Vec<Peak>>,
+    /// Most buffers `targets_pool` may hold: [`TARGETS_POOL_MAX`], or as many
+    /// as one second can need if that is more.
+    targets_pool_max: usize,
     /// Free-list of per-bucket peak buffers. `push_peak` pops (or allocates
     /// on first use) when a new second-bucket starts; `finalize_bucket`
     /// returns the consumed buffer after extracting its peaks. Same
@@ -174,7 +197,7 @@ fn push_peak(
     frames_per_sec: f32,
     peak: Peak,
 ) {
-    let bucket = (peak.t_frame as f32 / frames_per_sec) as u32;
+    let bucket = second_of(peak.t_frame, frames_per_sec);
     match bucket_pending.binary_search_by_key(&bucket, |e| e.0) {
         Ok(idx) => bucket_pending[idx].1.push(peak),
         Err(idx) => {
@@ -193,6 +216,9 @@ fn push_peak(
 /// Capping keeps pool memory bounded (~`MAX × 300 B` worst case) and pool
 /// pushes allocation-free in steady state; excess buffers are simply dropped
 /// (their memory is freed — the rare flush-time case they cover is not hot).
+///
+/// A second frees and takes up to `peaks_per_sec` of them, so the limit is
+/// that number if it is larger.
 pub(crate) const TARGETS_POOL_MAX: usize = 256;
 
 /// Maximum retained entries for the bucket free-list (see
@@ -200,29 +226,17 @@ pub(crate) const TARGETS_POOL_MAX: usize = 256;
 /// anything beyond that is flush-time excess.
 pub(crate) const BUCKET_POOL_MAX: usize = 32;
 
-/// Prefill size for [`StreamCore::targets_pool`](StreamCore::targets_pool).
+/// Most buffers [`StreamCore::targets_pool`](StreamCore::targets_pool) starts
+/// with.
 ///
-/// Rationale: in steady state most pooled buffers are checked out inside
-/// live pending anchors, so the free count oscillates near zero; bucket
-/// finalization creates anchors in bursts (one bucket's peaks at once) that
-/// would outrun a demand-grown pool and allocate fresh buffers every burst.
-/// Pre-seeding covers ~2× the observed concurrent-anchor high-water mark
-/// (~36 on representative audio) with slack, so bursts pop pre-reserved
-/// buffers instead of allocating. Pathological peak density far beyond
-/// warmup input can still outgrow the pool — the same caveat as every other
-/// amortised buffer in the pipeline (`emitted`, `pending_anchors`, carry).
-pub(crate) const TARGETS_POOL_PREFILL: usize = 64;
+/// A pool that grows on demand allocates whenever more anchors wait than ever
+/// before, which on dense audio can happen long after any warm-up. So it starts
+/// with a buffer for each anchor that can wait at once: `peaks_per_sec` for
+/// every second a target zone reaches into, 90 with the default settings. A
+/// stream configured for more than this limit still grows on demand.
+pub(crate) const TARGETS_POOL_PREFILL: usize = 96;
 
-impl<F> StreamCore<F> {
-    /// - `pool_buf_cap`: capacity reserved per pre-seeded target buffer —
-    ///   must equal the pop-time `reserve` in `finalize_bucket`
-    ///   (`2·fan_out + 2`, covering both algorithms' transient overshoot)
-    ///   so pre-seeded AND recycled buffers never regrow.
-    /// - `pool_prefill`: number of target buffers to pre-seed (see
-    ///   [`TARGETS_POOL_PREFILL`]).
-    // 8 construction scalars (all used, no meaningful subgrouping that
-    // wouldn't just move the arity into a config struct for 3 call sites).
-    #[allow(clippy::too_many_arguments)]
+impl<F, const FRACTIONS: bool> StreamCore<F, FRACTIONS> {
     pub(crate) fn new(
         n_fft: usize,
         hop: usize,
@@ -230,8 +244,7 @@ impl<F> StreamCore<F> {
         neighborhood: usize,
         log_floor_power: f32,
         zone: Zone,
-        pool_buf_cap: usize,
-        pool_prefill: usize,
+        cfg: PeakCfg,
     ) -> Self {
         let stft = ShortTimeFFT::new(StftConfig {
             n_fft,
@@ -242,6 +255,13 @@ impl<F> StreamCore<F> {
         let n_bins = stft.n_bins();
         let mut scan = PeakScan::new(neighborhood, neighborhood);
         scan.begin(n_bins);
+        let frames_per_sec = sample_rate as f32 / hop as f32;
+        // The zone of an anchor in the last frame of a second reaches furthest.
+        let last_frame = libm::ceilf(frames_per_sec) as u32 - 1;
+        let seconds = second_of(last_frame + zone.last_dt(cfg), frames_per_sec) as usize + 1;
+        let most_waiting = (seconds * cfg.peaks_per_sec)
+            .min(cfg.max_pending_anchors.unwrap_or(usize::MAX))
+            .min(TARGETS_POOL_PREFILL);
         Self {
             stft,
             sample_carry: Vec::with_capacity(n_fft + pcm::PUSH_BLOCK),
@@ -254,12 +274,13 @@ impl<F> StreamCore<F> {
             batch_rows: vec![0.0_f32; LANES * n_bins],
             bucket_pending: Vec::new(),
             last_finalized_bucket: -1,
-            pending_anchors: alloc::collections::VecDeque::new(),
+            pending_anchors: alloc::collections::VecDeque::with_capacity(most_waiting),
             to_finalize: Vec::new(),
             emitted: Vec::new(),
-            targets_pool: (0..pool_prefill)
-                .map(|_| Vec::with_capacity(pool_buf_cap))
+            targets_pool: (0..most_waiting)
+                .map(|_| Vec::with_capacity(zone.target_room(cfg)))
                 .collect(),
+            targets_pool_max: TARGETS_POOL_MAX.max(cfg.peaks_per_sec),
             bucket_pool: Vec::new(),
             #[cfg(test)]
             pool_hits: 0,
@@ -267,7 +288,7 @@ impl<F> StreamCore<F> {
             pool_misses: 0,
             n_fft,
             hop,
-            frames_per_sec: sample_rate as f32 / hop as f32,
+            frames_per_sec,
             neighborhood,
             zone,
         }
@@ -288,7 +309,7 @@ impl<F> StreamCore<F> {
         }
         self.last_finalized_bucket = -1;
         for anchor in self.pending_anchors.drain(..) {
-            if self.targets_pool.len() < TARGETS_POOL_MAX {
+            if self.targets_pool.len() < self.targets_pool_max {
                 let mut targets = anchor.targets;
                 targets.clear();
                 self.targets_pool.push(targets);
@@ -327,7 +348,7 @@ impl<F> StreamCore<F> {
         // hash builder's order.
         peaks.sort_unstable_by_key(|p| (p.t_frame, p.f_bin));
 
-        let target_zone_t = cfg.target_zone_t;
+        let target_zone_t = i64::from(cfg.target_zone_t);
         let target_zone_f = cfg.target_zone_f;
 
         // `drain` (not by-value consume) so the buffer survives for the
@@ -336,7 +357,7 @@ impl<F> StreamCore<F> {
         for peak in peaks.drain(..) {
             // Add as TARGET to older anchors whose zone covers it.
             for anchor in self.pending_anchors.iter_mut() {
-                let dt = peak.t_frame as i32 - anchor.peak.t_frame as i32;
+                let dt = i64::from(peak.t_frame) - i64::from(anchor.peak.t_frame);
                 let in_time = match self.zone {
                     Zone::Inclusive => dt >= 1 && dt <= target_zone_t,
                     Zone::Strict => dt >= 1 && dt < target_zone_t,
@@ -361,12 +382,12 @@ impl<F> StreamCore<F> {
             // evicted buffers go back to the pool (no allocation even
             // under pressure).
             if let Some(limit) = cfg.max_pending_anchors {
-                while self.pending_anchors.len() >= limit {
-                    if let Some(evicted) = self.pending_anchors.pop_front() {
-                        // Capped (see TARGETS_POOL_MAX): excess is dropped.
-                        if self.targets_pool.len() < TARGETS_POOL_MAX {
-                            self.targets_pool.push(evicted.targets);
-                        }
+                while self.pending_anchors.len() >= limit
+                    && let Some(evicted) = self.pending_anchors.pop_front()
+                {
+                    // Capped (see TARGETS_POOL_MAX): excess is dropped.
+                    if self.targets_pool.len() < self.targets_pool_max {
+                        self.targets_pool.push(evicted.targets);
                     }
                 }
             }
@@ -378,14 +399,8 @@ impl<F> StreamCore<F> {
             // contents (reusing them would corrupt hashes AND can underflow
             // `dt` arithmetic downstream).
             targets.clear();
-            // Guarantee growth-free accumulation: `insert_top_target`
-            // (Wang) does `Vec::insert`, which reallocs when `len == cap`
-            // even though logical length never exceeds `fan_out` (the
-            // transient insert needs one spare slot); Panako's `add_target`
-            // pushes up to `2·fan_out + 1` transiently. Reserving
-            // `2·fan_out + 2` covers both with negligible waste, and
-            // `reserve` is a no-op for buffers that already converged.
-            targets.reserve(2 * cfg.fan_out + 2);
+            // Nothing for a buffer from the pool, which has the room already.
+            targets.reserve_exact(self.zone.target_room(cfg));
             #[cfg(test)]
             {
                 // The pop hit iff the pool was non-empty (a hit allocates
@@ -431,7 +446,7 @@ impl<F> StreamCore<F> {
         if self.last_pd_frame < 0 {
             return;
         }
-        let current_bucket = (self.last_pd_frame as f32 / self.frames_per_sec) as i64;
+        let current_bucket = i64::from(second_of(self.last_pd_frame as u32, self.frames_per_sec));
         // Collect into the pooled buffer instead of allocating a fresh
         // `Vec` on every `push`. `bucket_pending` is bounded (≤ 3 in
         // steady state), so the buffer never grows after warmup.
@@ -520,19 +535,13 @@ impl<F> StreamCore<F> {
         all: bool,
         mut emit_anchor: impl FnMut(PendingAnchor, PeakCfg, &mut Vec<(TimestampMs, F)>) -> Vec<Peak>,
     ) {
-        let last_dt = match self.zone {
-            // Wang's target zone is inclusive (`dt ≤ target_zone_t`),
-            // so the last possible target frame is exactly `t + zone_t`.
-            Zone::Inclusive => cfg.target_zone_t as u32,
-            // Panako uses strict `dt < target_zone_t`.
-            Zone::Strict => cfg.target_zone_t as u32 - 1,
-        };
+        let last_dt = self.zone.last_dt(cfg);
         // Temporarily take `emitted` to split the borrow: the loop body
         // needs `&mut self` (queue, pool) and `&mut emitted`.
         let mut emitted = core::mem::take(&mut self.emitted);
         while let Some(anchor) = self.pending_anchors.pop_front() {
             let last_target_frame = anchor.peak.t_frame.saturating_add(last_dt);
-            let last_target_bucket = (last_target_frame as f32 / self.frames_per_sec) as i64;
+            let last_target_bucket = i64::from(second_of(last_target_frame, self.frames_per_sec));
             if !all && self.last_finalized_bucket < last_target_bucket {
                 // Not ripe: put it back (pop-then-push avoids an `unwrap`
                 // after a separate `front()` peek).
@@ -542,7 +551,7 @@ impl<F> StreamCore<F> {
             let freed = emit_anchor(anchor, cfg, &mut emitted);
             // Recycle the consumed anchor's target buffer. Capped (see
             // TARGETS_POOL_MAX): excess is dropped.
-            if self.targets_pool.len() < TARGETS_POOL_MAX {
+            if self.targets_pool.len() < self.targets_pool_max {
                 self.targets_pool.push(freed);
             }
         }

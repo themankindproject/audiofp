@@ -61,6 +61,21 @@ pub fn synth_pcm(data: &[u8], sr: u32, min_samples: usize, max_samples: usize) -
             + 0.35 * (2.0 * std::f32::consts::PI * f2 * t).sin();
         out.push((tone + rng.bipolar() * 0.02).clamp(-1.0, 1.0));
     }
+
+    // In one input of two, part of it has no noise: peaks of the same height, for
+    // which the order decides, or none at all.
+    let (kind, from) = (rng.next() % 8, rng.next() as usize % len);
+    let to = from + rng.next() as usize % (len - from);
+    let period = 1 + rng.next() as usize % 4_000;
+    for (i, sample) in out[from..to].iter_mut().enumerate() {
+        match kind {
+            0 => *sample = 0.0,
+            1 => *sample = 0.25,
+            2 => *sample = if i % period == 0 { 0.5 } else { 0.0 },
+            3 => *sample = if i / (1 + period % 64) % 2 == 0 { 0.5 } else { -0.5 },
+            _ => {}
+        }
+    }
     out
 }
 

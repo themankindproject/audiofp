@@ -715,7 +715,7 @@ impl StreamingFingerprinter for StreamingHaitsma {
     }
 
     fn latency_ms(&self) -> u32 {
-        (HAITSMA_N_FFT as u32 * 1000) / HAITSMA_SR
+        (HAITSMA_N_FFT as u32 * 1000).div_ceil(HAITSMA_SR)
     }
 }
 
@@ -1057,9 +1057,9 @@ mod tests {
         assert_eq!(fp.required_sample_rate(), SampleRate::HZ_5000);
         assert_eq!(fp.min_samples(), 10_000);
 
-        // 2048 samples at 5 kHz, in whole milliseconds.
+        // 2048 samples at 5 kHz, rounded up to a whole millisecond.
         let s = StreamingHaitsma::default();
-        assert_eq!(s.latency_ms(), 409);
+        assert_eq!(s.latency_ms(), 410);
     }
 
     // ── Backward-compat correctness tests ──

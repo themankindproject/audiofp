@@ -83,9 +83,11 @@ impl Peak {
 #[non_exhaustive]
 pub struct PeakPickerConfig {
     /// Half-width of the neighbourhood along the time axis. The full
-    /// window is `2 * neighborhood_t + 1` frames.
+    /// window is `2 * neighborhood_t + 1` frames. Anything from the number of
+    /// frames up means the whole spectrogram.
     pub neighborhood_t: usize,
-    /// Half-width of the neighbourhood along the frequency axis.
+    /// Half-width of the neighbourhood along the frequency axis. Anything from
+    /// the number of bins up means all of them.
     pub neighborhood_f: usize,
     /// Floor on log-magnitude (dB): cells below this are never
     /// candidates. `audiofp`'s in-tree extractors (Wang, Panako) feed
@@ -241,15 +243,10 @@ impl PeakPicker {
     ///
     /// # Panics
     ///
-    /// Panics if `spec.len() != n_frames * n_bins`.
-    ///
-    /// # Bin-index range
-    ///
-    /// [`Peak::f_bin`] is a `u16`, so `n_bins` must not exceed
-    /// `u16::MAX + 1` (65 536) or the reported bin index wraps. `n_bins`
-    /// is `n_fft / 2 + 1`, so this bounds `n_fft` at 131 070 — far above
-    /// any sane analysis window (the built-in fingerprinters use 1 024 and
-    /// 2 048). A debug build asserts the bound.
+    /// Panics if `spec.len() != n_frames * n_bins`, or if `n_bins` is more
+    /// than 65 536: [`Peak::f_bin`] is a `u16`. `n_bins` is `n_fft / 2 + 1`,
+    /// so this bounds `n_fft` at 131 070, far above any sane analysis window
+    /// (the built-in fingerprinters use 1 024 and 2 048).
     ///
     /// # Note
     ///
@@ -266,7 +263,11 @@ impl PeakPicker {
         if n_frames == 0 || n_bins == 0 {
             return Vec::new();
         }
-        assert_eq!(spec.len(), n_frames * n_bins, "spec length mismatch");
+        assert_eq!(
+            Some(spec.len()),
+            n_frames.checked_mul(n_bins),
+            "spec length mismatch"
+        );
         self.begin(n_frames, n_bins, frames_per_sec);
         // A cell must exceed both floors, and exceeds none that is a NaN.
         let min = match self.cfg.min_magnitude_linear {
@@ -290,11 +291,16 @@ impl PeakPicker {
     /// Holds `O((neighborhood_t + 1) · n_bins)` floats of scratch instead of
     /// the whole spectrogram, so front-ends can compute rows on the fly.
     pub(crate) fn begin(&mut self, n_frames: usize, n_bins: usize, frames_per_sec: f32) {
-        // `Peak::f_bin` is a u16; a larger spectrogram would wrap the bin
-        // index. Unreachable for any realistic n_fft (see "Bin-index range").
-        debug_assert!(
+        // A larger bin index would wrap.
+        assert!(
             n_bins <= u16::MAX as usize + 1,
             "n_bins {n_bins} exceeds u16 range of Peak::f_bin"
+        );
+        // A box need not reach past the spectrogram, and the memory is for the
+        // box: what the caller asks for could be more than there is.
+        self.scan.set_box(
+            self.cfg.neighborhood_t.min(n_frames.saturating_sub(1)),
+            self.cfg.neighborhood_f.min(n_bins.saturating_sub(1)),
         );
         self.scan.begin(n_bins);
         let target_per_sec = self.cfg.target_per_sec;
@@ -331,7 +337,11 @@ impl PeakPicker {
 
     /// Feed the next row, as power, of a spectrogram whose peaks are picked
     /// in dB. `min_magnitude_linear` does not apply.
-    pub(crate) fn push_power(&mut self, scale: PowerDb, row: &[f32]) {
+    pub(crate) fn push_power<const FRACTIONS: bool>(
+        &mut self,
+        scale: PowerDb<FRACTIONS>,
+        row: &[f32],
+    ) {
         self.scan
             .push(scale, row, self.cfg.min_magnitude_db, |peak| {
                 self.chosen.accept(peak);
@@ -340,7 +350,12 @@ impl PeakPicker {
 
     /// Take the last row, as power and converted to dB, and return the peaks,
     /// sorted by `(t_frame, f_bin)`.
-    pub(crate) fn finish_power(&mut self, scale: PowerDb, row: &[f32], db: &[f32]) -> Vec<Peak> {
+    pub(crate) fn finish_power<const FRACTIONS: bool>(
+        &mut self,
+        scale: PowerDb<FRACTIONS>,
+        row: &[f32],
+        db: &[f32],
+    ) -> Vec<Peak> {
         self.scan
             .finish_with(scale, row, db, self.cfg.min_magnitude_db, |peak| {
                 self.chosen.accept(peak);
@@ -367,8 +382,7 @@ impl Selection {
             self.peaks.push(peak);
             return;
         };
-        // Same expression `adaptive_per_second` buckets with.
-        let bucket = (peak.t_frame as f32 / self.bucket_rate) as u32;
+        let bucket = second_of(peak.t_frame, self.bucket_rate);
         if self.bucket_id != Some(bucket) {
             // Peaks arrive in increasing t_frame, and the bucket map is
             // monotone in t_frame, so a finished bucket never reopens.
@@ -399,6 +413,16 @@ impl Selection {
         self.peaks.sort_unstable_by_key(|p| (p.t_frame, p.f_bin));
         core::mem::take(&mut self.peaks)
     }
+}
+
+/// The one-second bucket that row `t_frame` falls into.
+///
+/// In `f64`, which is exact for every `u32` at the rate of the landmark
+/// extractors. In `f32` frames past 2²⁴ share buckets that are not theirs: 73
+/// hours into a stream the peaks per second began to thin out.
+#[inline]
+pub(crate) fn second_of(t_frame: u32, frames_per_sec: f32) -> u32 {
+    (f64::from(t_frame) / f64::from(frames_per_sec)) as u32
 }
 
 /// Clear and zero-resize a scratch vector (no allocation once warm).
@@ -445,6 +469,17 @@ pub(super) fn has_nan(row: &[f32]) -> bool {
         unordered |= v.simd_ne(v);
     }
     unordered.any() || tail.iter().any(|v| v.is_nan())
+}
+
+/// Make every NaN in `cells` a quiet one. On ARM the larger of a number and a
+/// signalling NaN is a NaN, not the number.
+#[cold]
+pub(super) fn quiet_nans(cells: &mut [f32]) {
+    for cell in cells {
+        if cell.is_nan() {
+            *cell = f32::NAN;
+        }
+    }
 }
 
 /// `buf[i] = max(buf[i], buf[i + d])` for `i in 0..m`, in place.
@@ -542,6 +577,9 @@ fn hmax_row_with<const NAN_FREE: bool>(row: &[f32], k: usize, pad: &mut [f32], o
     debug_assert_eq!(pad.len(), n + 2 * k);
     if k == 0 || n == 0 {
         out.copy_from_slice(row);
+        if !NAN_FREE {
+            quiet_nans(out);
+        }
         return;
     }
     let edge = if NAN_FREE {
@@ -552,6 +590,9 @@ fn hmax_row_with<const NAN_FREE: bool>(row: &[f32], k: usize, pad: &mut [f32], o
     pad[..k].fill(edge);
     pad[k..k + n].copy_from_slice(row);
     pad[k + n..].fill(edge);
+    if !NAN_FREE {
+        quiet_nans(pad);
+    }
     hmax_padded::<NAN_FREE>(k, pad, out);
 }
 
@@ -708,17 +749,17 @@ impl VertMax {
 /// Keep the top `target` peaks per one-second bucket (by magnitude).
 ///
 /// Reference implementation. [`PeakPicker`] now applies the same selection
-/// incrementally (`accept_bucket_peak`) so it never holds more than one
+/// incrementally (`Selection::accept`) so it never holds more than one
 /// bucket of candidates; the tests pin the two against each other.
 #[cfg(test)]
 fn adaptive_per_second(mut peaks: Vec<Peak>, frames_per_sec: f32, target: usize) -> Vec<Peak> {
     // Sort by (bucket asc, mag desc, position asc) so we can stream-select
     // per bucket. The `(t_frame, f_bin)` tiebreak is unique per peak, making
     // this a total order: equal-magnitude peaks resolve identically here and
-    // in the streaming `finalize_bucket`, so both keep the same top-K.
+    // in `StreamCore::finalize_bucket`, so both keep the same top-K.
     peaks.sort_unstable_by(|a, b| {
-        let ba = (a.t_frame as f32 / frames_per_sec) as u32;
-        let bb = (b.t_frame as f32 / frames_per_sec) as u32;
+        let ba = second_of(a.t_frame, frames_per_sec);
+        let bb = second_of(b.t_frame, frames_per_sec);
         ba.cmp(&bb)
             .then_with(|| {
                 b.mag
@@ -733,7 +774,7 @@ fn adaptive_per_second(mut peaks: Vec<Peak>, frames_per_sec: f32, target: usize)
     let mut current_bucket = u32::MAX;
     let mut count = 0usize;
     for read in 0..peaks.len() {
-        let bucket = (peaks[read].t_frame as f32 / frames_per_sec) as u32;
+        let bucket = second_of(peaks[read].t_frame, frames_per_sec);
         if bucket != current_bucket {
             current_bucket = bucket;
             count = 0;
@@ -900,9 +941,11 @@ impl IncrementalPeakDetector {
     /// Build a detector for a spectrogram of width `n_bins` and a
     /// `(2·kt+1) × (2·kf+1)` neighbourhood. Allocates all internal
     /// state up front so `push_row` performs zero allocations on the
-    /// hot path.
+    /// hot path: `(2·kt + 1) · n_bins` values and a few rows more.
     #[must_use]
     pub fn new(kt: usize, kf: usize, n_bins: usize) -> Self {
+        // A wider neighbourhood holds no other bins.
+        let kf = kf.min(n_bins.saturating_sub(1));
         let mut vert = VertMax::default();
         vert.reset(2 * kt + 1, n_bins);
         Self {
@@ -921,16 +964,12 @@ impl IncrementalPeakDetector {
     /// rolling-max into `out_max`. Returns `None` while filling the initial
     /// window.
     ///
-    /// # Preconditions
+    /// # Panics
     ///
-    /// - `row.len()` must equal `n_bins` (the detector's configured width).
-    /// - `out_max.len()` must equal `n_bins`.
-    ///
-    /// Both are checked by `debug_assert` — violated in release builds,
-    /// this produces incorrect (but memory-safe) results.
+    /// Panics if `row` or `out_max` does not hold `n_bins` values.
     pub fn push_row(&mut self, row: &[f32], out_max: &mut [f32]) -> Option<u32> {
-        debug_assert_eq!(row.len(), self.n_bins);
-        debug_assert_eq!(out_max.len(), self.n_bins);
+        assert_eq!(row.len(), self.n_bins, "row length mismatch");
+        assert_eq!(out_max.len(), self.n_bins, "out_max length mismatch");
 
         let abs = self.n_pushed;
         self.n_pushed += 1;
@@ -970,6 +1009,11 @@ impl IncrementalPeakDetector {
     /// Idempotent: rows already emitted (by earlier `push_row` calls or a
     /// prior `flush`) are never emitted again. A second `flush` with no
     /// intervening `push_row` calls emits nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is a row to emit and `out_max` does not hold `n_bins`
+    /// values.
     pub fn flush(&mut self, out_max: &mut [f32], mut emit_fn: impl FnMut(u32, &[f32])) {
         if self.n_pushed == 0 {
             return;
@@ -1188,7 +1232,7 @@ mod tests {
         // All peaks share one bucket and the SAME magnitude, exceeding the
         // cap. The `(t_frame, f_bin)` tiebreak must make selection a total
         // order so the kept set is deterministic — and identical to what
-        // the streaming `finalize_bucket` keeps. Without the tiebreak,
+        // `StreamCore::finalize_bucket` keeps. Without the tiebreak,
         // `sort_unstable` could retain a different subset.
         let peaks: Vec<Peak> = (0..6)
             .map(|f| Peak {
@@ -1250,6 +1294,117 @@ mod tests {
         });
         let peaks = picker.pick(&spec, 16, 16, 100.0);
         assert!(peaks.iter().any(|p| (p.t_frame, p.f_bin) == (0, 0)));
+    }
+
+    #[test]
+    fn the_default_config_is_the_documented_one() {
+        let cfg = PeakPickerConfig::default();
+        assert_eq!((cfg.neighborhood_t, cfg.neighborhood_f), (7, 7));
+        assert_eq!(cfg.min_magnitude_db, -50.0);
+        assert_eq!(cfg.min_magnitude_linear, None);
+        assert_eq!(cfg.target_per_sec, 30);
+    }
+
+    fn all_peaks(neighborhood_t: usize, neighborhood_f: usize) -> PeakPicker {
+        PeakPicker::new(PeakPickerConfig {
+            neighborhood_t,
+            neighborhood_f,
+            min_magnitude_db: f32::NEG_INFINITY,
+            min_magnitude_linear: None,
+            target_per_sec: 0,
+        })
+    }
+
+    /// Sizes past the spectrogram used to overflow, or to take memory for rows
+    /// and bins that are not there.
+    #[test]
+    fn a_neighbourhood_larger_than_the_spectrogram_is_all_of_it() {
+        let mut x = 7_u32;
+        let spec: Vec<f32> = (0..20 * 16)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as f32
+            })
+            .collect();
+        for (t, f) in [(3, usize::MAX), (usize::MAX, 3), (usize::MAX, usize::MAX)] {
+            let want = all_peaks(t.min(19), f.min(15)).pick(&spec, 20, 16, 50.0);
+            assert!(!want.is_empty());
+            for half in [1, 2, 3] {
+                let (t, f) = (t.div_ceil(half).max(3), f.div_ceil(half).max(3));
+                let (t, f) = (if t < 9 { 3 } else { t }, if f < 9 { 3 } else { f });
+                assert_eq!(all_peaks(t, f).pick(&spec, 20, 16, 50.0), want);
+            }
+        }
+        assert_eq!(
+            all_peaks(usize::MAX, usize::MAX)
+                .pick(&[1.0], 1, 1, 50.0)
+                .len(),
+            1
+        );
+
+        let mut wide = IncrementalPeakDetector::new(1, usize::MAX, 4);
+        let mut max = [0.0; 4];
+        assert_eq!(wide.push_row(&[1.0, 4.0, 2.0, 3.0], &mut max), None);
+        assert_eq!(wide.push_row(&[0.0; 4], &mut max), Some(0));
+        assert_eq!(max, [4.0; 4]);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds u16 range")]
+    fn a_bin_index_that_does_not_fit_a_peak_panics() {
+        all_peaks(1, 1).pick(&vec![0.0; 65_537], 1, 65_537, 50.0);
+    }
+
+    #[test]
+    fn the_last_bin_that_fits_a_peak_is_reported() {
+        let mut spec = vec![0.0; 65_536];
+        spec[65_535] = 1.0;
+        let peaks = all_peaks(1, 65_535).pick(&spec, 1, 65_536, 50.0);
+        assert_eq!(peaks.len(), 1);
+        assert_eq!(peaks[0].f_bin, 65_535);
+    }
+
+    #[test]
+    fn a_nan_floor_lets_no_peak_through() {
+        let mut picker = all_peaks(1, 1);
+        picker.cfg.min_magnitude_linear = Some(f32::NAN);
+        assert!(picker.pick(&[0.0, 1.0, 0.0], 1, 3, 50.0).is_empty());
+    }
+
+    /// On ARM the larger of a number and a signalling NaN is a NaN, which then
+    /// beat nothing.
+    #[test]
+    fn a_signalling_nan_hides_no_louder_cell() {
+        let nan = f32::from_bits(0x7FA0_0001);
+        let mut row = vec![0.0; 24];
+        row[..3].copy_from_slice(&[5.0, nan, 3.0]);
+        let mut picker = all_peaks(0, 2);
+        picker.cfg.min_magnitude_db = 0.5;
+        let peaks = picker.pick(&row, 1, 24, 50.0);
+        let found: Vec<(u16, f32)> = peaks.iter().map(|p| (p.f_bin, p.mag)).collect();
+        assert_eq!(found, [(0, 5.0)]);
+
+        for kf in [0, 2] {
+            let mut detector = IncrementalPeakDetector::new(1, kf, 24);
+            let mut max = vec![0.0; 24];
+            detector.push_row(&row, &mut max);
+            detector.push_row(&[0.0; 24], &mut max);
+            assert_eq!(max[0], 5.0);
+            assert_eq!(max[2], if kf == 0 { 3.0 } else { 5.0 });
+            assert!(!max[1].is_nan());
+        }
+    }
+
+    #[test]
+    fn second_of_is_exact_for_every_frame() {
+        let mut t = 0_u32;
+        while let Some(next) = t.checked_add(1 + t / 50_000) {
+            for t in [t, t / 125 * 125, (t / 125 * 125).saturating_sub(1)] {
+                assert_eq!(u64::from(second_of(t, 62.5)), u64::from(t) * 2 / 125, "{t}");
+            }
+            t = next;
+        }
+        assert_eq!(second_of(u32::MAX, 62.5), 68_719_476);
     }
 
     #[test]

@@ -35,11 +35,15 @@ pub(crate) const LOG_FLOOR_POWER: f32 = LOG_FLOOR * LOG_FLOOR;
 /// ≈ 500 ms of audio.
 pub(crate) const PROGRESS_INTERVAL: usize = 32;
 
-/// Frames an anchor must have *after* it before all of its targets are
-/// observed. Used only for `latency_ms` — emission timing in the
-/// incremental implementation is driven by anchor finalisation.
-pub(crate) fn lookahead_frames(target_zone_t: u16) -> u32 {
-    target_zone_t as u32 + PEAK_NEIGHBOURHOOD as u32 + libm::ceilf(FRAMES_PER_SEC) as u32
+/// Longest time, rounded up to a millisecond, from the first sample of an
+/// anchor's frame to the `push` that emits its hashes: the frame itself, and
+/// the frames after it until its last target is known to be one. Used only for
+/// `latency_ms` — emission timing in the incremental implementation is driven
+/// by anchor finalisation.
+pub(crate) fn latency_ms(target_zone_t: u16) -> u32 {
+    let second = libm::ceilf(FRAMES_PER_SEC) as u32;
+    let frames = u32::from(target_zone_t) + PEAK_NEIGHBOURHOOD as u32 + second;
+    ((frames * HOP as u32 + N_FFT as u32) * 1000).div_ceil(SR)
 }
 
 /// Build the shared pipeline's [`PeakCfg`](super::stream::PeakCfg) from a
@@ -60,7 +64,7 @@ macro_rules! peak_cfg {
 }
 pub(crate) use peak_cfg;
 
-/// Validate offline-extract inputs: finite samples, input-size cap,
+/// Validate offline-extract inputs: samples in range, input-size cap,
 /// expected sample rate, minimum length — in that order.
 ///
 /// Error precedence is part of the contract (pinned by each
@@ -72,7 +76,7 @@ pub(crate) fn check_extract_preamble(
     min_samples: usize,
     max_input: Option<usize>,
 ) -> Result<()> {
-    crate::pcm::reject_non_finite(samples)?;
+    crate::pcm::check_samples(samples)?;
     if let Some(limit) = max_input
         && samples.len() > limit
     {
@@ -159,12 +163,14 @@ impl FrontEnd {
     /// input, pick peaks while reporting progress, then build and sort the
     /// hashes.
     ///
+    /// `FRACTIONS` says whether the hashes depend on the fractions of the
+    /// peaks; they are 0 otherwise.
     /// `build_hashes` turns the `(t, f)`-sorted peaks into hashes in their
     /// deterministic output order (round-trip and golden tests). Progress is reported as `0.0`, the front-end's own
     /// frame-by-frame values scaled to `0.7`, `0.80`, `0.90`, then `1.0`; an
     /// input shorter than one frame reports `0.0` then `1.0` and yields no
     /// hashes.
-    pub(crate) fn extract_hashes<H>(
+    pub(crate) fn extract_hashes<H, const FRACTIONS: bool>(
         &mut self,
         samples: &[f32],
         rate: SampleRate,
@@ -181,7 +187,7 @@ impl FrontEnd {
         // 20 · log10(sqrt(p)) ≡ 10 · log10(p).
         // The STFT → dB → peak-pick phase is ~70 % of the work; it reports
         // its own progress as frames are processed.
-        let (n_frames, peaks) = self.pick_peaks(
+        let (n_frames, peaks) = self.pick_peaks::<FRACTIONS>(
             samples,
             FRAMES_PER_SEC,
             LOG_FLOOR_POWER,
@@ -213,7 +219,7 @@ impl FrontEnd {
         max_input: Option<usize>,
     ) -> Result<Vec<Peak>> {
         check_extract_preamble(samples, rate, SR, MIN_SAMPLES, max_input)?;
-        let (_, peaks) = self.pick_peaks(
+        let (_, peaks) = self.pick_peaks::<true>(
             samples,
             FRAMES_PER_SEC,
             LOG_FLOOR_POWER,
@@ -233,7 +239,7 @@ impl FrontEnd {
     /// peaks are picked — as the frames are processed, not after (the
     /// values used to be replayed once the whole phase had finished).
     /// Nothing is reported for an input shorter than one frame.
-    fn pick_peaks(
+    fn pick_peaks<const FRACTIONS: bool>(
         &mut self,
         samples: &[f32],
         frames_per_sec: f32,
@@ -249,7 +255,7 @@ impl FrontEnd {
         }
         let n_fft = self.stft.config().n_fft;
         let hop = self.stft.config().hop;
-        let scale = PowerDb {
+        let scale = PowerDb::<FRACTIONS> {
             floor: log_floor_power,
             factor: crate::dsp::DB_LOG2_FACTOR,
         };

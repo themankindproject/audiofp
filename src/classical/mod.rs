@@ -1,14 +1,13 @@
 //! Classical (DSP-only) fingerprinters.
 //!
-//! Three independent extractors, all `no_std + alloc` in API shape.
+//! Three independent extractors, all `no_std + alloc`, bare metal included.
 //! Each makes a different storage / robustness tradeoff; pick the one
-//! that matches your workload. The current FFT dependency chain still
-//! keeps the no_std path host-only today:
+//! that matches your workload:
 //!
 //! | Algorithm   | Output                  | Sample rate | Frame rate | Storage / sec       | Best for                                |
 //! | ----------- | ----------------------- | ----------- | ---------- | ------------------- | --------------------------------------- |
 //! | [`Wang`]    | Anchor-target landmarks | 8 kHz       | 62.5 fps   | ~2.4 KB (fan-out 10)| Music ID, Shazam-style                  |
-//! | [`Panako`]  | Triplet hashes          | 8 kHz       | 62.5 fps   | ~2.0 KB (fan-out 5) | Music ID with a tempo search            |
+//! | [`Panako`]  | Triplet hashes          | 8 kHz       | 62.5 fps   | ≤ 1.8 KB (fan-out 5)| Music ID with a tempo search            |
 //! | [`Haitsma`] | 32 sign bits / frame    | 5 kHz       | 78.125 fps | 312 B               | Compact dense IDs, fastest extraction   |
 //!
 //! Each fingerprinter has an offline ([`crate::Fingerprinter`]) and a
@@ -39,9 +38,11 @@ pub use wang::{StreamingWang, Wang, WangConfig, WangFingerprint, WangHash};
 /// safe bounds: min-1 floors prevent underflow/empty output, ceilings
 /// prevent OOM from extreme values, and zero-value limits are rejected
 /// (they would reject all inputs/outputs).
+///
+/// `$min_zone_t` is the smallest `target_zone_t` that has room for a target.
 macro_rules! sanitize_cfg {
-    ($cfg:expr) => {{
-        $cfg.target_zone_t = $cfg.target_zone_t.clamp(1, 512);
+    ($cfg:expr, $min_zone_t:expr) => {{
+        $cfg.target_zone_t = $cfg.target_zone_t.clamp($min_zone_t, 512);
         $cfg.fan_out = $cfg.fan_out.clamp(1, 64);
         $cfg.peaks_per_sec = $cfg.peaks_per_sec.clamp(1, 500);
         if $cfg.max_input_samples == Some(0) {

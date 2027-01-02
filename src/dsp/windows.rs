@@ -11,6 +11,7 @@ use libm::cosf;
 
 /// Selects which tapered window to apply to each STFT frame.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum WindowKind {
     /// `0.5 - 0.5 cos(2π n / N)`. Smooth, low spectral leakage; the default
     /// for almost every audio fingerprinting algorithm.
@@ -112,6 +113,25 @@ mod tests {
         let w = make_window(WindowKind::Blackman, 512);
         // Periodic Blackman at n=0 evaluates to 0.42 - 0.5 + 0.08 = 0.0.
         assert!(w[0].abs() < 1e-5);
+    }
+
+    /// Against the formulas in the docs, in `f64`.
+    #[test]
+    fn windows_follow_their_formulas() {
+        for n in [2_usize, 7, 256, 1024] {
+            for (kind, [a, b, c]) in [
+                (WindowKind::Hann, [0.5, 0.5, 0.0]),
+                (WindowKind::Hamming, [0.54, 0.46, 0.0]),
+                (WindowKind::Blackman, [0.42, 0.5, 0.08]),
+            ] {
+                for (k, &got) in make_window(kind, n).iter().enumerate() {
+                    let x = core::f64::consts::TAU * k as f64 / n as f64;
+                    let want = a - b * libm::cos(x) + c * libm::cos(2.0 * x);
+                    let error = (f64::from(got) - want).abs();
+                    assert!(error < 1e-6, "{kind:?} n={n} k={k}: {got}, want {want}");
+                }
+            }
+        }
     }
 
     #[test]

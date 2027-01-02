@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 
 use crate::classical::landmark_common::{
     FRAMES_PER_SEC, FrontEnd, HOP, LOG_FLOOR_POWER, MIN_SAMPLES, N_FFT, PEAK_NEIGHBOURHOOD, SR,
-    check_peaks, lookahead_frames, peak_cfg,
+    check_peaks, latency_ms, peak_cfg,
 };
 use crate::classical::stream;
 use crate::dsp::peaks::Peak;
@@ -225,7 +225,7 @@ impl Wang {
     /// to prevent OOM from extreme values.
     #[must_use]
     pub fn new(mut cfg: WangConfig) -> Self {
-        crate::classical::sanitize_cfg!(cfg);
+        crate::classical::sanitize_cfg!(cfg, 1);
         let frontend = FrontEnd::new(
             N_FFT,
             HOP,
@@ -255,7 +255,7 @@ impl Wang {
         progress: F,
     ) -> Result<WangFingerprint> {
         let cfg = &self.cfg;
-        let hashes = self.frontend.extract_hashes(
+        let hashes = self.frontend.extract_hashes::<_, false>(
             samples,
             rate,
             cfg.max_input_samples,
@@ -478,7 +478,7 @@ fn quantise_freq(bin: u16) -> u32 {
 /// ```
 pub struct StreamingWang {
     cfg: WangConfig,
-    core: stream::StreamCore<WangHash>,
+    core: stream::StreamCore<WangHash, false>,
 }
 
 impl core::fmt::Debug for StreamingWang {
@@ -504,7 +504,7 @@ impl StreamingWang {
     /// to prevent OOM from extreme values.
     #[must_use]
     pub fn new(mut cfg: WangConfig) -> Self {
-        crate::classical::sanitize_cfg!(cfg);
+        crate::classical::sanitize_cfg!(cfg, 1);
         Self {
             cfg: cfg.clone(),
             core: stream::StreamCore::new(
@@ -514,11 +514,7 @@ impl StreamingWang {
                 PEAK_NEIGHBOURHOOD,
                 LOG_FLOOR_POWER,
                 stream::Zone::Inclusive,
-                // Pool buffers pre-reserved at the pop-time size
-                // (`2·fan_out + 2`, see `StreamCore::new`) so they never
-                // regrow — not even on first use.
-                2 * cfg.fan_out as usize + 2,
-                stream::TARGETS_POOL_PREFILL,
+                peak_cfg!(cfg),
             ),
         }
     }
@@ -657,8 +653,19 @@ impl StreamingFingerprinter for StreamingWang {
         Ok(self.run_with(stream::Step::Flush, callback))
     }
 
+    fn flush_complete(&mut self) -> Result<Vec<(TimestampMs, Self::Frame)>> {
+        Self::flush_complete(self)
+    }
+
+    fn flush_complete_with<F>(&mut self, callback: F) -> Result<usize>
+    where
+        F: FnMut(TimestampMs, &Self::Frame),
+    {
+        Self::flush_complete_with(self, callback)
+    }
+
     fn latency_ms(&self) -> u32 {
-        (lookahead_frames(self.cfg.target_zone_t) * HOP as u32 * 1000) / SR
+        latency_ms(self.cfg.target_zone_t)
     }
 }
 
@@ -678,6 +685,7 @@ mod tests {
 
     /// Targets lie 1 to 63 frames after their anchor.
     const LAST_ZONE_FRAME: u32 = 63;
+    const MIN_ZONE_T: u16 = 1;
     /// About a second of anchors, at 30 a second.
     const MAX_WAITING_ANCHORS: usize = 40;
 
@@ -1062,7 +1070,7 @@ mod tests {
 
         // (63 target zone + 15 picker + 63 bucket) frames of 128 / 8000 s.
         let s = StreamingWang::default();
-        assert_eq!(s.latency_ms(), 2_256);
+        assert_eq!(s.latency_ms(), 2_384);
     }
 
     // ── Performance regression: zero-alloc push_with contract ──

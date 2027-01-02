@@ -277,12 +277,17 @@ impl core::fmt::Debug for ShortTimeFFT {
     }
 }
 
+/// Longest window [`ShortTimeFFT`] and
+/// [`MelFilterBank`](super::mel::MelFilterBank) take, and the longest whose
+/// bins an `f32` can count. At 44.1 kHz it lasts six minutes.
+pub(super) const MAX_N_FFT: usize = 1 << 24;
+
 impl ShortTimeFFT {
     /// Plan an STFT.
     ///
     /// # Panics
     ///
-    /// Panics if `cfg.n_fft` is zero or not a power of two, or if
+    /// Panics if `cfg.n_fft` is zero, above 2²⁴ or not a power of two, or if
     /// `cfg.hop` is zero or larger than `cfg.n_fft`.
     #[must_use]
     pub fn new(cfg: StftConfig) -> Self {
@@ -294,12 +299,18 @@ impl ShortTimeFFT {
     ///
     /// # Errors
     ///
-    /// - `n_fft` is zero or not a power of two
+    /// - `n_fft` is zero, above 2²⁴ or not a power of two
     /// - `hop` is zero or larger than `n_fft`
     pub fn try_new(cfg: StftConfig) -> crate::Result<Self> {
         if cfg.n_fft == 0 || !cfg.n_fft.is_power_of_two() {
             return Err(crate::AfpError::Config(alloc::format!(
                 "n_fft must be a non-zero power of two, got {}",
+                cfg.n_fft
+            )));
+        }
+        if cfg.n_fft > MAX_N_FFT {
+            return Err(crate::AfpError::Config(alloc::format!(
+                "n_fft must be at most {MAX_N_FFT}, got {}",
                 cfg.n_fft
             )));
         }
@@ -480,12 +491,7 @@ impl ShortTimeFFT {
     /// Compute the magnitude spectrogram of `samples` into a single
     /// contiguous `Vec<f32>` of shape `(n_frames, n_bins)` (row-major).
     ///
-    /// Returns `(data, n_frames, n_bins)`. Far cheaper than [`magnitude_flat`]
-    /// for large inputs because it does a single allocation instead of
-    /// one per frame, and it lets downstream consumers slice the
-    /// spectrogram directly without indirection.
-    ///
-    /// [`magnitude_flat`]: ShortTimeFFT::magnitude_flat
+    /// Returns `(data, n_frames, n_bins)`.
     ///
     /// # Example
     ///
@@ -849,6 +855,17 @@ mod tests {
         assert_eq!(s.n_bins(), 513);
         // center=true, hop=256: 16000 / 256 + 1 = 63
         assert_eq!(s.n_frames(16_000), 63);
+    }
+
+    #[test]
+    fn a_window_too_long_to_hold_is_an_error() {
+        for bits in [25, 40, 61, usize::BITS - 1] {
+            let Some(n_fft) = 1_usize.checked_shl(bits) else {
+                continue;
+            };
+            let built = ShortTimeFFT::try_new(StftConfig::new(n_fft));
+            assert!(matches!(built, Err(crate::AfpError::Config(_))), "2^{bits}");
+        }
     }
 
     #[test]

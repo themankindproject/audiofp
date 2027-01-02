@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 
 use wide::f32x8;
 
-use super::peaks::{Peak, has_nan, hmax_padded};
+use super::peaks::{Peak, has_nan, hmax_padded, quiet_nans};
 use super::simd::{load8, log2_lanes};
 
 /// How the cells of a spectrogram relate to the magnitudes of its peaks.
@@ -24,6 +24,10 @@ pub(crate) trait Scale: Copy {
     /// Two cells further apart than this, relatively, have magnitudes in the
     /// same strict order.
     const MARGIN: f32;
+
+    /// Whether peaks get their fractions ([`Peak::f_frac`], [`Peak::t_frac`]).
+    /// They stay 0 otherwise.
+    const FRACTIONS: bool;
 
     /// The cells as they are compared.
     fn cells(self, row: f32x8) -> f32x8;
@@ -51,6 +55,7 @@ pub(crate) struct Plain;
 
 impl Scale for Plain {
     const MARGIN: f32 = 0.0;
+    const FRACTIONS: bool = true;
 
     #[inline(always)]
     fn cells(self, row: f32x8) -> f32x8 {
@@ -80,15 +85,19 @@ impl Scale for Plain {
 /// so the louder of two powers never has the smaller dB value, and powers can
 /// be compared instead of converted. Only a tie needs the conversion: powers a
 /// few units in the last place apart can share a dB value.
+///
+/// Wang hashes have no use for `FRACTIONS`, and where whole rows are peaks, in
+/// a train of clicks, those cost a fifth of the time.
 #[derive(Clone, Copy)]
-pub(crate) struct PowerDb {
+pub(crate) struct PowerDb<const FRACTIONS: bool> {
     pub(crate) floor: f32,
     pub(crate) factor: f32,
 }
 
-impl Scale for PowerDb {
+impl<const FRACTIONS: bool> Scale for PowerDb<FRACTIONS> {
     /// Ten times what the largest rounding error, 5.3e-5 dB, asks for.
     const MARGIN: f32 = 1.0 / 4096.0;
+    const FRACTIONS: bool = FRACTIONS;
 
     #[inline(always)]
     fn cells(self, row: f32x8) -> f32x8 {
@@ -127,55 +136,64 @@ struct Candidate {
     t_frame: u32,
     f_bin: u16,
     cell: f32,
-    /// The cells next to it, by bin and by row; NaN if there is none.
+}
+
+/// The cells next to a candidate, by bin and by row; NaN if there is none.
+#[derive(Clone, Copy)]
+struct Neighbours {
     by_bin: [f32; 2],
     by_row: [f32; 2],
 }
 
-impl Candidate {
-    /// For `cell` in bin `f` of `row`, which is row `t` and comes after the row
-    /// `newest`.
+impl Neighbours {
+    /// For bin `f` of `row`, which is row `t` and comes after the row `newest`.
     #[inline]
-    fn new<S: Scale>(
-        scale: S,
-        (t, f): (usize, usize),
-        cell: f32,
-        row: &[f32],
-        newest: &[f32],
-    ) -> Self {
+    fn new<S: Scale>(scale: S, (t, f): (usize, usize), row: &[f32], newest: &[f32]) -> Self {
         let cell_at = |row: &[f32], f: usize| {
             let value = row.get(f);
             value.map_or(f32::NAN, |&value| one_cell(scale, value))
         };
         let before = if t == 0 { f32::NAN } else { cell_at(newest, f) };
         Self {
-            t_frame: t as u32,
-            f_bin: f as u16,
-            cell,
             by_bin: [cell_at(row, f.wrapping_sub(1)), cell_at(row, f + 1)],
             by_row: [before, f32::NAN],
         }
     }
+}
 
-    /// The peak this is, unless it is no louder than `min`.
+impl Candidate {
+    /// The peak this is, unless it is no louder than `min`. Its fractions are
+    /// 0 without `neighbours`.
     #[inline]
-    fn peak<S: Scale>(&self, scale: S, min: f32) -> Option<Peak> {
-        let ([below, above], [before, after]) = (self.by_bin, self.by_row);
-        let cells = [self.cell, below, above, before, after, 0.0, 0.0, 0.0];
-        let magnitudes = scale.magnitudes(f32x8::from(cells)).to_array();
-        let mag = magnitudes[0];
-        let neighbour = |i: usize| {
-            if cells[i].is_nan() {
-                f32::NAN
-            } else {
-                magnitudes[i]
+    fn peak<S: Scale>(&self, scale: S, min: f32, neighbours: Option<&Neighbours>) -> Option<Peak> {
+        let (mag, f_frac, t_frac) = match neighbours {
+            None => (scale.magnitude(self.cell), 0, 0),
+            Some(&Neighbours {
+                by_bin: [below, above],
+                by_row: [before, after],
+            }) => {
+                let cells = [self.cell, below, above, before, after, 0.0, 0.0, 0.0];
+                let magnitudes = scale.magnitudes(f32x8::from(cells)).to_array();
+                let mag = magnitudes[0];
+                let neighbour = |i: usize| {
+                    if cells[i].is_nan() {
+                        f32::NAN
+                    } else {
+                        magnitudes[i]
+                    }
+                };
+                (
+                    mag,
+                    vertex(neighbour(1), mag, neighbour(2)),
+                    vertex(neighbour(3), mag, neighbour(4)),
+                )
             }
         };
-        (mag > min).then(|| Peak {
+        (mag > min).then_some(Peak {
             t_frame: self.t_frame,
             f_bin: self.f_bin,
-            f_frac: vertex(neighbour(1), mag, neighbour(2)),
-            t_frac: vertex(neighbour(3), mag, neighbour(4)),
+            f_frac,
+            t_frac,
             mag,
         })
     }
@@ -189,7 +207,11 @@ fn vertex(before: f32, at: f32, after: f32) -> i8 {
     let bend = before - 2.0 * at + after;
     let top = 0.5 * (before - after) / bend;
     if bend < 0.0 && top.is_finite() {
-        libm::floorf(top * 256.0 + 0.5).clamp(-128.0, 127.0) as i8
+        // The floor, by way of an integer: `libm::floorf` is a call, and this
+        // runs for every cell of a plateau.
+        let steps = (top * 256.0 + 0.5).clamp(-128.0, 127.0);
+        let whole = steps as i32;
+        (whole - i32::from(steps < whole as f32)) as i8
     } else {
         0
     }
@@ -205,10 +227,14 @@ pub(crate) struct PeakScan {
     maxima: Vec<f32>,
     /// The row being worked on, with `kf` cells of `-inf` at either end.
     padded: Vec<f32>,
-    /// The newest row as it was given.
-    newest: Vec<f32>,
-    /// In `(t_frame, f_bin)` order.
+    /// In `(t_frame, f_bin)` order, from `first` on. What is before that is
+    /// done with.
     waiting: Vec<Candidate>,
+    first: usize,
+    /// What the fractions of each waiting candidate need; empty without them.
+    neighbours: Vec<Neighbours>,
+    /// The newest row as it was given, for the same purpose.
+    newest: Vec<f32>,
     /// Rows pushed so far. Overflows after 2^32 of them (a debug panic, a wrap
     /// in release).
     n_rows: u32,
@@ -224,10 +250,17 @@ impl PeakScan {
             n_bins: 0,
             maxima: Vec::new(),
             padded: Vec::new(),
-            newest: Vec::new(),
             waiting: Vec::new(),
+            first: 0,
+            neighbours: Vec::new(),
+            newest: Vec::new(),
             n_rows: 0,
         }
+    }
+
+    /// Change the size of the boxes. Call [`begin`](Self::begin) after it.
+    pub(crate) fn set_box(&mut self, kt: usize, kf: usize) {
+        (self.kt, self.kf) = (kt, kf);
     }
 
     /// Start over, with rows of `n_bins` cells. Nothing later allocates,
@@ -237,8 +270,13 @@ impl PeakScan {
         self.maxima.resize((self.kt + 1) * n_bins, 0.0);
         self.padded.resize(n_bins + 2 * self.kf, 0.0);
         self.newest.resize(n_bins, 0.0);
+        // Those that are done with are never more than the others.
+        let room = 2 * (n_bins / (self.kf + 1) + 1);
         self.waiting.clear();
-        self.waiting.reserve(n_bins / (self.kf + 1) + 1);
+        self.waiting.reserve(room);
+        self.first = 0;
+        self.neighbours.clear();
+        self.neighbours.reserve(room);
         self.n_rows = 0;
     }
 
@@ -247,10 +285,18 @@ impl PeakScan {
         self.n_rows
     }
 
+    /// Count `rows` rows that were never pushed, before the first one.
+    #[cfg(test)]
+    pub(crate) fn skip_rows(&mut self, rows: u32) {
+        assert_eq!(self.n_rows, 0);
+        self.maxima.fill(f32::NEG_INFINITY);
+        self.n_rows = rows;
+    }
+
     /// Candidates waiting for later rows.
     #[cfg(test)]
     pub(crate) fn n_waiting(&self) -> usize {
-        self.waiting.len()
+        self.waiting.len() - self.first
     }
 
     /// Take the next row and `emit` the peaks it completes: those of the row
@@ -270,45 +316,79 @@ impl PeakScan {
             n_bins,
             maxima,
             waiting,
+            neighbours,
             newest,
             ..
         } = self;
         let least = scale.least_cell(min);
-        let mut check = |f: usize, cell: f32| {
-            let mut above = rows_back(t, *kt).map(|row| maxima[row * *n_bins + f]);
-            if above.any(|max| beats(scale, max, cell)) {
-                return;
+        let maxima = &maxima[..];
+        let beaten_by_any = |f: usize, cell: f32| {
+            rows_back(t, *kt).any(|row| beats(scale, maxima[row * *n_bins + f], cell))
+        };
+        let mut wait = |f: usize, cell: f32| {
+            waiting.push(Candidate {
+                t_frame: t as u32,
+                f_bin: f as u16,
+                cell,
+            });
+            if S::FRACTIONS {
+                neighbours.push(Neighbours::new(scale, (t, f), row, newest));
             }
-            waiting.push(Candidate::new(scale, (t, f), cell, row, newest));
         };
         // Most cells are far below the maximum of their own row or of the one
-        // before, and eight at a time are ruled out here. (Row 0 has none
-        // before it and is compared with itself twice, as every row is when
-        // `kt` is 0.)
-        let own = &maxima[t % (*kt + 1) * *n_bins..][..*n_bins];
-        let before = &maxima[t.saturating_sub(1) % (*kt + 1) * *n_bins..][..*n_bins];
+        // before, and eight at a time are ruled out here, then by the older
+        // rows. (Row 0 has none before it and is compared with itself twice, as
+        // every row is when `kt` is 0.)
+        let maxima_of = |row: usize| &maxima[row * *n_bins..][..*n_bins];
+        let own = maxima_of(t % (*kt + 1));
+        let before = maxima_of(t.saturating_sub(1) % (*kt + 1));
         let whole = row.len() - row.len() % 8;
         for at in (0..whole).step_by(8) {
             let cells = scale.cells(load8(row, at));
             // `>` is false for a NaN on either side: a window of NaNs alone
             // beats nothing.
             let limit = cells * f32x8::splat(1.0 + S::MARGIN);
-            let beaten = load8(own, at).simd_gt(limit) | load8(before, at).simd_gt(limit);
-            let mut bits = (!beaten & cells.simd_ge(f32x8::splat(least))).to_bitmask();
+            let (own, before) = (load8(own, at), load8(before, at));
+            let mut beaten = own.simd_gt(limit) | before.simd_gt(limit);
+            let counts = cells.simd_ge(f32x8::splat(least));
+            let mut bits = (!beaten & counts).to_bitmask();
+            // One cell is soon compared with the older rows. Several are where
+            // a whole row is level, in a click, and there they are compared at
+            // once, until some are left that none of those rows beats.
+            let mut unsure = bits;
+            if bits & bits.wrapping_sub(1) != 0 {
+                let mut louder = own.simd_gt(cells) | before.simd_gt(cells);
+                for row in rows_back(t, *kt).skip(2) {
+                    let max = load8(maxima_of(row), at);
+                    beaten |= max.simd_gt(limit);
+                    louder |= max.simd_gt(cells);
+                    if (!beaten & counts).none() {
+                        break;
+                    }
+                }
+                bits = (!beaten & counts).to_bitmask();
+                // Louder, but within the margin: these may tie.
+                unsure = louder.to_bitmask();
+            }
             let cells = cells.to_array();
             while bits != 0 {
                 let lane = bits.trailing_zeros() as usize;
-                check(at + lane, cells[lane]);
+                let (f, cell) = (at + lane, cells[lane]);
+                if unsure >> lane & 1 == 0 || !beaten_by_any(f, cell) {
+                    wait(f, cell);
+                }
                 bits &= bits - 1;
             }
         }
         for (f, &value) in row.iter().enumerate().skip(whole) {
             let cell = one_cell(scale, value);
-            if cell >= least {
-                check(f, cell);
+            if cell >= least && !beaten_by_any(f, cell) {
+                wait(f, cell);
             }
         }
-        newest.copy_from_slice(row);
+        if S::FRACTIONS {
+            newest.copy_from_slice(row);
+        }
         if *kt == 0 {
             self.finish(scale, min, emit);
         }
@@ -330,23 +410,21 @@ impl PeakScan {
         mut emit: impl FnMut(Peak),
     ) {
         let t = self.take_row(Plain, magnitudes);
-        let maxima = &self.maxima[t % (self.kt + 1) * self.n_bins..][..self.n_bins];
-        self.waiting.retain_mut(|waiting| {
-            let f = usize::from(waiting.f_bin);
-            if t - waiting.t_frame as usize == 1 {
-                waiting.by_row[1] = one_cell(scale, row[f]);
-            }
-            let beaten = maxima[f] > scale.magnitude(waiting.cell);
-            !beaten
-        });
+        self.drop_beaten::<S>(t, |max, cell| max > scale.magnitude(cell));
+        self.meet_next_row(scale, t, row);
         self.finish(scale, min, &mut emit);
         for (f, &mag) in magnitudes.iter().enumerate() {
             let mut rows = rows_back(t, self.kt).map(|row| self.maxima[row * self.n_bins + f]);
             let own = rows.next().is_some_and(|max| max > mag);
             if mag > min && !own && !rows.any(|max| scale.magnitude(max) > mag) {
-                let cell = one_cell(scale, row[f]);
-                let candidate = Candidate::new(scale, (t, f), cell, row, &self.newest);
-                let peak = candidate.peak(scale, f32::NEG_INFINITY);
+                let candidate = Candidate {
+                    t_frame: t as u32,
+                    f_bin: f as u16,
+                    cell: one_cell(scale, row[f]),
+                };
+                let beside =
+                    S::FRACTIONS.then(|| Neighbours::new(scale, (t, f), row, &self.newest));
+                let peak = candidate.peak(scale, f32::NEG_INFINITY, beside.as_ref());
                 peak.map(|peak| Peak { mag, ..peak }).map(&mut emit);
             }
         }
@@ -356,10 +434,12 @@ impl PeakScan {
     /// at a pause in it. Rows pushed after a pause are compared with those
     /// before it as if there had been none.
     pub(crate) fn finish<S: Scale>(&mut self, scale: S, min: f32, emit: impl FnMut(Peak)) {
-        let peaks = self.waiting.drain(..);
+        let mut beside = self.neighbours.drain(..).skip(self.first);
+        let peaks = self.waiting.drain(..).skip(self.first);
         peaks
-            .filter_map(|waiting| waiting.peak(scale, min))
+            .filter_map(|waiting| waiting.peak(scale, min, beside.next().as_ref()))
             .for_each(emit);
+        self.first = 0;
     }
 
     /// Write the horizontal maxima of the next row and return its index.
@@ -384,6 +464,7 @@ impl PeakScan {
         if scale.nan_free(row) {
             hmax_padded::<true>(self.kf, &mut self.padded, out);
         } else {
+            quiet_nans(&mut self.padded);
             hmax_padded::<false>(self.kf, &mut self.padded, out);
         }
         t
@@ -400,23 +481,63 @@ impl PeakScan {
         min: f32,
         emit: &mut impl FnMut(Peak),
     ) {
-        let kt = self.kt;
-        let maxima = &self.maxima[t % (kt + 1) * self.n_bins..][..self.n_bins];
-        self.waiting.retain_mut(|waiting| {
-            let f = usize::from(waiting.f_bin);
-            if beats(scale, maxima[f], waiting.cell) {
-                return false;
+        self.drop_beaten::<S>(t, |max, cell| beats(scale, max, cell));
+        self.meet_next_row(scale, t, row);
+        while let Some(waiting) = self.waiting.get(self.first)
+            && t - waiting.t_frame as usize >= self.kt
+        {
+            let beside = self.neighbours.get(self.first);
+            waiting.peak(scale, min, beside).map(&mut *emit);
+            self.first += 1;
+        }
+        // Moving the others up for each of these would, in a steady tone, move
+        // every candidate once per row.
+        if 2 * self.first >= self.waiting.len() {
+            self.waiting.drain(..self.first);
+            self.neighbours
+                .drain(..self.first.min(self.neighbours.len()));
+            self.first = 0;
+        }
+    }
+
+    /// Drop the waiting candidates whose cell is `beaten` by the maximum of row
+    /// `t` around it.
+    #[inline(always)]
+    fn drop_beaten<S: Scale>(&mut self, t: usize, beaten: impl Fn(f32, f32) -> bool) {
+        let maxima = &self.maxima[t % (self.kt + 1) * self.n_bins..][..self.n_bins];
+        let mut kept = self.first;
+        for at in self.first..self.waiting.len() {
+            let waiting = self.waiting[at];
+            if beaten(maxima[usize::from(waiting.f_bin)], waiting.cell) {
+                continue;
             }
-            let age = t - waiting.t_frame as usize;
-            if age == 1 {
-                waiting.by_row[1] = one_cell(scale, row[f]);
+            if kept != at {
+                self.waiting[kept] = waiting;
+                if S::FRACTIONS {
+                    self.neighbours[kept] = self.neighbours[at];
+                }
             }
-            let ripe = age >= kt;
-            if ripe && let Some(peak) = waiting.peak(scale, min) {
-                emit(peak);
+            kept += 1;
+        }
+        self.waiting.truncate(kept);
+        self.neighbours.truncate(kept);
+    }
+
+    /// Tell the candidates of the row before `row`, which is row `t`, about
+    /// their new neighbour.
+    #[inline(always)]
+    fn meet_next_row<S: Scale>(&mut self, scale: S, t: usize, row: &[f32]) {
+        if !S::FRACTIONS {
+            return;
+        }
+        let waiting = &self.waiting[self.first..];
+        let neighbours = &mut self.neighbours[self.first..];
+        for (waiting, beside) in waiting.iter().zip(neighbours).rev() {
+            if t - waiting.t_frame as usize != 1 {
+                break;
             }
-            !ripe
-        });
+            beside.by_row[1] = one_cell(scale, row[usize::from(waiting.f_bin)]);
+        }
     }
 }
 
@@ -424,10 +545,13 @@ impl PeakScan {
 #[inline(always)]
 fn rows_back(t: usize, kt: usize) -> impl Iterator<Item = usize> {
     let newest = t % (kt + 1);
-    (0..=newest)
-        .rev()
-        .chain((newest + 1..=kt).rev())
-        .take(t.min(kt) + 1)
+    (0..=t.min(kt)).map(move |back| {
+        if back <= newest {
+            newest - back
+        } else {
+            newest + kt + 1 - back
+        }
+    })
 }
 
 #[inline(always)]
@@ -440,7 +564,7 @@ mod tests {
     use super::*;
     use crate::dsp::DB_LOG2_FACTOR;
 
-    const SCALE: PowerDb = PowerDb {
+    const SCALE: PowerDb<true> = PowerDb {
         floor: 1e-12,
         factor: DB_LOG2_FACTOR,
     };
@@ -712,7 +836,7 @@ mod tests {
             let first = cells[0];
             assert!(db.to_array().is_sorted(), "from {first:e}");
             assert_eq!(db.to_array()[0], SCALE.magnitude(first));
-            let above = first * (1.0 + PowerDb::MARGIN);
+            let above = first * (1.0 + PowerDb::<true>::MARGIN);
             assert!(SCALE.magnitude(above) > SCALE.magnitude(first), "{first:e}");
         }
     }

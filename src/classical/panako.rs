@@ -44,7 +44,7 @@
 //!
 //! 1. **Front-end.** Six uses a Constant-Q transform; this crate uses a
 //!    Hann-windowed STFT (same front-end as [`super::Wang`]) to share
-//!    the DSP stack. A CQT front-end is tracked under `future.md` §1.3.
+//!    the DSP stack.
 //! 2. **Time-ratio resolution.** Six 2021 quantises the ratio
 //!    `(t2 − t1) / (t3 − t1)` to 8 bits; this crate stores `β =
 //!    (t_c − t_b) / (t_c − t_a)` in 24 steps. As a result, this crate's
@@ -74,7 +74,7 @@ use wide::f32x8;
 
 use crate::classical::landmark_common::{
     FRAMES_PER_SEC, FrontEnd, HOP, LOG_FLOOR_POWER, MIN_SAMPLES, N_FFT, PEAK_NEIGHBOURHOOD, SR,
-    check_peaks, lookahead_frames, peak_cfg,
+    check_peaks, latency_ms, peak_cfg,
 };
 use crate::classical::stream;
 use crate::dsp::peaks::Peak;
@@ -138,9 +138,11 @@ pub struct PanakoConfig {
     /// Triplets emitted per anchor. Default 5; raising this fattens the
     /// hash database with marginally weaker triplets.
     pub fan_out: u16,
-    /// Maximum `Δt` between anchor and the *farther* target. Default 96.
+    /// Both targets are less than this many frames after the anchor: with the
+    /// default, 96, at most 95.
     pub target_zone_t: u16,
-    /// Maximum `|Δf|` between anchor and either target. Default 96.
+    /// Both targets are less than this many bins from the anchor, either way.
+    /// Default 96.
     pub target_zone_f: u16,
     /// Per-second cap on peak count. Default 30.
     pub peaks_per_sec: u16,
@@ -245,13 +247,14 @@ impl Default for Panako {
 impl Panako {
     /// Build a Panako extractor with the given config.
     ///
-    /// Clamps `target_zone_t` to a minimum of 1 and `fan_out` to a
-    /// minimum of 1 to prevent underflows/empty output from degenerate
+    /// Clamps `target_zone_t` to a minimum of 2 (see
+    /// [`PanakoConfig::target_zone_t`]) and `fan_out` to a minimum of 1 to
+    /// prevent underflows/empty output from degenerate
     /// configurations. Caps `target_zone_t` at 512 and `fan_out` at 64
     /// to prevent OOM from extreme values.
     #[must_use]
     pub fn new(mut cfg: PanakoConfig) -> Self {
-        crate::classical::sanitize_cfg!(cfg);
+        crate::classical::sanitize_cfg!(cfg, 2);
         let frontend = FrontEnd::new(
             N_FFT,
             HOP,
@@ -281,7 +284,7 @@ impl Panako {
         progress: F,
     ) -> Result<PanakoFingerprint> {
         let cfg = &self.cfg;
-        let hashes = self.frontend.extract_hashes(
+        let hashes = self.frontend.extract_hashes::<_, true>(
             samples,
             rate,
             cfg.max_input_samples,
@@ -366,11 +369,11 @@ impl Fingerprinter for Panako {
 struct MinByScoreOwned {
     b: Peak,
     c: Peak,
-    score: f32,
+    score: f64,
 }
 
 impl MinByScoreOwned {
-    fn new(b: &Peak, c: &Peak, score: f32) -> Self {
+    fn new(b: &Peak, c: &Peak, score: f64) -> Self {
         Self {
             b: *b,
             c: *c,
@@ -414,7 +417,7 @@ fn offer_pair(
     b: &Peak,
     c: &Peak,
 ) {
-    let candidate = MinByScoreOwned::new(b, c, b.mag + c.mag);
+    let candidate = MinByScoreOwned::new(b, c, f64::from(b.mag) + f64::from(c.mag));
     if heap.len() < fan_out {
         heap.push(candidate);
     } else if let Some(mut worst) = heap.peek_mut()
@@ -442,7 +445,7 @@ fn build_triplet_hashes(peaks: &[Peak], cfg: &PanakoConfig) -> Result<Vec<Panako
     let mut targets: Vec<&Peak> = Vec::with_capacity(64);
     let mut heap: alloc::collections::BinaryHeap<MinByScoreOwned> =
         alloc::collections::BinaryHeap::with_capacity(fan_out + 1);
-    let mut triplets: Vec<(Peak, Peak, f32)> = Vec::with_capacity(fan_out);
+    let mut triplets: Vec<(Peak, Peak, f64)> = Vec::with_capacity(fan_out);
     let mut suffix_max: Vec<f32> = Vec::with_capacity(64);
 
     for (i, anchor) in peaks.iter().enumerate() {
@@ -463,6 +466,18 @@ fn build_triplet_hashes(peaks: &[Peak], cfg: &PanakoConfig) -> Result<Vec<Panako
                 continue;
             }
             targets.push(target);
+        }
+        // A pair with a target that `2 * fan_out` others beat is beaten by
+        // `2 * fan_out - 1` pairs.
+        let cap = 2 * fan_out;
+        if targets.len() > cap {
+            targets.select_nth_unstable_by(cap - 1, |a, b| {
+                b.mag
+                    .total_cmp(&a.mag)
+                    .then_with(|| (b.t_frame, b.f_bin).cmp(&(a.t_frame, a.f_bin)))
+            });
+            targets.truncate(cap);
+            targets.sort_unstable_by_key(|p| (p.t_frame, p.f_bin));
         }
 
         // Heap-based top-K over (b, c) tuples, scored by `b.mag + c.mag`.
@@ -485,7 +500,7 @@ fn build_triplet_hashes(peaks: &[Peak], cfg: &PanakoConfig) -> Result<Vec<Panako
             if heap.len() >= fan_out
                 && heap
                     .peek()
-                    .is_some_and(|min| b.mag + suffix_max[j + 1] < min.score)
+                    .is_some_and(|min| f64::from(b.mag) + f64::from(suffix_max[j + 1]) < min.score)
             {
                 continue;
             }
@@ -596,12 +611,12 @@ fn pack_triplet(a: &Peak, b: &Peak, c: &Peak) -> u32 {
 /// only the Panako-specific triplet emission.
 pub struct StreamingPanako {
     cfg: PanakoConfig,
-    core: stream::StreamCore<PanakoHash>,
+    core: stream::StreamCore<PanakoHash, true>,
     /// Pooled triplet-selection heap across anchors (`emit_anchor` clears
     /// per anchor, capacity retained) — steady-state zero-alloc.
     emit_heap: alloc::collections::BinaryHeap<MinByScoreOwned>,
     /// Pooled top-K scratch across anchors (cleared per anchor).
-    emit_scratch: Vec<(Peak, Peak, f32)>,
+    emit_scratch: Vec<(Peak, Peak, f64)>,
 }
 
 impl core::fmt::Debug for StreamingPanako {
@@ -623,13 +638,14 @@ impl Default for StreamingPanako {
 impl StreamingPanako {
     /// Build a streaming Panako extractor with the given config.
     ///
-    /// Clamps `target_zone_t` to a minimum of 1 and `fan_out` to a
-    /// minimum of 1 to prevent underflows/empty output from degenerate
+    /// Clamps `target_zone_t` to a minimum of 2 (see
+    /// [`PanakoConfig::target_zone_t`]) and `fan_out` to a minimum of 1 to
+    /// prevent underflows/empty output from degenerate
     /// configurations. Caps `target_zone_t` at 512 and `fan_out` at 64
     /// to prevent OOM from extreme values.
     #[must_use]
     pub fn new(mut cfg: PanakoConfig) -> Self {
-        crate::classical::sanitize_cfg!(cfg);
+        crate::classical::sanitize_cfg!(cfg, 2);
         Self {
             cfg: cfg.clone(),
             core: stream::StreamCore::new(
@@ -639,11 +655,7 @@ impl StreamingPanako {
                 PEAK_NEIGHBOURHOOD,
                 LOG_FLOOR_POWER,
                 stream::Zone::Strict,
-                // Pool buffers pre-reserved at the pop-time size
-                // (`2·fan_out + 2`, see `StreamCore::new`) so they never
-                // regrow — not even on first use.
-                2 * cfg.fan_out as usize + 2,
-                stream::TARGETS_POOL_PREFILL,
+                peak_cfg!(cfg),
             ),
             emit_heap: alloc::collections::BinaryHeap::new(),
             emit_scratch: Vec::new(),
@@ -710,7 +722,7 @@ impl StreamingPanako {
                     a.mag
                         .partial_cmp(&b.mag)
                         .unwrap_or(core::cmp::Ordering::Equal)
-                        .then_with(|| (b.t_frame, b.f_bin).cmp(&(a.t_frame, a.f_bin)))
+                        .then_with(|| (a.t_frame, a.f_bin).cmp(&(b.t_frame, b.f_bin)))
                 })
                 .map(|(i, _)| i)
                 .expect("targets non-empty after cap check");
@@ -729,7 +741,7 @@ impl StreamingPanako {
         cfg: stream::PeakCfg,
         out: &mut Vec<(TimestampMs, PanakoHash)>,
         heap: &mut alloc::collections::BinaryHeap<MinByScoreOwned>,
-        scratch: &mut Vec<(Peak, Peak, f32)>,
+        scratch: &mut Vec<(Peak, Peak, f64)>,
     ) -> Vec<Peak> {
         let fan_out = cfg.fan_out;
         anchor
@@ -824,8 +836,19 @@ impl StreamingFingerprinter for StreamingPanako {
         Ok(self.run_with(stream::Step::Flush, callback))
     }
 
+    fn flush_complete(&mut self) -> Result<Vec<(TimestampMs, Self::Frame)>> {
+        Self::flush_complete(self)
+    }
+
+    fn flush_complete_with<F>(&mut self, callback: F) -> Result<usize>
+    where
+        F: FnMut(TimestampMs, &Self::Frame),
+    {
+        Self::flush_complete_with(self, callback)
+    }
+
     fn latency_ms(&self) -> u32 {
-        (lookahead_frames(self.cfg.target_zone_t) * HOP as u32 * 1000) / SR
+        latency_ms(self.cfg.target_zone_t)
     }
 }
 
@@ -844,6 +867,7 @@ mod tests {
 
     /// Targets lie 0 to 95 frames after their anchor.
     const LAST_ZONE_FRAME: u32 = 95;
+    const MIN_ZONE_T: u16 = 2;
     /// About a second and a half of anchors, at 30 a second.
     const MAX_WAITING_ANCHORS: usize = 60;
 
@@ -1020,7 +1044,7 @@ mod tests {
 
         // (96 target zone + 15 picker + 63 bucket) frames of 128 / 8000 s.
         let s = StreamingPanako::default();
-        assert_eq!(s.latency_ms(), 2_784);
+        assert_eq!(s.latency_ms(), 2_912);
     }
 
     #[test]

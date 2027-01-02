@@ -38,6 +38,14 @@ pub(crate) fn frames<T>(emitted: crate::Result<Vec<(TimestampMs, T)>>) -> impl I
     emitted.unwrap().into_iter().map(|(_, frame)| frame)
 }
 
+/// Clicks every `period` samples: flat spectra, in which whole rows of cells
+/// tie. `frames` STFT frames long.
+pub(crate) fn clicks(period: usize, frames: usize) -> Vec<f32> {
+    (0..1_024 + 128 * (frames - 1))
+        .map(|i| if i % period == 0 { 0.9 } else { 0.0 })
+        .collect()
+}
+
 /// xorshift32 → split into deterministic pseudo-random chunk sizes.
 pub(crate) fn chunk_sizes(seed: u32, total: usize, max_chunk: usize) -> Vec<usize> {
     let mut x = seed.max(1);
@@ -65,6 +73,8 @@ pub(crate) fn chunk_sizes(seed: u32, total: usize, max_chunk: usize) -> Vec<usiz
 ///   calls `core.emit_finalized_anchors`;
 /// - `const LAST_ZONE_FRAME: u32`, the last frame in the default target zone
 ///   of an anchor at frame 0;
+/// - `const MIN_ZONE_T: u16`, the smallest `target_zone_t` with room for a
+///   target;
 /// - `const MAX_WAITING_ANCHORS: usize`, for a stream with default settings.
 macro_rules! landmark_shared_tests {
     ($fp:ident, $stream:ident, $cfg:ident) => {
@@ -350,15 +360,38 @@ macro_rules! landmark_shared_tests {
         }
 
         #[test]
-        fn zero_zone_and_fan_out_are_clamped_to_one_not_underflow() {
+        fn zero_settings_are_clamped_to_what_still_gives_hashes() {
             let cfg = $cfg {
                 target_zone_t: 0,
                 fan_out: 0,
+                peaks_per_sec: 0,
+                max_pending_anchors: Some(0),
                 ..$cfg::default()
             };
-            let fp = $fp::new(cfg);
-            assert_eq!(fp.config().target_zone_t, 1);
+            let mut fp = $fp::new(cfg.clone());
+            assert_eq!(fp.config().target_zone_t, MIN_ZONE_T);
             assert_eq!(fp.config().fan_out, 1);
+            assert_eq!(fp.config().peaks_per_sec, 1);
+            // A limit of 0 that got through would never be met.
+            let mut s = $stream::new(cfg);
+            assert_eq!(s.config().target_zone_t, MIN_ZONE_T);
+            assert_eq!(s.config().max_pending_anchors, Some(1));
+            let samples = synthetic_audio(0xCAFE, 8_000 * 4);
+            let _ = s.push(&samples).unwrap();
+            let _ = fp.extract(&samples, SampleRate::HZ_8000).unwrap();
+
+            // The smallest zone has room for targets when there are peaks.
+            let dense = $cfg {
+                target_zone_t: 0,
+                peaks_per_sec: 500,
+                ..$cfg::default()
+            };
+            let clicks = crate::classical::testing::clicks(128, 200);
+            let hashes = $fp::new(dense)
+                .extract(&clicks, SampleRate::HZ_8000)
+                .unwrap()
+                .hashes;
+            assert!(!hashes.is_empty());
         }
 
         #[test]
@@ -512,16 +545,195 @@ macro_rules! landmark_shared_tests {
 
         #[test]
         fn max_pending_anchors_evicts_oldest() {
-            let cfg = $cfg {
-                max_pending_anchors: Some(100),
-                ..$cfg::default()
-            };
-            let mut s = $stream::new(cfg);
             let samples = synthetic_audio(0xCAFE, 8_000 * 20);
-            let mut hashes = s.push(&samples).unwrap();
-            hashes.extend(s.flush().unwrap());
-            assert!(s.config().max_pending_anchors.is_some());
-            assert!(!hashes.is_empty(), "should produce hashes with cap=100");
+            let mut free = $stream::default();
+            let _ = free.push(&samples).unwrap();
+            let waiting = |s: &$stream| -> Vec<(u32, u16)> {
+                let anchors = s.core.pending_anchors.iter();
+                anchors.map(|a| (a.peak.t_frame, a.peak.f_bin)).collect()
+            };
+            let all = waiting(&free);
+            assert!(all.len() > 8, "{} anchors wait", all.len());
+
+            let mut capped = $stream::new($cfg {
+                max_pending_anchors: Some(5),
+                ..$cfg::default()
+            });
+            let _ = capped.push(&samples).unwrap();
+            assert_eq!(waiting(&capped), all[all.len() - 5..]);
+        }
+
+        /// A cap drops the same anchors however the audio is cut into pushes,
+        /// also when seconds without peaks lie between the others.
+        #[test]
+        fn a_cap_does_not_depend_on_the_size_of_a_push() {
+            for seed in 1..=12 {
+                let mut samples = synthetic_audio(seed, 8_000 * 14);
+                for (i, sample) in samples.iter_mut().enumerate() {
+                    if (i / 6_500 + seed as usize) % 3 == 0 {
+                        *sample = 0.0;
+                    }
+                }
+                let cfg = $cfg {
+                    max_pending_anchors: Some(25),
+                    ..$cfg::default()
+                };
+                let run = |chunk| {
+                    let mut s = $stream::new(cfg.clone());
+                    let mut out = Vec::new();
+                    for chunk in samples.chunks(chunk) {
+                        out.extend(s.push(chunk).unwrap());
+                    }
+                    out.extend(s.flush_complete().unwrap());
+                    out
+                };
+                let small = run(800);
+                assert!(!small.is_empty());
+                assert_eq!(small, run(samples.len()), "seed {seed}");
+            }
+        }
+
+        /// Every cell of a click ties with its neighbours. Which ones are kept
+        /// must not depend on whether the audio comes at once or in pieces.
+        ///
+        /// The frame count is a multiple of 8: the last few cells of a
+        /// spectrogram of another length go through a `log2` that can round
+        /// differently, which only the offline extractor knows to do.
+        #[test]
+        fn streaming_equals_offline_when_everything_ties() {
+            let mut total = 0;
+            for period in [64, 100, 128, 160, 200, 256, 333, 512, 1_000, 4_000] {
+                for peaks_per_sec in [30, 7, 200] {
+                    let samples = crate::classical::testing::clicks(period, 240);
+                    let cfg = $cfg {
+                        peaks_per_sec,
+                        ..$cfg::default()
+                    };
+                    let mut fp = $fp::new(cfg.clone());
+                    let offline = fp.extract(&samples, SampleRate::HZ_8000).unwrap().hashes;
+                    total += offline.len();
+                    for chunk in [700, samples.len()] {
+                        let mut s = $stream::new(cfg.clone());
+                        let mut online = Vec::new();
+                        for chunk in samples.chunks(chunk) {
+                            online.extend(frames(s.push(chunk)));
+                        }
+                        online.extend(frames(s.flush_complete()));
+                        assert!(
+                            sorted(online) == sorted(offline.clone()),
+                            "clicks every {period}, {peaks_per_sec} peaks, pushes of {chunk}"
+                        );
+                    }
+                }
+            }
+            assert!(total > 10_000, "only {total} hashes compared");
+        }
+
+        /// A stream that has run for months finds what a new one finds. The
+        /// seconds used to be counted in `f32`, which ran out of digits.
+        #[test]
+        fn months_into_a_stream_the_hashes_are_the_same() {
+            use crate::dsp::peaks::Peak;
+            let samples = synthetic_audio(0x10E6, 8_000 * 12);
+            let peaks = $fp::default()
+                .extract_peaks(&samples, SampleRate::HZ_8000)
+                .unwrap();
+            let run = |start: u32| -> Vec<_> {
+                let mut s = $stream::default();
+                s.core.scan.skip_rows(start);
+                let mut online: Vec<_> = frames(s.push(&samples)).collect();
+                online.extend(frames(s.flush_complete()));
+                online.into_iter().map(|hash| hash.hash).collect()
+            };
+            let young = run(0);
+            assert!(young.len() > 100);
+            // A multiple of 125 frames is a whole number of seconds.
+            for start in [20_000_000, 2_147_480_000, 4_294_960_000] {
+                assert_eq!(run(start - start % 125), young, "from frame {start}");
+            }
+            // Peaks carry their frame numbers into the offline builder.
+            let late: Vec<Peak> = peaks
+                .iter()
+                .map(|&peak| Peak {
+                    t_frame: peak.t_frame + 4_294_960_000,
+                    ..peak
+                })
+                .collect();
+            let fp = $fp::default();
+            let hashes = |peaks: &[Peak]| -> Vec<u32> {
+                let hashes = fp.fingerprint_peaks(peaks).unwrap().hashes;
+                hashes.iter().map(|hash| hash.hash).collect()
+            };
+            assert_eq!(hashes(&late), hashes(&peaks));
+        }
+
+        /// No hash comes later than `latency_ms` after the first sample of its
+        /// anchor's frame, and the bound is not a loose one.
+        #[test]
+        fn hashes_come_within_the_promised_latency() {
+            let mut worst = 0;
+            for seed in 1..=4 {
+                let samples = synthetic_audio(seed, 8_000 * 30);
+                let mut s = $stream::default();
+                for (i, chunk) in samples.chunks(HOP).enumerate() {
+                    let now = ((i + 1) * HOP) as u64 * 1_000 / u64::from(SR);
+                    s.push_with(chunk, |at, _| worst = worst.max(now - at.0))
+                        .unwrap();
+                }
+            }
+            let promised = u64::from($stream::default().latency_ms());
+            assert!(worst <= promised, "{worst} ms, promised {promised}");
+            assert!(worst + 150 >= promised, "{worst} ms, promised {promised}");
+        }
+
+        /// Code that is generic over the trait gets the complete output too.
+        #[test]
+        fn the_trait_offers_a_complete_flush() {
+            fn run<S: StreamingFingerprinter>(mut s: S, samples: &[f32]) -> (usize, usize) {
+                let pushed = s.push(samples).unwrap().len();
+                let flushed = s.flush_complete().unwrap().len();
+                let _ = s.push(samples).unwrap();
+                let called = s.flush_complete_with(|_, _| {}).unwrap();
+                (pushed + flushed, called)
+            }
+            let samples = synthetic_audio(0xF01, 18_000);
+            let mut fp = $fp::default();
+            let offline = fp.extract(&samples, SampleRate::HZ_8000).unwrap().hashes;
+            let (all, called) = run($stream::default(), &samples);
+            assert_eq!(all, offline.len());
+            assert!(called > 0);
+        }
+
+        /// Power that overflows makes every cell tie, and every recording
+        /// alike.
+        #[test]
+        fn samples_too_large_to_transform_are_not_fingerprinted() {
+            let huge: Vec<f32> = synthetic_audio(5, 8_000 * 3)
+                .iter()
+                .map(|s| s * 1e30)
+                .collect();
+            let first = huge.iter().position(|s| s.abs() > 1e16).unwrap();
+            let err = $fp::default()
+                .extract(&huge, SampleRate::HZ_8000)
+                .unwrap_err();
+            assert!(matches!(err, AfpError::SampleOutOfRange { index } if index == first));
+            let err = $stream::default().push_strict(&huge).unwrap_err();
+            assert!(matches!(err, AfpError::SampleOutOfRange { index } if index == first));
+            let mut s = $stream::default();
+            assert!(s.push(&huge).unwrap().is_empty());
+            assert!(s.flush_complete().unwrap().is_empty());
+
+            // The largest that are taken give ordinary fingerprints.
+            let loud = |seed| -> Vec<_> {
+                let samples: Vec<f32> = synthetic_audio(seed, 8_000 * 3)
+                    .iter()
+                    .map(|s| s * 1.1e16)
+                    .collect();
+                let mut fp = $fp::default();
+                fp.extract(&samples, SampleRate::HZ_8000).unwrap().hashes
+            };
+            assert!(!loud(5).is_empty());
+            assert_ne!(loud(5), loud(6));
         }
 
         #[test]
@@ -530,12 +742,19 @@ macro_rules! landmark_shared_tests {
                 max_push_samples: Some(512),
                 ..$cfg::default()
             };
-            let mut s = $stream::new(cfg);
-            // One huge push must not panic; only the first 512 samples are kept.
-            let samples = synthetic_audio(0xBEEF, 8_000 * 5);
-            let _ = s.push(&samples).unwrap();
-            let _ = s.flush().unwrap();
-            assert_eq!(s.config().max_push_samples, Some(512));
+            // Only the first 512 samples of each push are kept.
+            let samples = synthetic_audio(0xBEEF, 8_000 * 10);
+            let run = |mut s: $stream, take: usize| {
+                let mut out = Vec::new();
+                for chunk in samples.chunks(700) {
+                    out.extend(s.push(&chunk[..take.min(chunk.len())]).unwrap());
+                }
+                out.extend(s.flush_complete().unwrap());
+                out
+            };
+            let truncated = run($stream::new(cfg), 700);
+            assert!(!truncated.is_empty());
+            assert_eq!(truncated, run($stream::default(), 512));
         }
 
         #[test]

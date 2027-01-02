@@ -463,7 +463,9 @@ impl SincResampler {
     pub(crate) fn safe_start(&self, ratio: f64) -> usize {
         let half = self.quality.half_taps;
         let mut n = libm::ceil((half as f64) / ratio) as usize;
-        while self.phase(n, ratio).0 < half {
+        // `n` is `usize::MAX` if no output sample that far along can be counted,
+        // which takes a 32-bit target and an extreme ratio.
+        while n < usize::MAX && self.phase(n, ratio).0 < half {
             n += 1;
         }
         n
