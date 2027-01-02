@@ -29,12 +29,15 @@
 //! [`AfpError::NonFiniteSample`](crate::AfpError::NonFiniteSample);
 //! validate or clamp yourself if you need a hard range guarantee.
 //!
-//! Files with more than 64 channels are rejected (the per-packet downmix
-//! buffer is `frames × channels` samples): with
-//! [`AfpError::UnsupportedChannels`](crate::AfpError::UnsupportedChannels)
-//! when the decoder finds the count, and with an
-//! [`AfpError::Io`](crate::AfpError::Io) of kind `InvalidData` when the
-//! WAV / AIFF header check catches it first, before the file is probed.
+//! Files with more than 64 channels are rejected with
+//! [`AfpError::UnsupportedChannels`](crate::AfpError::UnsupportedChannels) (the
+//! per-packet downmix buffer is `frames × channels` samples).
+//!
+//! **Hostile files.** Headers that would make the decoder take far more memory or
+//! time than the file can be worth are rejected before they are acted on, whatever
+//! the limits. A panic in the decoder becomes an
+//! [`AfpError::Io`](crate::AfpError::Io) of kind `InvalidData`; the panic hook
+//! still runs, and a build with `panic = "abort"` still aborts.
 //!
 //! **Pipes.** A FIFO or `/dev/stdin` decodes like a file when its format
 //! can be read without seeking (WAV, FLAC, MP3, Ogg), as long as no
@@ -51,8 +54,10 @@
 //! [`Fingerprinter`]: crate::Fingerprinter
 //! [`SincResampler`]: crate::dsp::resample::SincResampler
 
+mod mp4_preflight;
 mod riff_preflight;
 mod sinc_stream;
+mod vorbis_setup;
 
 /// Maximum channel count `audiofp` will decode.
 ///

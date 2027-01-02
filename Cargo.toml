@@ -53,8 +53,11 @@ std-mp4 = ["std", "symphonia/isomp4", "symphonia/aac"]
 # AIFF payloads are PCM (the `aiff` feature only enables the RIFF/AIFF
 # demuxer); ALAC in practice arrives inside MP4/M4A.
 std-aiff = ["std", "symphonia/aiff", "symphonia/pcm"]
+# Matroska is a container for any codec: enable those of the tracks as well
+# (`std-flac`, `std-ogg`, `std-aac`, ...).
 std-mkv = ["std", "symphonia/mkv"]
-std-adpcm = ["std", "symphonia/adpcm"]
+# ADPCM arrives inside WAV; without that reader nothing would open.
+std-adpcm = ["std", "symphonia/adpcm", "symphonia/wav"]
 std-alac = ["std", "symphonia/alac", "symphonia/isomp4"]
 
 # Every format/codec feature in one flag — the equivalent of the

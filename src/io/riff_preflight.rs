@@ -44,7 +44,8 @@ impl Container {
     }
 }
 
-/// Validate a WAVE or AIFF header on an already-opened file.
+/// Validate a WAVE or AIFF header, or the fragments of an MP4 file, on an
+/// already-opened file.
 ///
 /// Other containers are ignored (they are Symphonia's job). The file is
 /// rewound to the start before returning. Returns `Ok(())` when the header
@@ -71,17 +72,33 @@ pub(crate) fn preflight_header_from_file(file: &mut File, path: &Path) -> Result
     let len = meta.len();
     if len >= 12 {
         let mut reader = BufReader::new(&mut *file);
-        walk_header(&mut reader, len).map_err(|e| match e {
+        let known = walk_header(&mut reader, len).map_err(|e| match e {
             AfpError::Io(io) if io.path.is_none() => AfpError::Io(IoError::new(path, io.source)),
             other => other,
         })?;
+        // A sample is at least one byte, in any codec.
+        if !known
+            && super::mp4_preflight::declared_samples(&mut reader, len, len)
+                .map_err(|e| AfpError::io_with_path(path, e))?
+                > len
+        {
+            return Err(AfpError::io_with_path(
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "mp4 fragments declare more samples than the file has bytes",
+                ),
+            ));
+        }
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|e| AfpError::io_with_path(path, e))?;
     Ok(())
 }
 
-fn walk_header<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Result<()> {
+/// Whether `reader` holds one of the containers this module knows. If not, it is
+/// left at the beginning.
+fn walk_header<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Result<bool> {
     let io = |e: std::io::Error| AfpError::Io(IoError::without_path(e));
 
     let mut header = [0_u8; 12];
@@ -90,7 +107,10 @@ fn walk_header<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Result<()
         (b"RIFF", b"WAVE") => Container::Wave { le: true },
         (b"RIFX", b"WAVE") => Container::Wave { le: false },
         (b"FORM", b"AIFF" | b"AIFC") => Container::Aiff,
-        _ => return Ok(()),
+        _ => {
+            reader.seek_relative(-12).map_err(io)?;
+            return Ok(false);
+        }
     };
     let le = container.le();
 
@@ -120,7 +140,7 @@ fn walk_header<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Result<()
                     Container::Aiff => validate_comm_fields(&fmt)?,
                 }
             }
-            return Ok(());
+            return Ok(true);
         }
 
         // RIFF and IFF chunk payloads are padded to an even length.
@@ -133,7 +153,7 @@ fn walk_header<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Result<()
             _ => break,
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn read_u32(bytes: &[u8], le: bool) -> u64 {
