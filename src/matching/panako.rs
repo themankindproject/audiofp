@@ -1291,6 +1291,29 @@ mod tests {
         );
     }
 
+    /// From the first frame number to the last, whatever the scale grid: the
+    /// finest one leaves keys for a single window only.
+    #[test]
+    fn a_query_may_span_every_frame_number() {
+        let mut triples: Vec<(u32, u32, u32)> = (0..60).map(|i| (i * 9, 0, i * 9 + 50)).collect();
+        triples.extend((0..60).map(|i| (u32::MAX - 600 + i * 9, 0, u32::MAX - 550 + i * 9)));
+        triples.push((u32::MAX, 0, u32::MAX));
+        let fp = make_fp(&triples, 0);
+        // The same hash with a longer span: a scale without end.
+        *triples.last_mut().unwrap() = (40, 0, 90);
+        let other = make_fp(&triples, 0);
+        for scale_bins in [1, 24, 1 << 20, u32::MAX / 2, u32::MAX] {
+            let cfg = PanakoMatchConfig::default().with_scale_bins(scale_bins);
+            let found = PanakoMatcher::new(cfg.clone()).match_one(&fp, &fp);
+            assert!(found.is_match, "{scale_bins} bins");
+            assert_eq!(found.offset.frames, 0);
+            let index = PanakoIndex::build(core::slice::from_ref(&fp), 100);
+            assert_eq!(index.query(&fp, &cfg), Some((0, found)));
+            let found = PanakoMatcher::new(cfg).match_one(&fp, &other);
+            assert!(found.is_match, "{scale_bins} bins");
+        }
+    }
+
     #[test]
     fn malformed_triplet_spans_do_not_panic_or_wrap() {
         // `PanakoHash` fields are `pub` and `Pod`, so `t_c <= t_anchor` is

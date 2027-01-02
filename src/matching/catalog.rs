@@ -225,13 +225,20 @@ impl<P: Posting> Blocks<P> {
 #[derive(Clone, Debug)]
 pub(super) struct PostingMap<P> {
     slots: HashMap<u32, P>,
+    /// What `slots` has room for when it is empty. Its own `capacity()` leaves
+    /// out the slots that removals spoiled, which can be most of them.
+    #[cfg(feature = "std")]
+    room: usize,
     blocks: Blocks<P>,
 }
 
 impl<P: Posting> PostingMap<P> {
     fn with_capacity(keys: usize) -> Self {
+        let slots = hashmap_with_capacity(keys);
         Self {
-            slots: hashmap_with_capacity(keys),
+            #[cfg(feature = "std")]
+            room: slots.capacity(),
+            slots,
             blocks: Blocks::new(),
         }
     }
@@ -243,6 +250,14 @@ impl<P: Posting> PostingMap<P> {
         self.slots.reserve(keys);
         #[cfg(not(feature = "std"))]
         let _ = keys;
+    }
+
+    /// Take note that the slot table may have grown.
+    fn grown(&mut self) {
+        #[cfg(feature = "std")]
+        {
+            self.room = self.room.max(self.slots.capacity());
+        }
     }
 
     /// Number of keys.
@@ -297,7 +312,7 @@ impl<P: Posting> PostingMap<P> {
     /// asked about what is left in free blocks, where the answer does not matter.
     fn erase(&mut self, dead: impl Fn(P) -> bool) {
         const NEAR: usize = 8;
-        let Self { slots, blocks } = self;
+        let Self { slots, blocks, .. } = self;
         let any_dead = |some: &[P]| some.iter().fold(false, |any, &p| any | dead(p));
         let near: Vec<bool> = blocks.entries.chunks(NEAR).map(any_dead).collect();
         slots.retain(|_, slot| {
@@ -329,8 +344,9 @@ impl<P: Posting> PostingMap<P> {
     /// The `no_std` `BTreeMap` fallback frees nodes as it goes.
     fn shrink_if_sparse(&mut self) {
         #[cfg(feature = "std")]
-        if self.slots.len() < self.slots.capacity() / 4 {
+        if self.slots.len() < self.room / 4 {
             self.slots.shrink_to(self.slots.len() * 2);
+            self.room = self.slots.capacity();
         }
         if self.blocks.n_free > self.blocks.entries.len() / 2 {
             self.pack_blocks();
@@ -407,7 +423,7 @@ impl<P: Posting> PostingMap<P> {
     /// Heap bytes held.
     fn heap_bytes(&self) -> usize {
         #[cfg(feature = "std")]
-        let slots = table_bytes::<(u32, P)>(self.slots.capacity());
+        let slots = table_bytes::<(u32, P)>(self.room);
         #[cfg(not(feature = "std"))]
         let slots = self.slots.len() * (size_of::<(u32, P)>() + BTREEMAP_NODE_OVERHEAD);
         slots + self.blocks.entries.capacity() * size_of::<P>()
@@ -491,11 +507,12 @@ pub(super) struct Catalog<P> {
 }
 
 impl<P: Posting> Catalog<P> {
-    /// An empty catalog with room for `n_refs` references that have
-    /// `n_postings` postings between them.
-    pub(super) fn with_capacity(n_refs: usize, n_postings: usize) -> Self {
+    /// An empty catalog with room for `n_refs` references that have `n_keys`
+    /// different keys between them. The table for the keys never gets smaller
+    /// while they stay, so better say too few than too many.
+    pub(super) fn with_capacity(n_refs: usize, n_keys: usize) -> Self {
         Self {
-            postings: PostingMap::with_capacity(n_postings / 2),
+            postings: PostingMap::with_capacity(n_keys),
             fps: Vec::with_capacity(n_refs),
             live: Vec::with_capacity(n_refs),
             vacant: Vec::new(),
@@ -558,6 +575,7 @@ impl<P: Posting> Catalog<P> {
                 }
             }
         }
+        self.postings.grown();
         for key in too_many {
             self.postings.erase_key(key, |p| p.ref_id() == rid);
         }
@@ -676,23 +694,24 @@ impl<P: Posting> Catalog<P> {
         let mut lists: Vec<(u32, &[P])> = Vec::with_capacity(n_keys);
         let found = (0..).zip(keys.map(|key| self.postings.get(key)));
         lists.extend(found.filter(|(_, list)| !list.is_empty()));
-        let total: usize = lists.iter().map(|(_, list)| list.len()).sum();
-        if total > budget {
+        // In `u64`: a query that repeats a common key passes 2^32 on 32-bit targets.
+        let total: u64 = lists.iter().map(|(_, list)| list.len() as u64).sum();
+        if total > budget as u64 {
             // Postings in the lists of each length. Longer ones than this has
             // room for do not fit.
-            let mut of_length = alloc::vec![0; budget.min(MAX_LENGTH) + 1];
+            let mut of_length = alloc::vec![0_u64; budget.min(MAX_LENGTH) + 1];
             for (_, list) in &lists {
                 if let Some(n) = of_length.get_mut(list.len()) {
-                    *n += list.len();
+                    *n += list.len() as u64;
                 }
             }
             // All lists shorter than `cut` fit, and the first few as long.
             let mut left = budget;
             let mut cut = 0;
             while let Some(&n) = of_length.get(cut)
-                && n <= left
+                && n <= left as u64
             {
-                left -= n;
+                left -= n as usize;
                 cut += 1;
             }
             let all = lists.len();
@@ -863,6 +882,25 @@ mod tests {
             assert_eq!(refs(7), (0..limit).collect::<Vec<_>>(), "limit {limit}");
             let all = if limit == 0 { 0 } else { 5 };
             assert_eq!(refs(9), (0..all).collect::<Vec<_>>(), "limit {limit}");
+            check_blocks(&catalog.postings);
+        }
+    }
+
+    /// A catalog that is complete has no memory to spare.
+    #[test]
+    fn a_trimmed_catalog_has_no_gaps() {
+        // Lists of up to 40 postings leave many free blocks behind, those of two
+        // none.
+        for n_refs in [2, 40] {
+            let mut catalog: Catalog<(u32, u32)> = Catalog::with_capacity(0, 0);
+            for _ in 0..n_refs {
+                catalog.insert(62.5, |rid| (0..3_000).map(move |key| (key, (rid, 0))), 100);
+            }
+            assert_eq!(catalog.postings.blocks.n_free > 0, n_refs > 2);
+            catalog.trim();
+            let blocks = &catalog.postings.blocks;
+            assert_eq!(blocks.n_free, 0);
+            assert!(blocks.entries.capacity() < blocks.entries.len() * 21 / 20);
             check_blocks(&catalog.postings);
         }
     }

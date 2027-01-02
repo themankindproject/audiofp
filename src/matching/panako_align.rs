@@ -83,7 +83,7 @@ struct Support {
     /// `votes` over one more than the hits a parallel line has on average.
     prominence: f32,
     /// Different moments of the query with a hit on the line.
-    moments: u32,
+    enough_moments: bool,
 }
 
 /// Frames in a voting window, at most: ten seconds and a bit.
@@ -97,6 +97,7 @@ pub(crate) struct Aligner<'q> {
     /// Earliest anchor of the query.
     start: u32,
     window_len: u32,
+    last_window: u32,
     /// Scale keys from one window to the next. Three more than there are scale
     /// bins, so the neighbourhoods of two windows never touch.
     keys_per_window: u32,
@@ -127,6 +128,7 @@ impl<'q> Aligner<'q> {
             grid: ScaleGrid::new(cfg),
             start,
             window_len: u32::try_from(span.div_ceil(windows)).unwrap_or(u32::MAX),
+            last_window: windows as u32 - 1,
             keys_per_window,
             points: Vec::new(),
             quads: Vec::new(),
@@ -153,7 +155,8 @@ impl<'q> Aligner<'q> {
         let window = if since_start < self.window_len {
             0
         } else {
-            since_start / self.window_len
+            // A window of 2³² frames, all there are, is one short.
+            (since_start / self.window_len).min(self.last_window)
         };
         // `PanakoHash` documents `t_anchor < t_c`, but its fields are `pub` and
         // the type is `Pod`, so a malformed triplet can be built in safe Rust and
@@ -269,10 +272,11 @@ impl<'q> Aligner<'q> {
         let line = self.fit(coarse, on_line);
         let support = self.support(line, on_line);
         let score = score(support.hashes);
-        if support.votes < cfg.min_votes
+        if support.votes == 0
+            || support.votes < cfg.min_votes
             || below_threshold(score, cfg.min_score)
             || below_threshold(support.prominence, cfg.min_prominence)
-            || support.moments < cfg.min_moments
+            || !support.enough_moments
         {
             return None;
         }
@@ -348,7 +352,7 @@ impl<'q> Aligner<'q> {
             votes,
             hashes,
             prominence: (f64::from(votes) / (background + 1.0)) as f32,
-            moments: moments.finish(|| {
+            enough_moments: moments.cover(self.cfg.min_moments, || {
                 let above = self
                     .quads
                     .iter()

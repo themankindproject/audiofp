@@ -5,7 +5,8 @@
 //! landmarks found, `1 − BER`). Thresholds therefore do not transfer, and
 //! fusing matchers (cascades, ensembles, similarity-style APIs) needs a common
 //! scale. This module provides it: one closed-form logistic map per algorithm,
-//! `σ(k·(score − mid))`.
+//! `σ(k·(x − mid))`. For Wang and Panako `x` is the score; for Haitsma see
+//! [`calibrated_haitsma`].
 //!
 //! # How the numbers were chosen
 //!
@@ -18,7 +19,8 @@
 //! matcher. That is deliberately careful: a logistic regression on the same
 //! scores puts it lower and makes the map steeper, but 143 recordings are not
 //! every recording. `k` puts the highest score two different recordings
-//! reached below 0.1. Two numbers per algorithm, auditable in one glance,
+//! reached well below even odds: at 0.27 for Wang, and below 0.1 for the others.
+//! Two numbers per algorithm, auditable in one glance,
 //! refittable by users on their own catalogs. The constants carry a version of
 //! their own (`WANG_V2_*`), so that a stored probability can be told from one
 //! of another map.
@@ -33,8 +35,8 @@
 //!   depends on the algorithm's midpoint and slope: ≈5e-5 for Wang and
 //!   Panako, ≈1e-21 for Haitsma.
 //!   Treat the output as a probability, not as a signal that a match
-//!   exists; `is_match` remains the decision. A non-finite `score`
-//!   propagates as `NaN`.
+//!   exists; `is_match` remains the decision. A `NaN` in the result
+//!   propagates.
 
 use crate::matching::MatchResult;
 
@@ -81,12 +83,33 @@ pub fn calibrated_panako(r: &MatchResult) -> f32 {
     logistic(PANAKO_V2_SLOPE * (r.score - PANAKO_V2_MID))
 }
 
-/// Estimated P(same recording | Haitsma evidence): logistic map of the
-/// score. Map version 2; see module docs.
+/// Estimated P(same recording | Haitsma evidence): logistic map of `1 − BER`.
+/// Map version 2; see module docs.
+///
+/// That is the score of an alignment over the whole query. The score of one
+/// over a part of it is lower, which ranks them, but a minute that two
+/// recordings share is no less certain for the hour they do not. What makes a
+/// rate less certain is a short overlap, where chance varies more: it counts for
+/// no more than its significance (`prominence`) is worth, with even odds at
+/// the 6 standard deviations that [`HaitsmaMatchConfig`] asks for.
+///
+/// [`HaitsmaMatchConfig`]: crate::matching::HaitsmaMatchConfig
 #[inline]
 #[must_use]
 pub fn calibrated_haitsma(r: &MatchResult) -> f32 {
-    logistic(HAITSMA_V2_SLOPE * (r.score - HAITSMA_V2_MID))
+    let x = if r.votes == 0 {
+        // No alignment.
+        r.score
+    } else {
+        let below_chance = r.prominence * super::haitsma::chance_deviation(r.votes as usize) as f32;
+        let most = (HAITSMA_V2_MID - 0.5) / 6.0 * r.prominence;
+        0.5 + if most < below_chance {
+            most
+        } else {
+            below_chance
+        }
+    };
+    logistic(HAITSMA_V2_SLOPE * (x - HAITSMA_V2_MID))
 }
 
 #[cfg(test)]
@@ -157,6 +180,57 @@ mod tests {
         let haitsma = 1.0 - HaitsmaMatchConfig::default().max_ber;
         assert!((calibrated_haitsma(&scored(haitsma)) - 0.5).abs() < 1e-4);
         assert!(calibrated_haitsma(&scored(0.57)) < 0.1);
+    }
+
+    /// The minute that two long recordings share is as certain as the same
+    /// minute alone, and a low rate over a moment is not.
+    #[test]
+    fn haitsma_evidence_counts_whatever_else_the_recordings_hold() {
+        use crate::classical::HaitsmaFingerprint;
+        use crate::matching::{HaitsmaMatchConfig, HaitsmaMatcher, Matcher, XorShift};
+
+        let mut rng = XorShift(0xCA11);
+        let mut frames =
+            |n: usize| -> alloc::vec::Vec<u32> { (0..n).map(|_| rng.next()).collect() };
+        let (shared, before, after) = (frames(1_000), frames(9_000), frames(9_000));
+        let mut flips = XorShift(0xF11B);
+        // Three bits in ten are wrong, in 19 frames of 20.
+        let noisy = shared.iter().enumerate().map(|(i, &frame)| {
+            let wrong = (0..32).filter(|_| i % 20 > 0 && flips.next() % 10 < 3);
+            wrong.fold(frame, |frame, bit| frame ^ (1 << bit))
+        });
+        let fp = |parts: [&[u32]; 2]| HaitsmaFingerprint {
+            frames: parts.concat(),
+            frames_per_sec: 78.125,
+        };
+        let noisy: alloc::vec::Vec<u32> = noisy.collect();
+        let matcher = HaitsmaMatcher::default();
+        let alone = matcher.match_one(&fp([&noisy, &[]]), &fp([&shared, &[]]));
+        let within = matcher.match_one(&fp([&noisy, &before]), &fp([&after, &shared]));
+        assert!(alone.is_match && within.is_match);
+        assert_eq!((alone.votes, within.votes), (1_000, 1_000));
+        assert!(within.score < 0.6 && alone.score > 0.65);
+        let p = calibrated_haitsma(&alone);
+        assert!(p > 0.95, "{p}");
+        assert_eq!(calibrated_haitsma(&within), p);
+
+        // Forty frames that agree no better than the best of some thousand
+        // offsets do by chance.
+        let lucky = MatchResult {
+            score: 0.74,
+            votes: 40,
+            prominence: 4.0,
+            ..MatchResult::NONE
+        };
+        let p = calibrated_haitsma(&lucky);
+        assert!(p < 0.1, "{p}");
+        let least = HaitsmaMatchConfig::default();
+        let on_the_line = MatchResult {
+            votes: least.min_overlap_frames,
+            prominence: least.min_significance,
+            ..lucky
+        };
+        assert!((calibrated_haitsma(&on_the_line) - 0.5).abs() < 0.02);
     }
 
     #[test]

@@ -18,7 +18,9 @@ use wide::f64x4;
 ///
 /// One flat-list entry is 16 bytes, so a vote list is bounded at 160 MB,
 /// and [`push_capped`] keeps its capacity from growing past this value
-/// either; the in-place unstable sort adds no buffer. A legitimate
+/// either; the in-place unstable sort adds no buffer. What is then made of the
+/// votes takes more: a [`PanakoMatcher`](super::PanakoMatcher) match whose
+/// votes all fall into different cells peaks near 650 MB. A legitimate
 /// query — a few thousand hashes, each hitting stop-hash-pruned postings —
 /// lands orders of magnitude below it; one that does reach it is scored on
 /// the votes gathered so far. (A separate per-reference cap of the same
@@ -231,21 +233,35 @@ impl Buckets {
 /// and all count as one moment.
 const MOMENT_FRAMES: u32 = 16;
 
-/// How many different moments `frames` cover. Sorts `frames` and removes
-/// repeats.
-pub(crate) fn distinct_moments(frames: &mut Vec<u32>) -> u32 {
-    for frame in frames.iter_mut() {
-        *frame /= MOMENT_FRAMES;
-    }
+/// Whether `frames` cover at least `least` different moments. Sorts `frames`.
+///
+/// Time is cut into moments twice, half a moment apart, and the lower count is
+/// the one that decides: a drum hit that lies across a cut, and would count as
+/// two, lies within a moment of the other division.
+fn cover_moments(frames: &mut [u32], least: u32) -> bool {
     frames.sort_unstable();
-    frames.dedup();
-    frames.len() as u32
+    let count = |shift: u32| {
+        let mut moments = MomentCount::default();
+        for frame in frames.iter() {
+            moments.add(frame.saturating_add(shift));
+        }
+        moments.n
+    };
+    let n = count(0);
+    n >= twice(least) || (n >= least && count(MOMENT_FRAMES / 2) >= least)
 }
 
-/// [`distinct_moments`] of frames that come one by one, and in order as far as
+/// So many moments of one division are at least half as many of the other: none
+/// of those has frames from more than two.
+fn twice(least: u32) -> u32 {
+    least.saturating_mul(2)
+}
+
+/// [`cover_moments`] of frames that come one by one, and in order as far as
 /// anyone knows: those of an extracted fingerprint do.
 #[derive(Default)]
 pub(crate) struct MomentCount {
+    /// By the first division of time.
     n: u32,
     last: u32,
     out_of_order: bool,
@@ -262,13 +278,13 @@ impl MomentCount {
         }
     }
 
-    /// The count. `again` gives all frames once more if they were not in order.
-    pub(crate) fn finish(self, again: impl FnOnce() -> Vec<u32>) -> u32 {
-        if self.out_of_order {
-            distinct_moments(&mut again())
-        } else {
-            self.n
+    /// Whether there were `least` moments. `again` gives all frames once more,
+    /// if they were not in order or it is a close call.
+    pub(crate) fn cover(self, least: u32, again: impl FnOnce() -> Vec<u32>) -> bool {
+        if !self.out_of_order && (self.n < least || self.n >= twice(least)) {
+            return self.n >= least;
         }
+        cover_moments(&mut again(), least)
     }
 }
 
@@ -684,21 +700,36 @@ mod tests {
     #[test]
     fn moments_are_counted_in_any_order() {
         let count = |frames: &[u32]| {
-            let mut moments = MomentCount::default();
-            frames.iter().for_each(|&frame| moments.add(frame));
-            let counted = moments.finish(|| frames.to_vec());
-            assert_eq!(
-                counted,
-                distinct_moments(&mut frames.to_vec()),
-                "{frames:?}"
-            );
-            counted
+            let mut n = 0;
+            for least in 0..9 {
+                let mut moments = MomentCount::default();
+                frames.iter().for_each(|&frame| moments.add(frame));
+                let enough = moments.cover(least, || frames.to_vec());
+                assert_eq!(
+                    enough,
+                    cover_moments(&mut frames.to_vec(), least),
+                    "{frames:?}"
+                );
+                assert!(!enough || least == 0 || n == least - 1, "{frames:?}");
+                n = if enough { least } else { n };
+            }
+            n
         };
         assert_eq!(count(&[]), 0);
         assert_eq!(count(&[0, 3, 15]), 1);
-        assert_eq!(count(&[0, 16, 31, 32, 900]), 4);
+        assert_eq!(count(&[0, 16, 33, 50, 900]), 5);
         assert_eq!(count(&[900, 16, 901, 17, 16]), 2);
         assert_eq!(count(&[40, 0, 40]), 2);
+        assert_eq!(count(&[0, 0, u32::MAX]), 2);
+        // Close together is one moment wherever it lies, and a quarter second
+        // apart is two.
+        for frame in 1_000..1_040 {
+            assert_eq!(count(&[frame, frame + 1, frame + 8]), 1, "{frame}");
+            assert_eq!(count(&[frame, frame + 16]), 2, "{frame}");
+        }
+        // Pairs across the cuts of the first division: half as many moments.
+        let pairs: Vec<u32> = (1..=6).flat_map(|i| [i * 32 - 1, i * 32]).collect();
+        assert_eq!(count(&pairs), 6);
     }
 
     #[test]

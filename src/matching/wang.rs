@@ -32,7 +32,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::classical::{WangFingerprint, WangHash};
-use crate::matching::consolidate::MomentCount;
+use crate::matching::consolidate::{
+    MAX_VOTES_PER_QUERY, MomentCount, count_sorted, dense_mode_offset, first_connected_plateau,
+    push_capped, sparse_wang_box_peak,
+};
 use crate::matching::maps::{KeyFilter, SortedPostings};
 use crate::matching::{
     MatchResult, Matcher, TimeOffset, clamp_score, compute_prominence, frames_per_sec_compatible,
@@ -45,6 +48,10 @@ pub struct WangMatchConfig {
     /// Consolidate votes within ±N frames of the peak (framing jitter). Default 1.
     pub offset_tolerance_frames: u32,
     /// Absolute floor on peak vote count. Default 5.
+    ///
+    /// With `min_prominence` at its default, 5.0, it takes one more: the
+    /// offsets next to the peak count as background, which keeps five votes
+    /// alone just below that.
     pub min_votes: u32,
     /// Decision threshold on the normalised score in `[0, 1]`. Default 0.05.
     ///
@@ -238,7 +245,7 @@ impl WangMatcher {
         let cfg = &self.cfg;
         let index = &reference.postings;
 
-        // --- 2. Vote into dense offset histogram ---
+        // --- 2. Vote for offsets ---
         // δ = t_ref − t_query ∈ [−q_max, r_max]
         //
         // `query.hashes` is iterated directly: the previous
@@ -260,92 +267,30 @@ impl WangMatcher {
         // fold distant offsets onto the same bins.
         let range_u64 = (dmax - dmin + 1) as u64;
 
-        // Cap the histogram so a pathological query/reference cannot OOM;
-        // votes beyond the cap are silently dropped.
-        const MAX_HIST_BINS: u64 = 10_000_000;
-        let capped_u64 = range_u64.min(MAX_HIST_BINS);
-        let capped = capped_u64 as usize;
-        let mut hist: Vec<u32> = vec![0u32; capped];
-
-        for h in &query.hashes {
-            let q_t = h.t_anchor;
-            for &tr in index.get(h.hash) {
-                let d = tr as i64 - q_t as i64;
-                let idx = (d - dmin) as u64;
-                if idx < capped_u64 {
-                    let bucket = &mut hist[idx as usize];
-                    // wrapping: votes are capped by MAX_HIST_BINS; overflow
-                    // only on pathological input and is harmless here.
-                    *bucket = bucket.wrapping_add(1);
+        let tol = cfg.offset_tolerance_frames;
+        let votes = if range_u64 <= ALWAYS_COUNTED {
+            let mut hist = vec![0_u32; range_u64 as usize];
+            for h in &query.hashes {
+                for &t_ref in index.get(h.hash) {
+                    count_vote(&mut hist, i64::from(t_ref) - i64::from(h.t_anchor) - dmin);
                 }
             }
-        }
-
-        // --- 3. Consolidate ±tolerance with a sliding window ---
-        // Equivalent to a ±tol box filter, but O(1) per bin with no
-        // transient O(range)-byte u64 prefix array (the previous
-        // prefix-sum approach peaked at ~3× the histogram's memory).
-        //
-        // The running `window` sum is `u64` because it adds up to
-        // `2·tol + 1` `u32` bins; narrowing back to `u32` saturates so a
-        // crafted fingerprint whose bin sum overflows cannot wrap a huge
-        // peak down to a small value (which would silently drop a match).
-        let tol = cfg.offset_tolerance_frames as usize;
-        let consolidated: Vec<u32> = if tol > 0 {
-            let mut out = vec![0u32; capped];
-            let mut window: u64 = 0;
-            // Window for bin 0: hist[0 ..= min(tol, capped-1)].
-            let init_hi = tol.min(capped - 1);
-            for &v in &hist[..=init_hi] {
-                window += v as u64;
-            }
-            out[0] = u32::try_from(window).unwrap_or(u32::MAX);
-            for i in 1..capped {
-                let enter = i + tol;
-                if enter < capped {
-                    window += hist[enter] as u64;
-                }
-                // The bin leaving the window on the left.
-                if i > tol {
-                    window -= hist[i - tol - 1] as u64;
-                }
-                out[i] = u32::try_from(window).unwrap_or(u32::MAX);
-            }
-            out
+            Votes::Counted(hist)
         } else {
-            // Zero tolerance: histogram IS the consolidated view — avoid clone.
-            core::mem::take(&mut hist)
+            let votes = query.hashes.iter().flat_map(|h| {
+                let anchors = index.get(h.hash).iter();
+                anchors.map(|&t_ref| i64::from(t_ref) - i64::from(h.t_anchor))
+            });
+            gather(votes, dmin, range_u64)
         };
-
-        // --- 4. Find peak (use consolidated for robustness, but pick
-        //     the plateau centre to avoid jitter bias) ---
-        let peak_val = *consolidated.iter().max().unwrap_or(&0);
-        // `peak_val == 0` is no evidence at all: with `min_votes: 0` it used
-        // to "match" at offset `-q_max` with zero votes.
-        if peak_val == 0 || peak_val < cfg.min_votes {
+        let peak = match votes {
+            Votes::Counted(hist) => dense_peak(hist, tol as usize, dmin, cfg.min_votes),
+            Votes::Listed(votes) => sparse_peak(votes, i64::from(tol), dmin, dmax, cfg.min_votes),
+        };
+        let Some(peak) = peak else {
             return MatchResult::NONE;
-        }
-
-        let (plateau_start, plateau_end) =
-            super::consolidate::first_connected_plateau(&consolidated, peak_val);
-        let peak_idx = (plateau_start + plateau_end) / 2;
-        // Reported offset: the most-voted raw offset near the plateau (see
-        // `consolidate::mode_offset`). With zero tolerance the histogram is
-        // the consolidated view and the plateau centre already is that.
-        let mode_idx = if tol > 0 {
-            super::consolidate::dense_mode_offset(
-                &hist,
-                plateau_start.saturating_sub(tol),
-                plateau_end.saturating_add(tol),
-            )
-            .unwrap_or(peak_idx)
-        } else {
-            peak_idx
         };
-
-        // --- 5. Prominence (on consolidated histogram) ---
-        let prominence = compute_prominence(&consolidated, peak_idx);
-        if super::below_threshold(prominence, cfg.min_prominence) {
+        if super::below_threshold(peak.prominence, cfg.min_prominence) {
             return MatchResult::NONE;
         }
 
@@ -357,7 +302,7 @@ impl WangMatcher {
         // at or past the window's lower edge — O(log P) instead of the
         // previous O(P) linear scan over every posting.
         let tol_i64 = cfg.offset_tolerance_frames as i64;
-        let delta_star = peak_idx as i64 + dmin;
+        let delta_star = peak.centre;
         let contributes = |h: &&WangHash| {
             let postings = index.get(h.hash);
             // t_ref must satisfy |(t_ref − q_t) − δ*| ≤ tol, i.e.
@@ -385,22 +330,185 @@ impl WangMatcher {
             contributing.map(|h| h.t_anchor).collect()
         };
         if super::below_threshold(score, cfg.min_score)
-            || moments.finish(all_anchors) < cfg.min_moments
+            || !moments.cover(cfg.min_moments, all_anchors)
         {
             return MatchResult::NONE;
         }
 
-        let offset = TimeOffset::from_frames(mode_idx as i64 + dmin, reference.frames_per_sec);
+        let offset = TimeOffset::from_frames(peak.mode, reference.frames_per_sec);
 
         MatchResult {
             is_match: true,
             score,
-            votes: peak_val,
-            prominence,
+            votes: peak.votes,
+            prominence: peak.prominence,
             offset,
             time_scale: 1.0,
         }
     }
+}
+
+/// Spans of offsets up to this are always counted in a histogram: a second or
+/// two of audio against 17 minutes.
+const ALWAYS_COUNTED: u64 = 1 << 16;
+/// To sort one vote takes about as long as this many offsets of a histogram do.
+const OFFSETS_PER_VOTE: u64 = 8;
+/// The largest histogram, 40 MB. The offsets of a clip from late in a live
+/// stream, or of made-up frame numbers, span up to 2³³.
+const MAX_HIST_BINS: u64 = 10_000_000;
+
+/// The offsets that hashes of a query and a reference have in common.
+enum Votes {
+    /// How many there are of each, from the lowest offset there can be.
+    Counted(Vec<u32>),
+    /// Each of them, in no order.
+    Listed(Vec<i64>),
+}
+
+#[inline]
+fn count_vote(hist: &mut [u32], bin: i64) {
+    let n = &mut hist[bin as usize];
+    *n = n.saturating_add(1);
+}
+
+/// Collect `votes`, which lie in the `range` offsets from `dmin` and more than
+/// [`ALWAYS_COUNTED`], in the form that takes less time to search: a list if they
+/// are few for that range. A list in place of a histogram that would be too large
+/// stops at [`MAX_VOTES_PER_QUERY`].
+fn gather(mut votes: impl Iterator<Item = i64>, dmin: i64, range: u64) -> Votes {
+    let room = if range <= MAX_HIST_BINS {
+        (range / OFFSETS_PER_VOTE) as usize
+    } else {
+        MAX_VOTES_PER_QUERY
+    };
+    let mut listed: Vec<i64> = Vec::new();
+    let fits = votes
+        .by_ref()
+        .all(|vote| push_capped(&mut listed, vote, room) && listed.len() < room);
+    if fits || range > MAX_HIST_BINS {
+        return Votes::Listed(listed);
+    }
+    let mut hist = vec![0_u32; range as usize];
+    for vote in listed.into_iter().chain(votes) {
+        count_vote(&mut hist, vote - dmin);
+    }
+    Votes::Counted(hist)
+}
+
+/// Where the most votes are.
+#[derive(Debug, PartialEq)]
+struct Peak {
+    /// Votes within the tolerance.
+    votes: u32,
+    prominence: f32,
+    /// The middle of the offsets that have that many.
+    centre: i64,
+    /// The most voted offset around it, which is the one to report.
+    mode: i64,
+}
+
+/// The peak of a histogram that starts at offset `dmin`; `None` if it has fewer
+/// than `min_votes`, or none.
+fn dense_peak(mut hist: Vec<u32>, tol: usize, dmin: i64, min_votes: u32) -> Option<Peak> {
+    let len = hist.len();
+    let tol = tol.min(len);
+    // --- 3. Consolidate ±tolerance with a sliding window ---
+    // Equivalent to a ±tol box filter, but O(1) per bin with no
+    // transient O(range)-byte u64 prefix array (the previous
+    // prefix-sum approach peaked at ~3× the histogram's memory).
+    //
+    // The running `window` sum is `u64` because it adds up to
+    // `2·tol + 1` `u32` bins; narrowing back to `u32` saturates so a
+    // crafted fingerprint whose bin sum overflows cannot wrap a huge
+    // peak down to a small value (which would silently drop a match).
+    let consolidated: Vec<u32> = if tol > 0 {
+        let mut out = vec![0u32; len];
+        let mut window: u64 = 0;
+        // Window for bin 0: hist[0 ..= min(tol, len-1)].
+        let init_hi = tol.min(len - 1);
+        for &v in &hist[..=init_hi] {
+            window += v as u64;
+        }
+        out[0] = u32::try_from(window).unwrap_or(u32::MAX);
+        for i in 1..len {
+            let enter = i + tol;
+            if enter < len {
+                window += hist[enter] as u64;
+            }
+            // The bin leaving the window on the left.
+            if i > tol {
+                window -= hist[i - tol - 1] as u64;
+            }
+            out[i] = u32::try_from(window).unwrap_or(u32::MAX);
+        }
+        out
+    } else {
+        // Zero tolerance: histogram IS the consolidated view — avoid clone.
+        core::mem::take(&mut hist)
+    };
+
+    // --- 4. Find peak (use consolidated for robustness, but pick
+    //     the plateau centre to avoid jitter bias) ---
+    let votes = *consolidated.iter().max().unwrap_or(&0);
+    // No votes at all are no evidence: with `min_votes: 0` that used
+    // to "match" at offset `-q_max`.
+    if votes == 0 || votes < min_votes {
+        return None;
+    }
+
+    let (plateau_start, plateau_end) = first_connected_plateau(&consolidated, votes);
+    let peak_idx = (plateau_start + plateau_end) / 2;
+    // Reported offset: the most-voted raw offset near the plateau (see
+    // `consolidate::mode_offset`). With zero tolerance the histogram is
+    // the consolidated view and the plateau centre already is that.
+    let mode_idx = if tol > 0 {
+        dense_mode_offset(
+            &hist,
+            plateau_start.saturating_sub(tol),
+            plateau_end.saturating_add(tol),
+        )
+        .unwrap_or(peak_idx)
+    } else {
+        peak_idx
+    };
+
+    Some(Peak {
+        votes,
+        // --- 5. Prominence (on consolidated histogram) ---
+        prominence: compute_prominence(&consolidated, peak_idx),
+        centre: peak_idx as i64 + dmin,
+        mode: mode_idx as i64 + dmin,
+    })
+}
+
+/// [`dense_peak`] of the histogram that `votes` would give over the offsets
+/// `dmin` to `dmax`.
+fn sparse_peak(
+    mut votes: Vec<i64>,
+    tol: i64,
+    dmin: i64,
+    dmax: i64,
+    min_votes: u32,
+) -> Option<Peak> {
+    votes.sort_unstable();
+    let mut bins = Vec::new();
+    count_sorted(&votes, &mut bins);
+    let (peak, centre, mode, sum) = sparse_wang_box_peak(&bins, tol, dmin, dmax);
+    if peak == 0 || peak < min_votes {
+        return None;
+    }
+    let others = (dmax - dmin) as f32;
+    let mean = if others > 0.0 {
+        (sum - u64::from(peak)) as f32 / others
+    } else {
+        0.0
+    };
+    Some(Peak {
+        votes: peak,
+        prominence: peak as f32 / (mean + 1.0),
+        centre,
+        mode: if tol > 0 { mode } else { centre },
+    })
 }
 
 impl Default for WangMatcher {
@@ -432,6 +540,93 @@ mod tests {
     /// `match_one` indexes only the reference hashes its query carries; the
     /// result must be exactly what the full prebuilt index gives — stop
     /// hashes, misses and all.
+    /// A list of votes and a histogram of them have the same peak.
+    #[test]
+    fn listed_and_counted_votes_have_the_same_peak() {
+        let mut rng = crate::matching::XorShift(0xD15C);
+        let mut peaks = 0;
+        for case in 0..3_000 {
+            let range = [1, 2, 9, 60, 3_000][case % 5];
+            let dmin = -i64::from(rng.next() % range);
+            let dmax = dmin + i64::from(range) - 1;
+            let n = rng.next() % [1, 8, 90][case % 3];
+            let crowd = 1 + rng.next() % range;
+            let votes: Vec<i64> = (0..n)
+                .map(|_| dmin + i64::from(rng.next() % range.min(crowd)))
+                .collect();
+            let mut hist = vec![0; range as usize];
+            votes.iter().for_each(|d| hist[(d - dmin) as usize] += 1);
+            for tol in [0, 1, 2, 7, 5_000] {
+                for min_votes in [0, 2, 6] {
+                    let dense = dense_peak(hist.clone(), tol, dmin, min_votes);
+                    let sparse = sparse_peak(votes.clone(), tol as i64, dmin, dmax, min_votes);
+                    assert_eq!(sparse, dense, "case {case}, tol {tol}, {min_votes} votes");
+                    peaks += usize::from(dense.is_some());
+                }
+            }
+        }
+        assert!(peaks > 10_000, "{peaks}");
+    }
+
+    /// Whichever form they are kept in, no vote is lost.
+    #[test]
+    fn votes_are_gathered_whole() {
+        for (range, n) in [
+            (100, 7),
+            (ALWAYS_COUNTED, 9_000),
+            (ALWAYS_COUNTED + 1, 0),
+            (ALWAYS_COUNTED + 1, 8_191),
+            (ALWAYS_COUNTED + 1, 8_192),
+            (ALWAYS_COUNTED + 1, 8_193),
+            (80_000, 50_000),
+            (MAX_HIST_BINS, 40),
+            (MAX_HIST_BINS + 1, 2_000_000),
+        ] {
+            let dmin = -50;
+            let all = (0..n).map(|i| i64::from(i) * 7_919 % range as i64 + dmin);
+            let mut votes: Vec<i64> = all.clone().collect();
+            votes.sort_unstable();
+            let gathered: Vec<i64> = match gather(all, dmin, range) {
+                Votes::Listed(mut votes) => {
+                    votes.sort_unstable();
+                    votes
+                }
+                Votes::Counted(hist) => {
+                    assert!(range <= MAX_HIST_BINS);
+                    (dmin..)
+                        .zip(hist)
+                        .flat_map(|(d, n)| core::iter::repeat_n(d, n as usize))
+                        .collect()
+                }
+            };
+            assert!(gathered == votes, "{n} votes for {range} offsets");
+        }
+    }
+
+    /// Two days into a stream, or into a recording, a clip is found as it is at
+    /// the start. Votes past ten million offsets used to be dropped.
+    #[test]
+    fn frame_numbers_may_be_as_large_as_they_get() {
+        let anchors: Vec<u32> = (0..200).map(|i| i * 7).collect();
+        let near = WangMatcher::default().match_one(&make_fp(&anchors, 0), &make_fp(&anchors, 0));
+        assert!(near.is_match);
+        for (q_start, r_start) in [
+            (0, 11_000_000),
+            (11_000_000, 0),
+            (0, u32::MAX - 1_400),
+            (u32::MAX - 1_400, 0),
+            (u32::MAX - 1_400, u32::MAX - 1_400),
+        ] {
+            let at = |start: u32| -> Vec<u32> { anchors.iter().map(|a| a + start).collect() };
+            let (q, r) = (make_fp(&at(q_start), 0), make_fp(&at(r_start), 0));
+            let far = WangMatcher::default().match_one(&q, &r);
+            assert!(far.is_match, "{q_start} against {r_start}");
+            assert_eq!((far.score, far.votes), (near.score, near.votes));
+            let offset = i64::from(r_start) - i64::from(q_start);
+            assert_eq!(far.offset.frames, offset);
+        }
+    }
+
     #[test]
     fn match_one_agrees_with_the_full_prebuilt_index() {
         let mut x: u32 = 0x2545_F491;

@@ -32,7 +32,9 @@
 //! # Performance
 //!
 //! - Exact: `O(Q·R)` popcounts with aggressive early-abort.
-//! - LUT: `O(Q + candidates·overlap)` — sub-millisecond for song-length.
+//! - LUT: `O(Q + candidates·overlap)` — sub-millisecond for song-length, and
+//!   at most 8,192 candidates, which two long recordings with silence or other
+//!   repeated frames in both can have.
 //! - Memory: transient sorted LUT of `r_len` `(frame, position)` pairs
 //!   (8 bytes each) plus a `q_len + r_len`-bit seen-offset set.
 
@@ -183,7 +185,7 @@ fn bits(overlap: usize) -> f64 {
 /// It would be `0.5 / √bits` if the bits were independent. Neighbouring frames
 /// share most of their audio, and Haitsma and Kalker measured three times that.
 #[inline]
-fn chance_deviation(overlap: usize) -> f64 {
+pub(crate) fn chance_deviation(overlap: usize) -> f64 {
     1.5 / libm::sqrt(bits(overlap))
 }
 
@@ -274,6 +276,23 @@ impl BestAlignment {
         if aligned == 0 || aligned < min_overlap {
             return;
         }
+        // At most every bit, whatever the limits: the bound below must fit.
+        //
+        // Frames silent on both sides add no bit errors, and without them the
+        // limit is lower still. Counting them, which reads the whole overlap,
+        // can wait for an alignment that meets this one.
+        let highest = (0.5 - self.significance * chance_deviation(aligned))
+            .min(self.max_ber)
+            .min(1.0);
+        if highest < 0.0 {
+            return;
+        }
+        // One bit more than the rounded limit; the comparison below decides.
+        let bound = (highest * bits(aligned)) as u64 + 1;
+        let hamming = hamming_at_offset(query, reference, delta, aligned, bound);
+        if hamming == u64::MAX {
+            return;
+        }
         let mut overlap = aligned;
         if self.silence {
             overlap -= silent_on_both_sides(query, reference, delta, aligned);
@@ -282,16 +301,6 @@ impl BestAlignment {
             }
         }
         let deviation = chance_deviation(overlap);
-        let highest = (0.5 - self.significance * deviation).min(self.max_ber);
-        if highest < 0.0 {
-            return;
-        }
-        // One bit more than the rounded limit; the comparison below decides.
-        let bound = (highest * bits(overlap)) as u64 + 1;
-        let hamming = hamming_at_offset(query, reference, delta, aligned, bound);
-        if hamming == u64::MAX {
-            return;
-        }
         let ber = hamming as f64 / bits(overlap);
         let significance = (0.5 - ber) / deviation;
         // The informativeness scan runs only for a candidate that would
@@ -391,14 +400,25 @@ impl Lut {
             return &[];
         }
         let start = self.pairs.partition_point(|&(f, _)| f < frame);
-        let len = self.pairs[start..].partition_point(|&(f, _)| f == frame);
-        &self.pairs[start..start + len]
+        let pairs = &self.pairs[start..];
+        let len = pairs.iter().take_while(|&&(f, _)| f == frame).count();
+        &pairs[..len]
+    }
+}
+
+/// Look up `frame` and its variants with up to `bit_flips` bits changed.
+#[inline]
+fn probe<'a>(frame: u32, bit_flips: u8, lut: &'a Lut, f: &mut impl FnMut(&'a [(u32, u32)])) {
+    match bit_flips {
+        0 => probe_exact(frame, lut, f),
+        1 => probe_1flip(frame, lut, f),
+        _ => probe_2flip(frame, lut, f),
     }
 }
 
 /// Probe all 1-bit-flip variants of `frame` (32 variants).
 #[inline]
-fn probe_1flip(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, u32)])) {
+fn probe_1flip<'a>(frame: u32, lut: &'a Lut, f: &mut impl FnMut(&'a [(u32, u32)])) {
     probe_exact(frame, lut, f);
     for bit in 0..32 {
         probe_exact(frame ^ (1u32 << bit), lut, f);
@@ -407,7 +427,7 @@ fn probe_1flip(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, u32)])) {
 
 /// Probe exact + 1-bit + 2-bit-flip variants (1 + 32 + 496 = 529 probes).
 #[inline]
-fn probe_2flip(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, u32)])) {
+fn probe_2flip<'a>(frame: u32, lut: &'a Lut, f: &mut impl FnMut(&'a [(u32, u32)])) {
     probe_1flip(frame, lut, f);
     for b1 in 0..32 {
         for b2 in (b1 + 1)..32 {
@@ -418,7 +438,7 @@ fn probe_2flip(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, u32)])) {
 
 /// Probe exact only (no bit flips).
 #[inline]
-fn probe_exact(frame: u32, lut: &Lut, f: &mut impl FnMut(&[(u32, u32)])) {
+fn probe_exact<'a>(frame: u32, lut: &'a Lut, f: &mut impl FnMut(&'a [(u32, u32)])) {
     let hits = lut.get(frame);
     if !hits.is_empty() {
         f(hits);
@@ -570,10 +590,22 @@ impl Matcher for HaitsmaMatcher {
     }
 }
 
+/// Offsets [`best_lut_alignment`] verifies in the order it comes across them.
+/// Ordinary pairs have fewer, mostly a handful.
+const IN_ORDER: usize = 4_096;
+/// Offsets it verifies after that, those of the rarest frames first.
+const RAREST_FIRST: usize = 4_096;
+
 /// The best alignment among the offsets at which a query frame (or, with
 /// `probe_bit_flips`, a 1- or 2-bit variant of one) equals a reference
 /// frame in `lut`, each verified by BER with a rate-normalized early-abort
 /// bound.
+///
+/// A frame that both sides repeat, as in digital silence, makes candidates of
+/// nearly all offsets, and to verify them all takes time in proportion to the
+/// product of the two lengths, which is minutes for recordings of hours. So after
+/// [`IN_ORDER`] of them only [`RAREST_FIRST`] more are verified. A frame found
+/// in few places says most about the alignment, and the true one has such frames.
 fn best_lut_alignment(
     q_frames: &[u32],
     r_frames: &[u32],
@@ -590,31 +622,72 @@ fn best_lut_alignment(
     // `[-(q_len - 1), r_len - 1]`, so a bitset over that range replaces a
     // `BTreeSet` (one node per candidate).
     let d_min = -(q_len as i64 - 1);
-    let mut seen_deltas = alloc::vec![0_u64; (q_len + r_len).div_ceil(64)];
-
+    let mut seen = alloc::vec![0_u64; (q_len + r_len).div_ceil(64)];
+    let mut left = IN_ORDER;
     for (q_pos, &q_frame) in q_frames.iter().enumerate() {
+        let before = left;
         let mut consider = |hits: &[(u32, u32)]| {
             for &(_, r_pos) in hits {
                 let delta = i64::from(r_pos) - q_pos as i64;
                 let bit = (delta - d_min) as usize;
                 let (word, mask) = (bit / 64, 1_u64 << (bit % 64));
-                if seen_deltas[word] & mask != 0 {
+                if seen[word] & mask != 0 || left == 0 {
                     continue;
                 }
-                seen_deltas[word] |= mask;
+                seen[word] |= mask;
+                left -= 1;
                 best.consider(q_frames, r_frames, delta, min_overlap);
             }
         };
-        match probe_bit_flips {
-            0 => probe_exact(q_frame, lut, &mut consider),
-            1 => probe_1flip(q_frame, lut, &mut consider),
-            _ => probe_2flip(q_frame, lut, &mut consider),
+        probe(q_frame, probe_bit_flips, lut, &mut consider);
+        if left == before {
+            continue;
         }
         if best.is_perfect(q_len, r_len) {
             break;
         }
+        if left == 0 {
+            // This frame once more, for the offsets that were left out.
+            let mut rest = Vec::new();
+            for (q_pos, &q_frame) in q_frames.iter().enumerate().skip(q_pos) {
+                probe(q_frame, probe_bit_flips, lut, &mut |hits| {
+                    rest.push((q_pos, hits));
+                });
+            }
+            consider_rarest(&mut best, q_frames, r_frames, min_overlap, &mut seen, rest);
+            break;
+        }
     }
     best
+}
+
+/// Verify [`RAREST_FIRST`] of the offsets in `found`, hits by position in the
+/// query, that are not in `seen`.
+#[cold]
+#[inline(never)]
+fn consider_rarest(
+    best: &mut BestAlignment,
+    q_frames: &[u32],
+    r_frames: &[u32],
+    min_overlap: usize,
+    seen: &mut [u64],
+    mut found: Vec<(usize, &[(u32, u32)])>,
+) {
+    found.sort_by_key(|(_, hits)| hits.len());
+    let offsets = found.iter().flat_map(|&(q_pos, hits)| {
+        hits.iter()
+            .map(move |&(_, r_pos)| i64::from(r_pos) - q_pos as i64)
+    });
+    let new = offsets.filter(|delta| {
+        let bit = (delta + q_frames.len() as i64 - 1) as usize;
+        let (word, mask) = (bit / 64, 1_u64 << (bit % 64));
+        let new = seen[word] & mask == 0;
+        seen[word] |= mask;
+        new
+    });
+    for delta in new.take(RAREST_FIRST) {
+        best.consider(q_frames, r_frames, delta, min_overlap);
+    }
 }
 
 /// The best alignment over every offset, by exact BER. Offsets are scanned
@@ -680,6 +753,39 @@ mod tests {
                 v
             })
             .collect()
+    }
+
+    /// Two recordings with pauses in both line up their silence at nearly every
+    /// offset. The one at which the music agrees is found all the same, and not by
+    /// looking at all of them.
+    #[test]
+    fn a_match_is_found_among_ever_so_many_silent_offsets() {
+        let mut rng = XorShift(0x51CE);
+        let mut music = |n: usize| -> Vec<u32> { (0..n).map(|_| rng.next() | 1).collect() };
+        let mut reference = Vec::new();
+        for _ in 0..40 {
+            reference.extend(music(400));
+            reference.extend([0; 30]);
+        }
+        let mut query = vec![0; 2_000];
+        query.extend(flip_bits(
+            &reference[9_000..12_000],
+            20,
+            &mut XorShift(0xB175),
+        ));
+        // One frame in thirty is exact, as in a recording of that error rate.
+        for i in (2_000..5_000).step_by(30) {
+            query[i] = reference[i + 7_000];
+        }
+        query.extend([0; 2_000]);
+
+        let lut = Lut::build(&reference, None);
+        let silent = (reference.iter().filter(|&&frame| frame == 0)).count();
+        assert!(silent > 1_000);
+        let found = best_lut_alignment(&query, &reference, &lut, 0, 256);
+        assert_eq!(found.delta, 7_000);
+        let every = best_exact_alignment(&query, &reference, 256);
+        assert_eq!(alignment_bits(&found), alignment_bits(&every));
     }
 
     fn alignment_bits(best: &BestAlignment) -> (u64, u64, i64, usize) {

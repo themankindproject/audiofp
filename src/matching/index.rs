@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 use core::cmp::Reverse;
 
 use crate::matching::catalog::{Catalog, Lists, Posting, store_at};
-use crate::matching::consolidate::{Crowding, MAX_VOTES_PER_QUERY, distinct_moments, votes_needed};
+use crate::matching::consolidate::{Crowding, MAX_VOTES_PER_QUERY, MomentCount, votes_needed};
 use crate::matching::panako_align::{Aligner, Hit};
 use crate::matching::{MatchResult, Matcher};
 
@@ -40,6 +40,13 @@ fn budget(n_hashes: usize, per_hash: usize) -> usize {
     n_hashes
         .saturating_mul(per_hash)
         .clamp(ALWAYS, MAX_VOTES_PER_QUERY)
+}
+
+/// About how many keys `n_hashes` landmark hashes have. Half of them in a small
+/// catalog, and ever fewer as it grows: one in nine at 4,000 tracks. Past a
+/// million hashes the table is left to grow on its own.
+fn landmark_keys(n_hashes: usize) -> usize {
+    (n_hashes / 2).min(1 << 19)
 }
 
 /// [`budget`] for Wang and for Panako, whose hashes take fewer values. Simulated
@@ -478,7 +485,10 @@ impl WangIndex {
     #[must_use]
     pub fn build(refs: &[crate::classical::WangFingerprint], max_postings_per_hash: u32) -> Self {
         let mut index = Self {
-            catalog: Catalog::with_capacity(refs.len(), refs.iter().map(|r| r.hashes.len()).sum()),
+            catalog: Catalog::with_capacity(
+                refs.len(),
+                landmark_keys(refs.iter().map(|r| r.hashes.len()).sum()),
+            ),
             r_max: Vec::with_capacity(refs.len()),
         };
         for fp in refs {
@@ -637,12 +647,11 @@ impl WangIndex {
     /// reference is scored independently and the best match that clears
     /// the thresholds is returned as `(ref_id, result)`.
     ///
-    /// This is an accelerator: it shares one inverted-index lookup across
-    /// all references. Its prominence/score are computed on the sparse
-    /// per-reference tally, so they can differ marginally from a direct
-    /// [`WangMatcher::match_one`](super::WangMatcher::match_one) call
-    /// (which uses a dense, box-consolidated histogram). For exact 1:1
-    /// scores use [`match_ranked`].
+    /// The result is that of
+    /// [`WangMatcher::match_one`](super::WangMatcher::match_one), unless the
+    /// hashes of the query have more than 64 postings each on average (and
+    /// 16 384 in all). Then the most common of them are left out, and score and
+    /// votes count the others. For exact 1:1 scores use [`match_ranked`].
     #[must_use]
     pub fn query(
         &self,
@@ -784,10 +793,12 @@ impl WangIndex {
                 if super::below_threshold(score, cfg.min_score) {
                     continue;
                 }
-                for qi in &mut contrib_indices {
-                    *qi = query.hashes[*qi as usize].t_anchor;
-                }
-                if distinct_moments(&mut contrib_indices) < cfg.min_moments {
+                let anchors = contrib_indices
+                    .iter()
+                    .map(|&qi| query.hashes[qi as usize].t_anchor);
+                let mut moments = MomentCount::default();
+                anchors.clone().for_each(|frame| moments.add(frame));
+                if !moments.cover(cfg.min_moments, || anchors.collect()) {
                     continue;
                 }
 
@@ -863,8 +874,8 @@ impl WangIndex {
 /// Only **exact** sub-fingerprint matches are probed (no bit-flip
 /// neighbours). This is faster than the `probe_bit_flips` option on
 /// [`HaitsmaMatcher`](super::HaitsmaMatcher) but may miss weaker matches.
-/// Prominence uses `0.5 / BER` — not directly comparable to
-/// `HaitsmaMatcher`'s `median_BER / (BER + ε)` formula.
+/// A verified alignment scores as it does there. Frames of digital silence are
+/// not probed: two stretches of it line up at many offsets and say nothing.
 pub struct HaitsmaIndex {
     /// Inverted index, 32-bit sub-fingerprint → `(ref_id, frame_pos)`, and
     /// the reference ids.
@@ -898,7 +909,11 @@ impl HaitsmaIndex {
         max_postings_per_hash: u32,
     ) -> Self {
         let mut index = Self {
-            catalog: Catalog::with_capacity(refs.len(), refs.iter().map(|r| r.frames.len()).sum()),
+            // Nearly every frame is one of its own.
+            catalog: Catalog::with_capacity(
+                refs.len(),
+                refs.iter().map(|r| r.frames.len()).sum::<usize>() / 2,
+            ),
             frames: Vec::with_capacity(refs.len()),
         };
         for fp in refs {
@@ -1021,8 +1036,7 @@ impl HaitsmaIndex {
 
     /// Measured heap footprint in bytes: map slots + the shared block of
     /// longer posting lists + per-reference frame vectors (capacity × 4
-    /// bytes) + `fps` / `live` /
-    /// `vacant` storage and the stop-hash tombstones. O(map size) — call
+    /// bytes) + `fps` / `live` / `vacant` storage. O(map size) — call
     /// rarely, not per query. Tracks the heap to within
     /// allocator rounding on `std` (see [`WangIndex::estimated_bytes`]); for
     /// alerting and sharding, not billing.
@@ -1040,7 +1054,8 @@ impl HaitsmaIndex {
     /// `(ref_id, delta)` pairs. Each candidate reference is then verified
     /// with the exact-BER path at up to the 8 most-hit candidate offsets
     /// (a repeated motif can concentrate hits at a wrong offset while the
-    /// true alignment has the better BER).
+    /// true alignment has the better BER). At most 4 096 references are
+    /// verified, those with the most hits at one offset.
     ///
     /// Only exact sub-fingerprint matches are probed (no bit-flips in
     /// the index path — use [`match_ranked`] with explicit
@@ -1092,6 +1107,12 @@ impl HaitsmaIndex {
             .catalog
             .lists(q_frames.iter().copied(), MAX_VOTES_PER_QUERY);
         for (q_pos, list) in found.lists {
+            // Silence on both sides is no evidence (see `BestAlignment`), and two
+            // silent stretches line up at a hundred offsets, which would crowd out
+            // the alignments worth verifying.
+            if q_frames[q_pos as usize] == 0 {
+                continue;
+            }
             for &(ref_id, r_pos) in list {
                 let delta = i64::from(r_pos) - i64::from(q_pos);
                 let overlap = overlap_at(q_len, self.frames[ref_id as usize].len(), delta);
@@ -1277,7 +1298,10 @@ impl PanakoIndex {
     #[must_use]
     pub fn build(refs: &[crate::classical::PanakoFingerprint], max_postings_per_hash: u32) -> Self {
         let mut index = Self {
-            catalog: Catalog::with_capacity(refs.len(), refs.iter().map(|r| r.hashes.len()).sum()),
+            catalog: Catalog::with_capacity(
+                refs.len(),
+                landmark_keys(refs.iter().map(|r| r.hashes.len()).sum()),
+            ),
         };
         for fp in refs {
             index.push(fp, max_postings_per_hash);
@@ -1378,8 +1402,7 @@ impl PanakoIndex {
     }
 
     /// Measured heap footprint in bytes: map slots + the shared block of
-    /// longer posting lists + `fps` / `live` /
-    /// `vacant` storage and the stop-hash tombstones. O(map size) — call
+    /// longer posting lists + `fps` / `live` / `vacant` storage. O(map size) — call
     /// rarely, not per query. Tracks the heap to within
     /// allocator rounding on `std` (see [`WangIndex::estimated_bytes`]); for
     /// alerting and sharding, not billing.
@@ -1393,6 +1416,12 @@ impl PanakoIndex {
     /// Uses a per-reference 2-D Hough accumulator (scale × offset)
     /// across the shared inverted index. Vote tallies are per-reference;
     /// the best reference that clears thresholds wins.
+    ///
+    /// The result is that of
+    /// [`PanakoMatcher::match_one`](super::PanakoMatcher), unless the hashes of
+    /// the query have more than 32 postings each on average (and 16 384 in all).
+    /// Then the most common of them are left out, and score and votes count the
+    /// others.
     #[must_use]
     pub fn query(
         &self,
@@ -3294,6 +3323,201 @@ mod tests {
         }
         assert_eq!(wang.query(&wang_truth, &wang_cfg), Some(wang_alone));
         assert_eq!(panako.query(&panako_truth, &panako_cfg), Some(panako_alone));
+    }
+
+    /// Two silent stretches line up at a hundred offsets with more hits than a
+    /// noisy true alignment has. They used to take all the places for offsets to
+    /// verify, and a clip with a second of silence in front was not found.
+    #[test]
+    fn haitsma_index_looks_past_shared_silence() {
+        let mut rng = crate::matching::XorShift(0x0051_1E7C);
+        let mut refs: Vec<HaitsmaFingerprint> = (0..20)
+            .map(|_| {
+                let music = (0..3_000).map(|_| rng.next() | 1);
+                mk_haitsma_fp(
+                    &core::iter::repeat_n(0, 60).chain(music).collect::<Vec<_>>(),
+                    78.125,
+                )
+            })
+            .collect();
+        // One frame in twenty survives, the others have one wrong bit.
+        let noisy = refs[7].frames[1_000..1_700].iter().enumerate();
+        let noisy = noisy.map(|(i, &f)| if i % 20 == 0 { f } else { f ^ 2 << (i % 31) });
+        let clip: Vec<u32> = core::iter::repeat_n(0, 60).chain(noisy).collect();
+        let index = HaitsmaIndex::build(&refs, 100);
+        let query = mk_haitsma_fp(&clip, 78.125);
+        let cfg = HaitsmaMatchConfig::default();
+        let (id, result) = index.query(&query, &cfg).expect("the clip is in track 7");
+        assert_eq!((id, result.offset.frames), (7, 940));
+        let matcher = crate::matching::HaitsmaMatcher::new(cfg);
+        assert_eq!(result, matcher.match_one(&query, &refs.swap_remove(7)));
+    }
+
+    /// A query of `n` frames, and references that share frames with it at chosen
+    /// offsets and are noise everywhere else.
+    struct Planted {
+        rng: crate::matching::XorShift,
+        query: Vec<u32>,
+    }
+
+    impl Planted {
+        fn new(n: usize) -> Self {
+            let mut rng = crate::matching::XorShift(0x91A7_7ED5);
+            let query = (0..n).map(|_| rng.next() | 1).collect();
+            Self { rng, query }
+        }
+
+        fn noise(&mut self, n: usize) -> Vec<u32> {
+            (0..n).map(|_| self.rng.next() & !1).collect()
+        }
+
+        /// Put the query into `reference` at `offset`, with one wrong bit in all
+        /// frames but `exact` of them.
+        fn plant(&self, reference: &mut [u32], offset: usize, exact: usize) {
+            for (i, &frame) in self.query.iter().enumerate() {
+                let wrong = if i % 8 == 0 && i / 8 < exact { 0 } else { 2 };
+                reference[offset + i] = frame ^ wrong;
+            }
+        }
+
+        fn query(&self) -> HaitsmaFingerprint {
+            mk_haitsma_fp(&self.query, 78.125)
+        }
+    }
+
+    fn short_overlaps() -> HaitsmaMatchConfig {
+        HaitsmaMatchConfig::default().with_min_overlap_frames(40)
+    }
+
+    /// References are verified in the order of their hits, up to 4,096 of them.
+    #[test]
+    fn haitsma_index_verifies_the_references_with_most_hits() {
+        let mut planted = Planted::new(64);
+        // Each has one frame of the query, and the last two as well.
+        let mut refs: Vec<Vec<u32>> = (0..4_200).map(|_| planted.noise(64)).collect();
+        for (i, r) in refs.iter_mut().enumerate() {
+            r[i % 64] = planted.query[i % 64];
+        }
+        let fingerprints = |refs: &[Vec<u32>]| -> Vec<HaitsmaFingerprint> {
+            refs.iter().map(|r| mk_haitsma_fp(r, 78.125)).collect()
+        };
+        let cfg = short_overlaps();
+        planted.plant(&mut refs[4_198], 0, 2);
+        let index = HaitsmaIndex::build(&fingerprints(&refs), 100);
+        let found = index.query(&planted.query(), &cfg).map(|(id, _)| id);
+        assert_eq!(found, Some(4_198), "more hits than 4,198 others");
+
+        // With as few hits as the others it is still among the first 4,096.
+        planted.plant(&mut refs[4_000], 0, 1);
+        refs[4_198] = planted.noise(64);
+        let index = HaitsmaIndex::build(&fingerprints(&refs), 100);
+        let found = index.query(&planted.query(), &cfg).map(|(id, _)| id);
+        assert_eq!(found, Some(4_000), "as many hits as the others");
+    }
+
+    /// Of one reference the eight offsets with the most hits are verified; of
+    /// those that have as many, the ones closest to zero.
+    #[test]
+    fn haitsma_index_verifies_eight_offsets_of_a_reference() {
+        let mut planted = Planted::new(64);
+        for (decoys, hits, found) in [(7, 3, true), (8, 3, false), (20, 1, true)] {
+            let mut reference = planted.noise(3_000);
+            planted.plant(&mut reference, 5, 1);
+            for decoy in 1..=decoys {
+                for hit in 0..hits {
+                    reference[100 * decoy + 20 + hit] = planted.query[20 + hit];
+                }
+            }
+            let index = HaitsmaIndex::build(&[mk_haitsma_fp(&reference, 78.125)], 100);
+            let result = index.query(&planted.query(), &short_overlaps());
+            let offset = result.map(|(_, r)| r.offset.frames);
+            let want = found.then_some(5);
+            assert_eq!(offset, want, "{decoys} decoys with {hits} hits");
+        }
+    }
+
+    /// Offsets with too short an overlap do not take the places of others.
+    #[test]
+    fn haitsma_index_leaves_out_short_overlaps() {
+        let mut planted = Planted::new(64);
+        let mut reference = planted.noise(200);
+        planted.plant(&mut reference, 100, 1);
+        // The last frames of the query at the start of the reference, in ten ways.
+        for i in 0..10 {
+            reference[2 * i] = planted.query[63 - i];
+            reference[2 * i + 1] = planted.query[62 - i];
+        }
+        let index = HaitsmaIndex::build(&[mk_haitsma_fp(&reference, 78.125)], 100);
+        let result = index.query(&planted.query(), &short_overlaps());
+        assert_eq!(result.map(|(_, r)| r.offset.frames), Some(100));
+    }
+
+    /// How many postings a query may read depends on how many hashes it has.
+    #[test]
+    fn landmark_indexes_read_enough_for_a_common_recording() {
+        use crate::classical::{PanakoHash, WangHash};
+
+        let wang = WangFingerprint {
+            hashes: (0..1_000)
+                .map(|i| WangHash {
+                    hash: i,
+                    t_anchor: i,
+                })
+                .collect(),
+            frames_per_sec: 62.5,
+        };
+        let index = WangIndex::build(&alloc::vec![wang.clone(); 60], 100);
+        let found = index.query_top_k(&wang, &WangMatchConfig::default(), 100);
+        assert_eq!(found.len(), 60);
+        assert!(found.iter().all(|(_, r)| r.votes == 1_000));
+
+        let panako = PanakoFingerprint {
+            hashes: (0..1_000)
+                .map(|i| PanakoHash {
+                    hash: i,
+                    t_anchor: i,
+                    t_c: i + 50,
+                })
+                .collect(),
+            frames_per_sec: 62.5,
+        };
+        let index = PanakoIndex::build(&alloc::vec![panako.clone(); 30], 100);
+        let found = index.query_top_k(&panako, &PanakoMatchConfig::default(), 100);
+        assert_eq!(found.len(), 30);
+        assert!(found.iter().all(|(_, r)| r.votes == 1_000));
+    }
+
+    /// As documented: the smallest of the ids removed together is the first to
+    /// be used again.
+    #[test]
+    fn ids_removed_together_are_used_again_in_order() {
+        let fp = mk_haitsma_fp(&Planted::new(300).query, 78.125);
+        let mut index = HaitsmaIndex::build(&alloc::vec![fp.clone(); 6], 100);
+        assert_eq!(index.remove_many(&[4, 1, 3]), 3);
+        let ids: Vec<usize> = (0..4).map(|_| index.insert(&fp, 100)).collect();
+        assert_eq!(ids, [1, 3, 4, 6]);
+    }
+
+    /// Limits that let everything through must not overflow the bit count.
+    #[test]
+    fn haitsma_index_takes_any_limits() {
+        let mut rng = crate::matching::XorShift(0x0BAD_CAFE);
+        let frames: Vec<u32> = (0..600).map(|_| rng.next()).collect();
+        let noisy: Vec<u32> = frames.iter().map(|f| f ^ (rng.next() & 1)).collect();
+        let index = HaitsmaIndex::build(&[mk_haitsma_fp(&frames, 78.125)], 100);
+        for (max_ber, min_significance) in [
+            (f32::INFINITY, f32::NEG_INFINITY),
+            (f32::MAX, f32::MIN),
+            (1e18, -1e18),
+        ] {
+            let cfg = HaitsmaMatchConfig {
+                max_ber,
+                min_significance,
+                ..Default::default()
+            };
+            let found = index.query(&mk_haitsma_fp(&noisy, 78.125), &cfg);
+            assert_eq!(found.map(|(_, r)| r.offset.frames), Some(0));
+        }
     }
 
     /// A removed reference that repeats frame values has each of its keys

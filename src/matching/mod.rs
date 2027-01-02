@@ -154,7 +154,12 @@ pub struct MatchResult {
     /// Do not threshold prominence with a single constant across matcher
     /// types.
     pub prominence: f32,
-    /// Estimated alignment of the query within the reference.
+    /// Estimated alignment of the query within the reference: the reference
+    /// frame that frame 0 of the query lines up with.
+    ///
+    /// Panako works it out from the matching passage and the speed it measured
+    /// there. For a query whose frames count from long before, such as a clip of
+    /// a live stream, a small error in the speed is a large one at frame 0.
     pub offset: TimeOffset,
     /// Estimated time-scale: `query_duration / reference_duration`.
     ///
